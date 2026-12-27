@@ -85,13 +85,13 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                 if fm_res is .Ok(fm) {
                     let has_liq = has_liquid_syntax(fm.body)
                     if has_liq {
-                        let p_res = try { parse_liquid(fm.body)? }
+                        let p_res = try { parse_douze_liquid(fm.body)? }
                         if p_res is .Ok(parsed) {
                             let pidx = parsed_includes.len()
                             parsed_includes.push(ParsedInclude {
                                 body: fm.body,
                                 has_liquid: true,
-                                stmts: move parsed.stmts,
+                                template: move parsed,
                             })
                             parsed_include_idx.insert(key.clone(), pidx)
                         }
@@ -100,7 +100,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                         parsed_includes.push(ParsedInclude {
                             body: fm.body,
                             has_liquid: false,
-                            stmts: [],
+                            template: liquid.Template.plain_text(""),
                         })
                         parsed_include_idx.insert(key.clone(), pidx)
                     }

@@ -1,0 +1,2075 @@
+namespace liquid
+
+@derive(Copy, Eq)
+priv enum FlowSignal {
+    Normal,
+    Break,
+    Continue,
+}
+
+priv struct ScopeFrame {
+    pub entries: Vec<Entry>,
+    /// True for `for`, `tablerow`, `include` scopes (where `assign`/`capture` write through to root).
+    pub write_through: bool,
+    /// Zero-copy borrowed element into `ctx.data[borrow_data_idx]` (when `for` iterates an unshadowed `ctx.data` array).
+    pub has_borrow: bool,
+    pub borrow_var: str,
+    pub borrow_data_idx: u64,
+    pub borrow_elem_idx: u64,
+}
+
+priv fn ScopeFrame.empty(write_through: bool) -> ScopeFrame {
+    ScopeFrame {
+        entries: [],
+        write_through,
+        has_borrow: false,
+        borrow_var: "",
+        borrow_data_idx: 0u64,
+        borrow_elem_idx: 0u64,
+    }
+}
+
+priv struct ForLoopFrame {
+    pub idx: u64,
+    pub total: u64,
+    pub name: str,
+    pub is_render_loop: bool,
+}
+
+@derive(Copy)
+priv struct TableRowFrame {
+    pub idx: u64,
+    pub total: u64,
+    pub row: u64,
+    pub col: u64,
+    pub cols: i64,
+}
+
+priv struct EvalState {
+    pub frames: Vec<ScopeFrame>,
+    pub forloops: Vec<ForLoopFrame>,
+    pub tablerowloops: Vec<TableRowFrame>,
+    pub signal: FlowSignal,
+    pub pending_interrupts: Vec<FlowSignal>,
+    pub counters: Map<str, i64>,
+    pub cycles: Map<str, u64>,
+    pub for_offsets: Map<str, u64>,
+    pub ifchanged_prev: Option<str>,
+    pub is_render_isolated: bool,
+    pub trim_bits: u8,
+    pub greedy: bool,
+    pub budget: Budget,
+}
+
+priv fn EvalState.new(opts: TemplateOptions, trim_bits: u8, greedy: bool) -> EvalState {
+    EvalState {
+        frames: [ScopeFrame.empty(false)],
+        forloops: [],
+        tablerowloops: [],
+        signal: .Normal,
+        pending_interrupts: [],
+        counters: Map.new(),
+        cycles: Map.new(),
+        for_offsets: Map.new(),
+        ifchanged_prev: .None,
+        is_render_isolated: false,
+        trim_bits,
+        greedy,
+        budget: Budget.from_options(opts),
+    }
+}
+
+priv fn EvalState.isolated(parent_budget: Budget, trim_bits: u8, greedy: bool) -> EvalState {
+    EvalState {
+        frames: [ScopeFrame.empty(false)],
+        forloops: [],
+        tablerowloops: [],
+        signal: .Normal,
+        pending_interrupts: [],
+        counters: Map.new(),
+        cycles: Map.new(),
+        for_offsets: Map.new(),
+        ifchanged_prev: .None,
+        is_render_isolated: true,
+        trim_bits,
+        greedy,
+        budget: parent_budget,
+    }
+}
+
+priv fn key_matches(a: str, b: str, ci: bool) -> bool {
+    if !ci { a == b } else { std.text.eq_ignore_ascii_case(a, b) }
+}
+
+priv fn EvalState.set_own(mut st: EvalState, name: str, move val: Value) {
+    let top = st.frames.len() - 1
+    for i in 0..st.frames[top].entries.len() {
+        if st.frames[top].entries[i].key == name {
+            st.frames[top].entries[i].value = move val
+            return
+        }
+    }
+    st.frames[top].entries.push(Entry { key: name.clone(), value: move val })
+}
+
+priv fn EvalState.set_assign(mut st: EvalState, name: str, move val: Value) {
+    // Walk down past write_through frames (`for`, `tablerow`, `include`) to the owning root frame
+    let target = st.frames.len() - 1
+    while target > 0 && st.frames[target].write_through {
+        target = target - 1
+    }
+    for i in 0..st.frames[target].entries.len() {
+        if st.frames[target].entries[i].key == name {
+            st.frames[target].entries[i].value = move val
+            return
+        }
+    }
+    st.frames[target].entries.push(Entry { key: name.clone(), value: move val })
+}
+
+priv fn EvalState.has_local(st: EvalState, name: str, ci: bool) -> bool {
+    if name == "forloop" && !st.forloops.is_empty() {
+        return true
+    }
+    if name == "tablerowloop" && !st.tablerowloops.is_empty() {
+        return true
+    }
+    let i = st.frames.len()
+    while i > 0 {
+        i = i - 1
+        if st.frames[i].has_borrow && key_matches(st.frames[i].borrow_var, name, ci) {
+            return true
+        }
+        for e in st.frames[i].entries {
+            if key_matches(e.key, name, ci) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn EvalState.has_local_or_data(st: EvalState, name: str, ctx: TemplateContext, ci: bool) -> bool {
+    if st.has_local(name, ci) {
+        return true
+    }
+    if !st.is_render_isolated {
+        for e in ctx.data {
+            if key_matches(e.key, name, ci) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Zero-copy fast path for static property path output (`{{ x }}`, `{{ product.name }}`, `{{ a.b.c }}`):
+/// walks borrowed references without cloning and writes the final leaf directly into `out`.
+priv fn EvalState.try_write_static_var(
+    st: EvalState,
+    name: str,
+    steps: Vec<IndexStep>,
+    ctx: TemplateContext,
+    mut out: std.text.Builder,
+) -> bool needs { Host } {
+    let ci = ctx.options.case_insensitive_keys
+    let enc = ctx.options.encoder
+    let use_host_enc = Host.has_encoder()
+    if name == "forloop" && !st.forloops.is_empty() {
+        let v = lookup_forloop_steps(st.forloops, st.forloops.len() - 1, steps, 0u64)
+        write_output_val(v, enc, use_host_enc, mut out)
+        return true
+    }
+    if name == "tablerowloop" && !st.tablerowloops.is_empty() {
+        let tr = st.tablerowloops[st.tablerowloops.len() - 1]
+        if steps.len() == 1 && steps[0] is .Prop(p) {
+            write_output_val(tablerowloop_prop(tr, p), enc, use_host_enc, mut out)
+        }
+        return true
+    }
+    let i = st.frames.len()
+    while i > 0 {
+        i = i - 1
+        if st.frames[i].has_borrow && key_matches(st.frames[i].borrow_var, name, ci) {
+            let di = st.frames[i].borrow_data_idx
+            let ei = st.frames[i].borrow_elem_idx
+            if di < ctx.data.len() {
+                if ctx.data[di].value is .Array(xs) && ei < xs.len() {
+                    walk_and_write_static_props(xs[ei], steps, 0u64, ci, enc, use_host_enc, mut out)
+                    return true
+                }
+            }
+        }
+        for e in st.frames[i].entries {
+            if key_matches(e.key, name, ci) {
+                if e.value is .Undefined {
+                    return false
+                }
+                walk_and_write_static_props(e.value, steps, 0u64, ci, enc, use_host_enc, mut out)
+                return true
+            }
+        }
+    }
+    if !st.is_render_isolated {
+        for e in ctx.data {
+            if key_matches(e.key, name, ci) {
+                if e.value is .Undefined {
+                    return false
+                }
+                walk_and_write_static_props(e.value, steps, 0u64, ci, enc, use_host_enc, mut out)
+                return true
+            }
+        }
+    }
+    // Check increment/decrement counter scope (lower precedence than locals/data)
+    if st.counters.lookup(name) is .Some(cnt) {
+        if steps.is_empty() {
+            out.push_i64(cnt)
+        }
+        return true
+    }
+    // Check globals
+    for e in ctx.options.global_values {
+        if key_matches(e.key, name, ci) {
+            walk_and_write_static_props(e.value, steps, 0u64, ci, enc, use_host_enc, mut out)
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk_and_write_static_props(
+    v: Value,
+    steps: Vec<IndexStep>,
+    idx: u64,
+    ci: bool,
+    enc: EncoderKind,
+    use_host_enc: bool,
+    mut out: std.text.Builder,
+) needs { Host } {
+    if idx >= steps.len() {
+        write_output_val(v, enc, use_host_enc, mut out)
+        return
+    }
+    let .Prop(prop) = steps[idx] else { return }
+    match v {
+        .Object(entries) => {
+            for e in entries {
+                if key_matches(e.key, prop, ci) {
+                    walk_and_write_static_props(e.value, steps, idx + 1, ci, enc, use_host_enc, mut out)
+                    return
+                }
+            }
+            if prop == "size" && idx + 1 == steps.len() {
+                out.push_i64(entries.len().to_i64())
+            } else if prop == "empty" && idx + 1 == steps.len() {
+                out.push_str(if entries.is_empty() { "true" } else { "false" })
+            } else if prop == "first" && !entries.is_empty() {
+                let pair: Value = .Array([.Str(entries[0].key.clone()), entries[0].value.clone()])
+                walk_and_write_static_props(pair, steps, idx + 1, ci, enc, use_host_enc, mut out)
+            }
+        }
+        .Array(xs) => {
+            if prop == "size" && idx + 1 == steps.len() {
+                out.push_i64(xs.len().to_i64())
+            } else if prop == "first" && !xs.is_empty() {
+                walk_and_write_static_props(xs[0], steps, idx + 1, ci, enc, use_host_enc, mut out)
+            } else if prop == "last" && !xs.is_empty() {
+                walk_and_write_static_props(xs[xs.len() - 1], steps, idx + 1, ci, enc, use_host_enc, mut out)
+            } else if prop == "empty" && idx + 1 == steps.len() {
+                out.push_str(if xs.is_empty() { "true" } else { "false" })
+            }
+        }
+        .Range { start, end } => {
+            if prop == "size" && idx + 1 == steps.len() {
+                out.push_i64(Value.range_len(start, end).to_i64())
+            } else if prop == "first" && idx + 1 == steps.len() {
+                out.push_i64(start)
+            } else if prop == "last" && idx + 1 == steps.len() {
+                out.push_i64(end)
+            }
+        }
+        .Str(s) | .RawStr(s) => {
+            if prop == "size" && idx + 1 == steps.len() {
+                out.push_i64(utf8_codepoint_len(s).to_i64())
+            } else if prop == "first" && idx + 1 == steps.len() {
+                write_output_val(utf8_first_char(s), enc, use_host_enc, mut out)
+            } else if prop == "last" && idx + 1 == steps.len() {
+                write_output_val(utf8_last_char(s), enc, use_host_enc, mut out)
+            }
+        }
+        .BinaryStr { text, .. } => {
+            if prop == "size" && idx + 1 == steps.len() {
+                out.push_i64(utf8_codepoint_len(text).to_i64())
+            }
+        }
+        .ForLoop(fl) => {
+            let next = forloop_state_prop(fl, prop)
+            walk_and_write_static_props(next, steps, idx + 1, ci, enc, use_host_enc, mut out)
+        }
+        .TableRowLoop(tr) => {
+            let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
+            let next = tablerowloop_prop(trf, prop)
+            walk_and_write_static_props(next, steps, idx + 1, ci, enc, use_host_enc, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn write_output_val(v: Value, enc: EncoderKind, use_host_enc: bool, mut out: std.text.Builder) needs { Host } {
+    if !use_host_enc {
+        write_value_to(v, mut out, enc)
+        return
+    }
+    match v {
+        .RawStr(s) => out.push_str(s)
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        _ => {
+            let s = v.to_liquid_str()
+            if !Host.encode_output(s, mut out) {
+                push_encoded_str(mut out, s, enc)
+            }
+        }
+    }
+}
+
+/// Lazy zero-alloc property lookup on active `forloop` stack (including arbitrary `.parentloop` chains!).
+priv fn lookup_forloop_steps(forloops: Vec<ForLoopFrame>, depth_idx: u64, steps: Vec<IndexStep>, step_i: u64) -> Value {
+    let frame = forloops[depth_idx]
+    if step_i >= steps.len() {
+        return .ForLoop(materialize_forloop_at(forloops, depth_idx))
+    }
+    let prop_opt: Option<str> = match steps[step_i] {
+        .Prop(p) => .Some(p.clone())
+        _ => .None
+    }
+    let .Some(prop) = prop_opt else {
+        return .Nil
+    }
+    match prop {
+        "index" => .Int((frame.idx + 1u64).to_i64())
+        "index0" => .Int(frame.idx.to_i64())
+        "rindex" => .Int((frame.total - frame.idx).to_i64())
+        "rindex0" => .Int((frame.total - frame.idx - 1u64).to_i64())
+        "first" => .Bool(frame.idx == 0u64)
+        "last" => .Bool(frame.idx + 1u64 == frame.total)
+        "length" => .Int(frame.total.to_i64())
+        "name" => if !frame.name.is_empty() { .Str(frame.name.clone()) } else { .Nil }
+        "parentloop" => {
+            if depth_idx > 0 && !forloops[depth_idx - 1].is_render_loop {
+                lookup_forloop_steps(forloops, depth_idx - 1, steps, step_i + 1)
+            } else {
+                .Nil
+            }
+        }
+        _ => .Nil
+    }
+}
+
+priv fn materialize_forloop_at(forloops: Vec<ForLoopFrame>, depth_idx: u64) -> ForLoopState {
+    let f = forloops[depth_idx]
+    let parent: Option<Box<ForLoopState>> = if depth_idx > 0 && !forloops[depth_idx - 1].is_render_loop {
+        .Some(Box.new(materialize_forloop_at(forloops, depth_idx - 1)))
+    } else {
+        .None
+    }
+    ForLoopState {
+        length: f.total,
+        index0: f.idx,
+        name: f.name.clone(),
+        is_render_loop: f.is_render_loop,
+        parent: move parent,
+    }
+}
+
+priv fn forloop_state_prop(fl: ForLoopState, prop: str) -> Value {
+    match prop {
+        "index" => .Int((fl.index0 + 1u64).to_i64())
+        "index0" => .Int(fl.index0.to_i64())
+        "rindex" => .Int((fl.length - fl.index0).to_i64())
+        "rindex0" => .Int((fl.length - fl.index0 - 1u64).to_i64())
+        "first" => .Bool(fl.index0 == 0u64)
+        "last" => .Bool(fl.index0 + 1u64 == fl.length)
+        "length" => .Int(fl.length.to_i64())
+        "name" => if !fl.name.is_empty() { .Str(fl.name.clone()) } else { .Nil }
+        "parentloop" => match fl.parent {
+            .Some(p) => .ForLoop(p.view().to_owned())
+            .None => .Nil
+        }
+        _ => .Nil
+    }
+}
+
+priv fn tablerowloop_prop(tr: TableRowFrame, prop: str) -> Value {
+    match prop {
+        "length" => .Int(tr.total.to_i64())
+        "index" => .Int((tr.idx + 1u64).to_i64())
+        "index0" => .Int(tr.idx.to_i64())
+        "rindex" => .Int((tr.total - tr.idx).to_i64())
+        "rindex0" => .Int((tr.total - tr.idx - 1u64).to_i64())
+        "first" => .Bool(tr.idx == 0u64)
+        "last" => .Bool(tr.idx + 1u64 == tr.total)
+        "col" => .Int(tr.col.to_i64())
+        "col0" => .Int((tr.col - 1u64).to_i64())
+        "row" => .Int(tr.row.to_i64())
+        "col_first" => .Bool(tr.col == 1u64)
+        "col_last" => .Bool(tr.col.to_i64() == tr.cols)
+        _ => .Nil
+    }
+}
+
+/// Borrowed zero-copy property chain walk on a local/global `Value`: clones ONLY the final leaf!
+/// When `track_missing` is true, records the missing property name in `missing_prop` if an object lookup misses.
+priv fn walk_static_props(v: Value, steps: Vec<IndexStep>, idx: u64, ci: bool, track_missing: bool, mut missing_prop: Option<str>) -> Value {
+    if idx >= steps.len() {
+        return v.clone()
+    }
+    let .Prop(prop) = steps[idx] else {
+        return .Nil
+    }
+    match v {
+        .Object(entries) => {
+            for e in entries {
+                if key_matches(e.key, prop, ci) {
+                    return walk_static_props(e.value, steps, idx + 1, ci, track_missing, mut missing_prop)
+                }
+            }
+            if prop == "size" && idx + 1 == steps.len() {
+                return .Int(entries.len().to_i64())
+            }
+            if prop == "first" && !entries.is_empty() {
+                let pair: Value = .Array([.Str(entries[0].key.clone()), entries[0].value.clone()])
+                return walk_static_props(pair, steps, idx + 1, ci, track_missing, mut missing_prop)
+            }
+            if prop == "empty" && idx + 1 == steps.len() {
+                return .Bool(entries.is_empty())
+            }
+            if track_missing {
+                missing_prop = .Some(prop.clone())
+                return .Undefined
+            }
+            .Nil
+        }
+        .Array(xs) => {
+            if prop == "size" && idx + 1 == steps.len() {
+                .Int(xs.len().to_i64())
+            } else if prop == "first" && !xs.is_empty() {
+                walk_static_props(xs[0], steps, idx + 1, ci, track_missing, mut missing_prop)
+            } else if prop == "last" && !xs.is_empty() {
+                walk_static_props(xs[xs.len() - 1], steps, idx + 1, ci, track_missing, mut missing_prop)
+            } else if prop == "empty" && idx + 1 == steps.len() {
+                .Bool(xs.is_empty())
+            } else {
+                .Nil
+            }
+        }
+        .Range { start, end } => {
+            if prop == "size" && idx + 1 == steps.len() {
+                .Int(Value.range_len(start, end).to_i64())
+            } else if prop == "first" && idx + 1 == steps.len() {
+                .Int(start)
+            } else if prop == "last" && idx + 1 == steps.len() {
+                .Int(end)
+            } else {
+                .Nil
+            }
+        }
+        .Str(s) | .RawStr(s) => {
+            if prop == "size" && idx + 1 == steps.len() {
+                .Int(utf8_codepoint_len(s).to_i64())
+            } else if prop == "first" && idx + 1 == steps.len() {
+                utf8_first_char(s)
+            } else if prop == "last" && idx + 1 == steps.len() {
+                utf8_last_char(s)
+            } else {
+                .Nil
+            }
+        }
+        .BinaryStr { text, .. } => {
+            if prop == "size" && idx + 1 == steps.len() {
+                .Int(utf8_codepoint_len(text).to_i64())
+            } else {
+                .Nil
+            }
+        }
+        .ForLoop(fl) => {
+            let next = forloop_state_prop(fl, prop)
+            walk_static_props(next, steps, idx + 1, ci, track_missing, mut missing_prop)
+        }
+        .TableRowLoop(tr) => {
+            let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
+            let next = tablerowloop_prop(trf, prop)
+            walk_static_props(next, steps, idx + 1, ci, track_missing, mut missing_prop)
+        }
+        _ => .Nil
+    }
+}
+
+priv fn EvalState.try_resolve_static_local(
+    st: EvalState,
+    root: str,
+    steps: Vec<IndexStep>,
+    ctx: TemplateContext,
+    ci: bool,
+    track_missing: bool,
+    mut missing_prop: Option<str>,
+) -> Option<Value> {
+    if root == "forloop" && !st.forloops.is_empty() {
+        return .Some(lookup_forloop_steps(st.forloops, st.forloops.len() - 1, steps, 0u64))
+    }
+    if root == "tablerowloop" && !st.tablerowloops.is_empty() {
+        let tr = st.tablerowloops[st.tablerowloops.len() - 1]
+        if steps.is_empty() {
+            return .Some(.TableRowLoop(TableRowLoopState { length: tr.total, index0: tr.idx, row: tr.row, col: tr.col, cols: tr.cols }))
+        }
+        if steps.len() == 1 && steps[0] is .Prop(p) {
+            return .Some(tablerowloop_prop(tr, p))
+        }
+        return .Some(.Nil)
+    }
+    let i = st.frames.len()
+    while i > 0 {
+        i = i - 1
+        if st.frames[i].has_borrow && key_matches(st.frames[i].borrow_var, root, ci) {
+            let di = st.frames[i].borrow_data_idx
+            let ei = st.frames[i].borrow_elem_idx
+            if di < ctx.data.len() {
+                if ctx.data[di].value is .Array(xs) && ei < xs.len() {
+                    if steps.is_empty() {
+                        return .Some(xs[ei].clone())
+                    }
+                    return .Some(walk_static_props(xs[ei], steps, 0u64, ci, track_missing, mut missing_prop))
+                }
+            }
+        }
+        for e in st.frames[i].entries {
+            if key_matches(e.key, root, ci) {
+                if steps.is_empty() {
+                    return .Some(e.value.clone())
+                }
+                return .Some(walk_static_props(e.value, steps, 0u64, ci, track_missing, mut missing_prop))
+            }
+        }
+    }
+    if !st.is_render_isolated {
+        for e in ctx.data {
+            if key_matches(e.key, root, ci) {
+                if steps.is_empty() {
+                    return .Some(e.value.clone())
+                }
+                return .Some(walk_static_props(e.value, steps, 0u64, ci, track_missing, mut missing_prop))
+            }
+        }
+    }
+    if st.counters.lookup(root) is .Some(cnt) {
+        if steps.is_empty() {
+            return .Some(.Int(cnt))
+        }
+        return .Some(walk_static_props(.Int(cnt), steps, 0u64, ci, track_missing, mut missing_prop))
+    }
+    .None
+}
+
+@inline(always)
+priv fn is_trim_ws(b: u8) -> bool {
+    // Ruby's String#strip characters: ASCII whitespace + NUL byte (excludes Unicode spaces like NBSP)
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 || b == 0u8
+}
+
+@inline(always)
+priv fn is_trim_horiz(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 11u8 || b == 12u8 || b == 0u8
+}
+
+/// Zero-copy literal text span emission with optional render-time trimming (`TrimmingFlags` & `greedy`).
+priv fn emit_text_span(
+    src: str,
+    start: u64,
+    end: u64,
+    adj: u8,
+    trim_bits: u8,
+    greedy: bool,
+    mut out: std.text.Builder,
+    budget: Budget,
+) fails { Error } {
+    if adj == 0u8 {
+        budget.check_output(out.len() + (end - start))?
+        out.push_str_range(src, start, end - start)
+        return
+    }
+    let do_left = (adj & ADJ_LEFT_FORCE) != 0u8
+        || ((adj & ADJ_LEFT_TAG) != 0u8 && (trim_bits & TRIM_TAG_RIGHT) != 0u8)
+        || ((adj & ADJ_LEFT_OUT) != 0u8 && (trim_bits & TRIM_OUTPUT_RIGHT) != 0u8)
+    let do_right = (adj & ADJ_RIGHT_FORCE) != 0u8
+        || ((adj & ADJ_RIGHT_TAG) != 0u8 && (trim_bits & TRIM_TAG_LEFT) != 0u8)
+        || ((adj & ADJ_RIGHT_OUT) != 0u8 && (trim_bits & TRIM_OUTPUT_LEFT) != 0u8)
+    if !do_left && !do_right {
+        budget.check_output(out.len() + (end - start))?
+        out.push_str_range(src, start, end - start)
+        return
+    }
+    let raw: [u8] = src
+    let lo = start
+    let hi = end
+    if do_left {
+        if greedy {
+            while lo < hi && is_trim_ws(raw[lo]) { lo = lo + 1 }
+        } else {
+            while lo < hi && is_trim_horiz(raw[lo]) { lo = lo + 1 }
+            if lo + 1 < hi && raw[lo] == '\r' && raw[lo + 1] == '\n' {
+                lo = lo + 2
+            } else if lo < hi && raw[lo] == '\n' {
+                lo = lo + 1
+            }
+        }
+    }
+    if do_right {
+        if greedy {
+            while hi > lo && is_trim_ws(raw[hi - 1]) { hi = hi - 1 }
+        } else {
+            while hi > lo && is_trim_horiz(raw[hi - 1]) { hi = hi - 1 }
+        }
+    }
+    if hi > lo {
+        budget.check_output(out.len() + (hi - lo))?
+        out.push_str_range(src, lo, hi - lo)
+    }
+}
+
+// ============================================================
+// Public Render Entry Points (internal implementation)
+// ============================================================
+
+/// Render a parsed `Template` into a `std.text.Builder` using `TemplateContext` and the active `Host` service.
+pub fn render_into_with_host(
+    tmpl: Template,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    if !tmpl.has_liquid {
+        if ctx.options.max_output_size > 0u64 && tmpl.source.len() > ctx.options.max_output_size {
+            fail render_err(.ResourceLimit, "The maximum template output size (${ctx.options.max_output_size}) was exceeded")
+        }
+        out.push_str(tmpl.source)
+        return
+    }
+    let eff_trim = ctx.options.trimming.bits | tmpl.parser_trimming.bits
+    let eff_greedy = ctx.options.greedy && tmpl.parser_greedy
+    let st = EvalState.new(ctx.options, eff_trim, eff_greedy)
+    eval_stmts(tmpl.source, tmpl.stmts, mut st, mut ctx, mut out, false)?
+}
+
+/// Render a parsed `Template` to a `str` using `TemplateContext` and the active `Host` service.
+pub fn render_with_host(
+    tmpl: Template,
+    mut ctx: TemplateContext,
+) -> str needs { Host } fails { Error } {
+    let cap = std.num.max(tmpl.source.len() + 64u64, std.num.min(ctx.options.output_buffer_size, 65536u64))
+    let out = std.text.Builder.new()
+    out.reserve(cap)
+    render_into_with_host(tmpl, mut ctx, mut out)?
+    out.finish()
+}
+
+priv fn eval_stmts(
+    src: str,
+    stmts: Vec<Stmt>,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+    suppress_text: bool,
+) needs { Host } fails { Error } {
+    for stmt in stmts {
+        if !(st.signal is .Normal) {
+            break
+        }
+        if !st.pending_interrupts.is_empty() {
+            // Pending interrupt from an include inside a loop: emit text spans until first tag/output, then consume interrupt
+            if stmt is .TextSpan { start, end, adj, .. } {
+                if !suppress_text {
+                    emit_text_span(src, start, end, adj, st.trim_bits, st.greedy, mut out, st.budget)?
+                }
+                continue
+            }
+            if (try { st.pending_interrupts.pop()? }) is .Ok(sig) {
+                st.signal = sig
+                break
+            }
+        }
+        eval_stmt(src, stmt, mut st, mut ctx, mut out, suppress_text)?
+    }
+}
+
+priv fn eval_stmt(
+    src: str,
+    stmt: Stmt,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+    suppress_text: bool,
+) needs { Host } fails { Error } {
+    match stmt {
+        .TextSpan { start, end, adj, .. } => {
+            if !suppress_text {
+                emit_text_span(src, start, end, adj, st.trim_bits, st.greedy, mut out, st.budget)?
+            }
+        }
+        .NoOp { .. } => {}
+        .Output(expr) => {
+            st.budget.step()?
+            // Zero-copy fast path for static variable output (`{{ x }}`, `{{ product.name }}`, `{{ a.b.c }}`)
+            if !ctx.options.strict_variables && !Host.has_hooks() {
+                if expr is .Var { root, steps, all_static_props } && !root.is_empty() && all_static_props {
+                    if st.try_write_static_var(root, steps, ctx, mut out) {
+                        st.budget.check_output(out.len())?
+                        return
+                    }
+                }
+            }
+            let val = eval_expr(expr, mut st, ctx)?
+            write_output_val(val, ctx.options.encoder, Host.has_encoder(), mut out)
+            st.budget.check_output(out.len())?
+        }
+        .Assign { name, value } => {
+            st.budget.step()?
+            let val = eval_expr(value, mut st, ctx)?
+            let final_val = if Host.has_hooks() {
+                Host.on_assign(name, move val)?
+            } else {
+                move val
+            }
+            st.set_assign(name, move final_val)
+        }
+        .Capture { name, body } => {
+            st.budget.step()?
+            let cap_buf = std.text.Builder.new()
+            eval_stmts(src, body, mut st, mut ctx, mut cap_buf, false)?
+            let cap_str = cap_buf.finish()
+            let final_str = if Host.has_hooks() {
+                Host.on_capture(name, move cap_str)?
+            } else {
+                move cap_str
+            }
+            // Record in ctx.captured too (useful for hosts like bouze)
+            let updated = false
+            for i in 0..ctx.captured.len() {
+                if ctx.captured[i].key == name {
+                    ctx.captured[i].value = .Str(final_str.clone())
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                ctx.captured.push(Entry { key: name.clone(), value: .Str(final_str.clone()) })
+            }
+            st.set_assign(name, .RawStr(move final_str))
+        }
+        .If { branches, else_body, is_blank } => {
+            st.budget.step()?
+            let sup = suppress_text || is_blank
+            let ran = false
+            for br in branches {
+                let cv = eval_expr(br.cond, mut st, ctx)?
+                if cv.is_truthy() {
+                    eval_stmts(src, br.body, mut st, mut ctx, mut out, sup)?
+                    ran = true
+                    break
+                }
+            }
+            if !ran {
+                eval_stmts(src, else_body, mut st, mut ctx, mut out, sup)?
+            }
+        }
+        .Unless { cond, elsif_branches, body, else_body, is_blank } => {
+            st.budget.step()?
+            let sup = suppress_text || is_blank
+            let cv = eval_expr(cond, mut st, ctx)?
+            if !cv.is_truthy() {
+                eval_stmts(src, body, mut st, mut ctx, mut out, sup)?
+            } else {
+                let ran = false
+                for br in elsif_branches {
+                    let ecv = eval_expr(br.cond, mut st, ctx)?
+                    if ecv.is_truthy() {
+                        eval_stmts(src, br.body, mut st, mut ctx, mut out, sup)?
+                        ran = true
+                        break
+                    }
+                }
+                if !ran {
+                    eval_stmts(src, else_body, mut st, mut ctx, mut out, sup)?
+                }
+            }
+        }
+        .Case { target, blocks, is_blank } => {
+            st.budget.step()?
+            let sup = suppress_text || is_blank
+            let tv = eval_expr(target, mut st, ctx)?
+            let matched = false
+            for blk in blocks {
+                match blk {
+                    .When { values, body } => {
+                        for ve in values {
+                            let vv = eval_expr(ve, mut st, ctx)?
+                            if value_eq(tv, vv) {
+                                matched = true
+                                eval_stmts(src, body, mut st, mut ctx, mut out, sup)?
+                                if !(st.signal is .Normal) {
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    .Else { body } => {
+                        if !matched {
+                            eval_stmts(src, body, mut st, mut ctx, mut out, sup)?
+                            if !(st.signal is .Normal) {
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .IfChanged { body } => {
+            st.budget.step()?
+            let cap_buf = std.text.Builder.new()
+            eval_stmts(src, body, mut st, mut ctx, mut cap_buf, false)?
+            let current = cap_buf.finish()
+            let changed = match st.ifchanged_prev {
+                .None => true
+                .Some(prev) => prev != current
+            }
+            if changed {
+                st.ifchanged_prev = .Some(current.clone())
+                out.push_str(current)
+                st.budget.check_output(out.len())?
+            }
+        }
+        .For { var_name, collection, collection_name, limit, offset, reversed, body, else_body, is_blank } => {
+            st.budget.step()?
+            eval_for_stmt(src, var_name, collection, collection_name, limit, offset, reversed, body, else_body, is_blank, mut st, mut ctx, mut out, suppress_text)?
+        }
+        .TableRow { var_name, collection, cols, limit, offset, body } => {
+            st.budget.step()?
+            eval_tablerow_stmt(src, var_name, collection, cols, limit, offset, body, mut st, mut ctx, mut out)?
+        }
+        .Include { template_expr, with_expr, for_expr, alias, args } => {
+            st.budget.step()?
+            eval_include_stmt(template_expr, with_expr, for_expr, alias, args, mut st, mut ctx, mut out)?
+        }
+        .Render { template_name, with_expr, for_expr, alias, args } => {
+            st.budget.step()?
+            eval_render_stmt(template_name, with_expr, for_expr, alias, args, mut st, mut ctx, mut out)?
+        }
+        .Break => {
+            st.budget.step()?
+            st.signal = .Break
+        }
+        .Continue => {
+            st.budget.step()?
+            st.signal = .Continue
+        }
+        .Increment(name) => {
+            st.budget.step()?
+            let cur = st.counters.lookup(name) ?? 0i64
+            st.counters.insert(name.clone(), cur + 1i64)
+            out.push_i64(cur)
+            st.budget.check_output(out.len())?
+        }
+        .Decrement(name) => {
+            st.budget.step()?
+            let cur = (st.counters.lookup(name) ?? 0i64) - 1i64
+            st.counters.insert(name.clone(), cur)
+            out.push_i64(cur)
+            st.budget.check_output(out.len())?
+        }
+        .Cycle { group, items, unnamed_key } => {
+            st.budget.step()?
+            let key = match group {
+                .Some(ge) => {
+                    let gv = eval_expr(ge, mut st, ctx)?
+                    let gs = if gv.is_strict_nil() { "" } else { gv.to_liquid_str() }
+                    "named_$gs"
+                }
+                .None => unnamed_key.clone()
+            }
+            let iter = st.cycles.lookup(key) ?? 0u64
+            let chosen: Value = if iter < items.len() {
+                eval_expr(items[iter], mut st, ctx)?
+            } else {
+                .Nil
+            }
+            write_output_val(chosen, ctx.options.encoder, Host.has_encoder(), mut out)
+            st.budget.check_output(out.len())?
+            let next_iter = iter + 1u64
+            let wrapped = if items.is_empty() || next_iter >= items.len() { 0u64 } else { next_iter }
+            st.cycles.insert(move key, wrapped)
+        }
+    }
+}
+
+priv fn eval_for_stmt(
+    src: str,
+    var_name: str,
+    collection: Expr,
+    collection_name: str,
+    limit: Option<Expr>,
+    offset: OffsetSpec,
+    reversed: bool,
+    body: Vec<Stmt>,
+    else_body: Vec<Stmt>,
+    is_blank: bool,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+    suppress_text: bool,
+) needs { Host } fails { Error } {
+    let sup = suppress_text || is_blank
+    let loop_name = if !collection_name.is_empty() { "$var_name-$collection_name" } else { var_name.clone() }
+    let ci = ctx.options.case_insensitive_keys
+
+    // Zero-copy fast path: iterating over an unshadowed `ctx.data` array without cloning the array or elements!
+    let borrowed_data_idx: Option<u64> = .None
+    if !st.is_render_isolated {
+        if collection is .Var { root, steps, .. } && !root.is_empty() && steps.is_empty() {
+            if !st.has_local(root, ci) {
+                for di in 0..ctx.data.len() {
+                    if key_matches(ctx.data[di].key, root, ci) {
+                        if ctx.data[di].value is .Array(_) {
+                            borrowed_data_idx = .Some(di)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if borrowed_data_idx is .Some(di) {
+        let raw_len: u64 = match ctx.data[di].value {
+            .Array(xs) => xs.len()
+            _ => 0u64
+        }
+        let start_i64: i64 = match offset {
+            .None => 0i64
+            .Continue => (st.for_offsets.lookup(loop_name) ?? 0u64).to_i64()
+            .Expr(oe) => {
+                let ov = eval_expr(oe, mut st, ctx)?
+                eval_for_int_arg("offset", ov)?
+            }
+        }
+        let limit_opt: Option<i64> = match limit {
+            .Some(le) => {
+                let lv = eval_expr(le, mut st, ctx)?
+                .Some(eval_for_int_arg("limit", lv)?)
+            }
+            .None => .None
+        }
+        let start_idx: u64 = if start_i64 <= 0i64 { 0u64 } else { std.num.min(start_i64.to_u64(), raw_len) }
+        let avail: u64 = raw_len - start_idx
+        let count: u64 = match limit_opt {
+            .Some(lim) => {
+                if lim <= 0i64 {
+                    0u64
+                } else if start_i64 < 0i64 {
+                    if start_i64 <= -lim { 0u64 } else { std.num.min(avail, (lim + start_i64).to_u64()) }
+                } else {
+                    std.num.min(avail, lim.to_u64())
+                }
+            }
+            .None => avail
+        }
+        let next_off: u64 = if start_i64 < 0i64 {
+            let c_i64 = count.to_i64()
+            if start_i64 <= -c_i64 { 0u64 } else { (start_i64 + c_i64).to_u64() }
+        } else {
+            let s_u = start_i64.to_u64()
+            if s_u > 9223372036854775807u64 - count { 9223372036854775807u64 } else { s_u + count }
+        }
+        st.for_offsets.insert(loop_name.clone(), next_off)
+        if count == 0u64 {
+            eval_stmts(src, else_body, mut st, mut ctx, mut out, sup)?
+            return
+        }
+        let frame_idx = st.frames.len()
+        st.frames.push(ScopeFrame {
+            entries: [],
+            write_through: true,
+            has_borrow: true,
+            borrow_var: var_name.clone(),
+            borrow_data_idx: di,
+            borrow_elem_idx: 0u64,
+        })
+        let fl_idx = st.forloops.len()
+        st.forloops.push(ForLoopFrame { idx: 0u64, total: count, name: loop_name, is_render_loop: false })
+        for iter in 0..count {
+            st.budget.step()?
+            let item_idx = if reversed { start_idx + count - 1u64 - iter } else { start_idx + iter }
+            st.forloops[fl_idx].idx = iter
+            st.frames[frame_idx].borrow_elem_idx = item_idx
+            eval_stmts(src, body, mut st, mut ctx, mut out, sup)?
+            match st.signal {
+                .Break => { st.signal = .Normal; break }
+                .Continue => { st.signal = .Normal }
+                .Normal => {}
+            }
+        }
+        let _ = try { st.forloops.pop()? }
+        let _ = try { st.frames.pop()? }
+        if (try { st.pending_interrupts.pop()? }) is .Ok(sig) {
+            st.signal = sig
+        }
+        return
+    }
+
+    let coll_val = eval_expr(collection, mut st, ctx)?
+
+    // Evaluate offset & limit (note: Liquid evaluates offset/limit even if collection is empty? Check order!)
+    let is_string = coll_val.is_string()
+    let raw_items: Vec<Value> = match move coll_val {
+        .Array(xs) => move xs
+        .Range { start, end } => {
+            let len = Value.range_len(start, end)
+            st.budget.check_collection(len)?
+            let xs: Vec<Value> = Vec.with_capacity(len)
+            for i in 0..len {
+                xs.push(.Int(start + i.to_i64()))
+            }
+            move xs
+        }
+        .Object(entries) => {
+            let pairs: Vec<Value> = Vec.with_capacity(entries.len())
+            for e in move entries {
+                pairs.push(.Array([.Str(move e.key), move e.value]))
+            }
+            move pairs
+        }
+        .Str(s) => if s.is_empty() { [] } else { [.Str(move s)] }
+        .RawStr(s) => if s.is_empty() { [] } else { [.RawStr(move s)] }
+        .BinaryStr { text, raw_bytes } => if text.is_empty() { [] } else { [.BinaryStr { text: move text, raw_bytes: move raw_bytes }] }
+        _ => []
+    }
+
+    let raw_len = raw_items.len()
+    let start_i64: i64 = match offset {
+        .None => 0i64
+        .Continue => (st.for_offsets.lookup(loop_name) ?? 0u64).to_i64()
+        .Expr(oe) => {
+            let ov = eval_expr(oe, mut st, ctx)?
+            eval_for_int_arg("offset", ov)?
+        }
+    }
+    let limit_opt: Option<i64> = match limit {
+        .Some(le) => {
+            let lv = eval_expr(le, mut st, ctx)?
+            .Some(eval_for_int_arg("limit", lv)?)
+        }
+        .None => .None
+    }
+
+    let start_idx: u64 = if is_string || start_i64 <= 0i64 {
+        0u64
+    } else {
+        std.num.min(start_i64.to_u64(), raw_len)
+    }
+
+    let avail: u64 = if is_string { raw_len } else { raw_len - start_idx }
+    let count: u64 = if is_string {
+        avail
+    } else {
+        match limit_opt {
+            .Some(lim) => {
+                if lim <= 0i64 {
+                    0u64
+                } else if start_i64 < 0i64 {
+                    if start_i64 <= -lim { 0u64 } else { std.num.min(avail, (lim + start_i64).to_u64()) }
+                } else {
+                    std.num.min(avail, lim.to_u64())
+                }
+            }
+            .None => avail
+        }
+    }
+
+    // Update `offset: continue` cursor: `max(0, start_i64 + count)` (matches negative offset + continue in Liquid)
+    if !is_string {
+        let next_off: u64 = if start_i64 < 0i64 {
+            let c_i64 = count.to_i64()
+            if start_i64 <= -c_i64 { 0u64 } else { (start_i64 + c_i64).to_u64() }
+        } else {
+            let s_u = start_i64.to_u64()
+            if s_u > 9223372036854775807u64 - count { 9223372036854775807u64 } else { s_u + count }
+        }
+        st.for_offsets.insert(loop_name.clone(), next_off)
+    }
+
+    if count == 0u64 {
+        eval_stmts(src, else_body, mut st, mut ctx, mut out, sup)?
+        return
+    }
+
+    let frame_idx = st.frames.len()
+    st.frames.push(ScopeFrame {
+        entries: [Entry { key: var_name.clone(), value: .Nil }],
+        write_through: true,
+        has_borrow: false,
+        borrow_var: "",
+        borrow_data_idx: 0u64,
+        borrow_elem_idx: 0u64,
+    })
+    let fl_idx = st.forloops.len()
+    st.forloops.push(ForLoopFrame { idx: 0u64, total: count, name: loop_name, is_render_loop: false })
+
+    for iter in 0..count {
+        st.budget.step()?
+        let item_idx = if reversed { start_idx + count - 1u64 - iter } else { start_idx + iter }
+        st.forloops[fl_idx].idx = iter
+        st.frames[frame_idx].entries[0].value = std.mem.replace(mut raw_items[item_idx], .Nil)
+        eval_stmts(src, body, mut st, mut ctx, mut out, sup)?
+        match st.signal {
+            .Break => { st.signal = .Normal; break }
+            .Continue => { st.signal = .Normal }
+            .Normal => {}
+        }
+    }
+
+    let _ = try { st.forloops.pop()? }
+    let _ = try { st.frames.pop()? }
+    // Pop any pending interrupt left over from an include inside this loop
+    if (try { st.pending_interrupts.pop()? }) is .Ok(sig) {
+        st.signal = sig
+    }
+}
+
+priv fn eval_for_int_arg(name: str, v: Value) -> i64 fails { Error } {
+    if v.is_strict_nil() {
+        return 0i64
+    }
+    match v {
+        .Int(n) => n
+        .BigInt(bi) => bi.to_i64_checked() ?? (if bi.is_neg() { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 })
+        .Float(f) => f.trunc().to_i64()
+        .Str(s) | .RawStr(s) => {
+            if parse_strict_int(s) is .Some(n) {
+                n
+            } else {
+                fail render_err(.InvalidArguments, "for $name must be an integer, got '$s'")
+            }
+        }
+        _ => fail render_err(.InvalidArguments, "for $name must be a number")
+    }
+}
+
+priv fn eval_loop_int_arg(name: str, v: Value) -> i64 fails { Error } {
+    if v.is_strict_nil() {
+        return 0i64
+    }
+    match v {
+        .Int(n) => n
+        .BigInt(bi) => bi.to_i64_checked() ?? (if bi.is_neg() { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 })
+        .Float(f) => f.trunc().to_i64()
+        .Str(s) | .RawStr(s) => parse_ruby_to_i(s)
+        _ => fail render_err(.InvalidArguments, "for/tablerow $name must be a number")
+    }
+}
+
+priv fn eval_tablerow_stmt(
+    src: str,
+    var_name: str,
+    collection: Expr,
+    cols_expr: Option<Expr>,
+    limit_expr: Option<Expr>,
+    offset_expr: Option<Expr>,
+    body: Vec<Stmt>,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    let coll_val = eval_expr(collection, mut st, ctx)?
+    // Like Liquid/Fluid: nil, undefined, and false render nothing at all (not even an empty row)
+    if coll_val is .Nil | .Undefined | .Bool(false) {
+        return
+    }
+    let is_string = coll_val.is_string()
+    let raw_items: Vec<Value> = match move coll_val {
+        .Array(xs) => move xs
+        .Range { start, end } => {
+            let len = Value.range_len(start, end)
+            st.budget.check_collection(len)?
+            let xs: Vec<Value> = Vec.with_capacity(len)
+            for i in 0..len { xs.push(.Int(start + i.to_i64())) }
+            move xs
+        }
+        .Object(entries) => {
+            let pairs: Vec<Value> = Vec.with_capacity(entries.len())
+            for e in move entries { pairs.push(.Array([.Str(move e.key), move e.value])) }
+            move pairs
+        }
+        .Str(s) => if s.is_empty() { [] } else { [.Str(move s)] }
+        .RawStr(s) => if s.is_empty() { [] } else { [.RawStr(move s)] }
+        .BinaryStr { text, raw_bytes } => if text.is_empty() { [] } else { [.BinaryStr { text: move text, raw_bytes: move raw_bytes }] }
+        _ => []
+    }
+
+    let raw_len = raw_items.len()
+    let start_i64: i64 = match offset_expr {
+        .Some(oe) => eval_loop_int_arg("offset", eval_expr(oe, mut st, ctx)?)?
+        .None => 0i64
+    }
+    let limit_opt: Option<i64> = match limit_expr {
+        .Some(le) => .Some(eval_loop_int_arg("limit", eval_expr(le, mut st, ctx)?)?)
+        .None => .None
+    }
+    let cols_opt: Option<i64> = match cols_expr {
+        .Some(ce) => .Some(eval_loop_int_arg("cols", eval_expr(ce, mut st, ctx)?)?)
+        .None => .None
+    }
+
+    let start_idx: u64 = if is_string || start_i64 <= 0i64 {
+        0u64
+    } else {
+        std.num.min(start_i64.to_u64(), raw_len)
+    }
+    let avail: u64 = if is_string { raw_len } else { raw_len - start_idx }
+    let count: u64 = if is_string {
+        avail
+    } else {
+        match limit_opt {
+            .Some(lim) => {
+                if lim <= 0i64 {
+                    0u64
+                } else if start_i64 < 0i64 {
+                    if start_i64 <= -lim { 0u64 } else { std.num.min(avail, (lim + start_i64).to_u64()) }
+                } else {
+                    std.num.min(avail, lim.to_u64())
+                }
+            }
+            .None => avail
+        }
+    }
+
+    if count == 0u64 {
+        out.push_str("<tr class=\"row1\">\n</tr>\n")
+        st.budget.check_output(out.len())?
+        return
+    }
+
+    let cols: i64 = match cols_opt {
+        .Some(c) => c
+        .None => count.to_i64()
+    }
+
+    let frame_idx = st.frames.len()
+    st.frames.push(ScopeFrame {
+        entries: [Entry { key: var_name.clone(), value: .Nil }],
+        write_through: true,
+        has_borrow: false,
+        borrow_var: "",
+        borrow_data_idx: 0u64,
+        borrow_elem_idx: 0u64,
+    })
+    let tr_idx = st.tablerowloops.len()
+    st.tablerowloops.push(TableRowFrame { idx: 0u64, total: count, row: 1u64, col: 1u64, cols })
+
+    out.push_str("<tr class=\"row1\">\n")
+    for iter in 0..count {
+        st.budget.step()?
+        let cur_col = st.tablerowloops[tr_idx].col
+        let cur_row = st.tablerowloops[tr_idx].row
+        st.tablerowloops[tr_idx].idx = iter
+        st.frames[frame_idx].entries[0].value = std.mem.replace(mut raw_items[start_idx + iter], .Nil)
+
+        out.push_str("<td class=\"col")
+        out.push_u64(cur_col)
+        out.push_str("\">")
+        eval_stmts(src, body, mut st, mut ctx, mut out, false)?
+        out.push_str("</td>")
+        st.budget.check_output(out.len())?
+
+        let sig = st.signal
+        if sig is .Break {
+            st.signal = .Normal
+            break
+        }
+        let col_last = cur_col.to_i64() == cols
+        let is_last = iter + 1u64 == count
+        if col_last && !is_last {
+            out.push_str("</tr>\n<tr class=\"row")
+            out.push_u64(cur_row + 1u64)
+            out.push_str("\">")
+        }
+        if col_last {
+            st.tablerowloops[tr_idx].col = 1u64
+            st.tablerowloops[tr_idx].row = cur_row + 1u64
+        } else {
+            st.tablerowloops[tr_idx].col = cur_col + 1u64
+        }
+        if sig is .Continue {
+            st.signal = .Normal
+        }
+    }
+    out.push_str("</tr>\n")
+    st.budget.check_output(out.len())?
+
+    let _ = try { st.tablerowloops.pop()? }
+    let _ = try { st.frames.pop()? }
+    if (try { st.pending_interrupts.pop()? }) is .Ok(sig) {
+        st.signal = sig
+    }
+}
+
+priv fn load_partial_template(name: str, mut ctx: TemplateContext) -> LoadedPartial needs { Host } fails { Error } {
+    // 1. Check host loader first (supports bouze's pre-parsed include cache!)
+    if Host.load_template(name)? is .Some(lp) {
+        return move lp
+    }
+    let ext = ctx.options.default_file_extension
+    // 2. Check cached parsed partials in ctx (exact name, then name + ext)
+    if ctx.parsed_partials.get_view(name) is .Some(t) {
+        return .Parsed(t.to_owned())
+    }
+    let with_ext = if !ext.is_empty() && !name.ends_with(ext) { "$name$ext" } else { name.clone() }
+    if with_ext != name {
+        if ctx.parsed_partials.get_view(with_ext) is .Some(t) {
+            return .Parsed(t.to_owned())
+        }
+    }
+    // 3. Check raw partials map in ctx
+    let src_opt: Option<(str, str)> = if ctx.partials.get_view(name) is .Some(s) {
+        .Some((name.clone(), s.to_owned()))
+    } else if with_ext != name {
+        if ctx.partials.get_view(with_ext) is .Some(s) {
+            .Some((with_ext.clone(), s.to_owned()))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((resolved_key, raw_src)) = src_opt else {
+        fail render_err(.TemplateNotFound, "template '$name' not found")
+    }
+    let p_opts = ctx.options.parser_options
+    p_opts.trimming = ctx.options.trimming
+    p_opts.greedy = ctx.options.greedy
+    let parsed = parse_with(raw_src, p_opts)?
+    ctx.parsed_partials.insert(resolved_key, parsed.clone())
+    .Parsed(move parsed)
+}
+
+priv fn basename_without_ext(path: str) -> str {
+    // Strip directory prefix after last '/' or '\'
+    let start: u64 = 0
+    let raw: [u8] = path
+    for i in 0..raw.len() {
+        if raw[i] == '/' || raw[i] == '\\' {
+            start = i + 1
+        }
+    }
+    let base = path[start..raw.len()]
+    // Strip extension after last '.'
+    let dot: Option<u64> = try { base.rfind(".")? }
+    match dot {
+        .Some(d) if d > 0 => base[0..d].clone()
+        _ => base.clone()
+    }
+}
+
+priv fn eval_include_stmt(
+    template_expr: Expr,
+    with_expr: Option<Expr>,
+    for_expr: Option<Expr>,
+    alias: str,
+    args: Vec<NamedArg>,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    if st.is_render_isolated {
+        fail render_err(.IncludeNotAllowed, "include tag is not allowed inside render")
+    }
+    st.budget.recursion_depth = st.budget.recursion_depth + 1u64
+    if st.budget.max_recursion > 0u64 && st.budget.recursion_depth > st.budget.max_recursion {
+        fail render_err(.ResourceLimit, "maximum include recursion depth (${st.budget.max_recursion}) exceeded")
+    }
+    defer { st.budget.recursion_depth = st.budget.recursion_depth - 1u64 }
+
+    let tv = eval_expr(template_expr, mut st, ctx)?
+    if !tv.is_string() {
+        fail render_err(.InvalidArguments, "include template name must be a string")
+    }
+    let tmpl_name = tv.to_liquid_str()
+    let loaded = load_partial_template(tmpl_name, mut ctx)?
+
+    let tmpl = match move loaded {
+        .PlainText(txt) => {
+            out.push_str(txt)
+            st.budget.check_output(out.len())?
+            return
+        }
+        .Source(raw_s) => {
+            let p_opts = ctx.options.parser_options
+            p_opts.trimming = ctx.options.trimming
+            p_opts.greedy = ctx.options.greedy
+            parse_with(raw_s, p_opts)?
+        }
+        .Parsed(t) => move t
+    }
+
+    let var_name = if !alias.is_empty() { alias.clone() } else { basename_without_ext(tmpl_name) }
+
+    // Evaluate bound value BEFORE keyword args (per Liquid)
+    let bound_val: Value = if with_expr is .Some(we) {
+        eval_expr(we, mut st, ctx)?
+    } else if for_expr is .Some(fe) {
+        eval_expr(fe, mut st, ctx)?
+    } else {
+        // Look up variable named like template (without default extension)
+        let ext = ctx.options.default_file_extension
+        let lookup_name = if !ext.is_empty() && tmpl_name.ends_with(ext) {
+            tmpl_name[0..tmpl_name.len() - ext.len()].clone()
+        } else {
+            tmpl_name.clone()
+        }
+        resolve_root_silent(lookup_name, st, ctx)
+    }
+
+    let evaled_args: Vec<Entry> = Vec.with_capacity(args.len())
+    for a in args {
+        let av = eval_expr(a.value, mut st, ctx)?
+        evaled_args.push(Entry { key: a.name.clone(), value: move av })
+    }
+
+    st.frames.push(ScopeFrame.empty(true))
+    for e in move evaled_args {
+        st.set_own(e.key, move e.value)
+    }
+
+    let should_iterate = match bound_val {
+        .Array(_) | .Range { .. } => true
+        _ => false
+    }
+
+    if !should_iterate {
+        st.set_own(var_name, move bound_val)
+        eval_stmts(tmpl.source, tmpl.stmts, mut st, mut ctx, mut out, false)?
+    } else {
+        let items: Vec<Value> = match move bound_val {
+            .Array(xs) => move xs
+            .Range { start, end } => {
+                let len = Value.range_len(start, end)
+                st.budget.check_collection(len)?
+                let xs: Vec<Value> = Vec.with_capacity(len)
+                for i in 0..len { xs.push(.Int(start + i.to_i64())) }
+                move xs
+            }
+            _ => []
+        }
+        for i in 0..items.len() {
+            st.budget.step()?
+            if !(st.signal is .Normal) {
+                st.pending_interrupts.push(st.signal)
+                st.signal = .Normal
+            }
+            st.set_own(var_name, items[i].clone())
+            eval_stmts(tmpl.source, tmpl.stmts, mut st, mut ctx, mut out, false)?
+        }
+    }
+
+    let _ = try { st.frames.pop()? }
+}
+
+priv fn eval_render_stmt(
+    template_name: str,
+    with_expr: Option<Expr>,
+    for_expr: Option<Expr>,
+    alias: str,
+    args: Vec<NamedArg>,
+    mut st: EvalState,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    st.budget.recursion_depth = st.budget.recursion_depth + 1u64
+    if st.budget.max_recursion > 0u64 && st.budget.recursion_depth > st.budget.max_recursion {
+        fail render_err(.ResourceLimit, "maximum render recursion depth (${st.budget.max_recursion}) exceeded")
+    }
+    defer { st.budget.recursion_depth = st.budget.recursion_depth - 1u64 }
+
+    let loaded = load_partial_template(template_name, mut ctx)?
+    let tmpl = match move loaded {
+        .PlainText(txt) => {
+            out.push_str(txt)
+            st.budget.check_output(out.len())?
+            return
+        }
+        .Source(raw_s) => {
+            let p_opts = ctx.options.parser_options
+            p_opts.trimming = ctx.options.trimming
+            p_opts.greedy = ctx.options.greedy
+            parse_with(raw_s, p_opts)?
+        }
+        .Parsed(t) => move t
+    }
+
+    let var_name = if !alias.is_empty() { alias.clone() } else { basename_without_ext(template_name) }
+
+    let has_with = with_expr is .Some(_)
+    let has_for = for_expr is .Some(_)
+    let bound_val: Value = if with_expr is .Some(we) {
+        eval_expr(we, mut st, ctx)?
+    } else if for_expr is .Some(fe) {
+        eval_expr(fe, mut st, ctx)?
+    } else {
+        .Nil
+    }
+
+    let evaled_args: Vec<Entry> = Vec.with_capacity(args.len())
+    for a in args {
+        let av = eval_expr(a.value, mut st, ctx)?
+        let final_av = if Host.has_hooks() { Host.on_assign(a.name, move av)? } else { move av }
+        evaled_args.push(Entry { key: a.name.clone(), value: move final_av })
+    }
+
+    if has_for && (bound_val is .Array(_) | .Range { .. } | .Object(_)) {
+        let items: Vec<Value> = match move bound_val {
+            .Array(xs) => move xs
+            .Range { start, end } => {
+                let len = Value.range_len(start, end)
+                st.budget.check_collection(len)?
+                let xs: Vec<Value> = Vec.with_capacity(len)
+                for i in 0..len { xs.push(.Int(start + i.to_i64())) }
+                move xs
+            }
+            .Object(es) => {
+                let pairs: Vec<Value> = Vec.with_capacity(es.len())
+                for e in move es { pairs.push(.Array([.Str(move e.key), move e.value])) }
+                move pairs
+            }
+            _ => []
+        }
+        let eff_trim = ctx.options.trimming.bits | tmpl.parser_trimming.bits
+        let eff_greedy = ctx.options.greedy && tmpl.parser_greedy
+        let total = items.len()
+        for i in 0..total {
+            st.budget.step()?
+            let sub = EvalState.isolated(st.budget, eff_trim, eff_greedy)
+            sub.forloops.push(ForLoopFrame { idx: i, total, name: "", is_render_loop: true })
+            for e in evaled_args {
+                sub.set_own(e.key, e.value.clone())
+            }
+            if !items[i].is_strict_nil() {
+                sub.set_own(var_name, items[i].clone())
+            }
+            eval_stmts(tmpl.source, tmpl.stmts, mut sub, mut ctx, mut out, false)?
+            st.budget = sub.budget
+        }
+        return
+    }
+
+    let eff_trim = ctx.options.trimming.bits | tmpl.parser_trimming.bits
+    let eff_greedy = ctx.options.greedy && tmpl.parser_greedy
+    let sub = EvalState.isolated(st.budget, eff_trim, eff_greedy)
+    for e in move evaled_args {
+        sub.set_own(e.key, move e.value)
+    }
+    if (has_with || has_for) && !bound_val.is_strict_nil() {
+        sub.set_own(var_name, move bound_val)
+    }
+    eval_stmts(tmpl.source, tmpl.stmts, mut sub, mut ctx, mut out, false)?
+    st.budget = sub.budget
+}
+
+// ============================================================
+// Expression Evaluator
+// ============================================================
+
+priv fn resolve_root_silent(name: str, st: EvalState, ctx: TemplateContext) -> Value needs { Host } {
+    let ci = ctx.options.case_insensitive_keys
+    let mp: Option<str> = .None
+    if st.try_resolve_static_local(name, [], ctx, ci, false, mut mp) is .Some(v) {
+        return move v
+    }
+    for e in ctx.options.global_values {
+        if key_matches(e.key, name, ci) {
+            return e.value.clone()
+        }
+    }
+    if !st.is_render_isolated && Host.has_resolver() {
+        if Host.resolve_var(name, []) is .Some(v) {
+            return move v
+        }
+    }
+    .Nil
+}
+
+priv fn resolve_root_var(name: str, st: EvalState, ctx: TemplateContext) -> Value needs { Host } fails { Error } {
+    let ci = ctx.options.case_insensitive_keys
+    let mp: Option<str> = .None
+    if st.try_resolve_static_local(name, [], ctx, ci, false, mut mp) is .Some(v) {
+        if !(v is .Undefined) {
+            return move v
+        }
+    }
+    for e in ctx.options.global_values {
+        if key_matches(e.key, name, ci) {
+            return e.value.clone()
+        }
+    }
+    if !st.is_render_isolated && Host.has_resolver() {
+        if Host.resolve_var(name, []) is .Some(v) {
+            return move v
+        }
+    }
+    handle_undefined_var(name, ctx)?
+}
+
+priv fn handle_undefined_var(name: str, ctx: TemplateContext) -> Value needs { Host } fails { Error } {
+    if ctx.options.strict_variables {
+        fail render_err(.UndefinedVariable, "Undefined variable '$name'")
+    }
+    if Host.has_hooks() {
+        if Host.on_undefined(name)? is .Some(v) {
+            return move v
+        }
+    }
+    .Undefined
+}
+
+priv fn eval_expr(expr: Expr, mut st: EvalState, ctx: TemplateContext) -> Value needs { Host } fails { Error } {
+    match expr {
+        .LitNil => .Nil
+        .LitBool(b) => .Bool(b)
+        .LitInt(v) => .Int(v)
+        .LitBigInt(bi) => .BigInt(bi.clone())
+        .LitFloat(f) => .Float(f)
+        .LitStr(s) => .Str(s.clone())
+        .LitEmpty => .Empty
+        .LitBlank => .Blank
+        .Var { root, steps, all_static_props } => {
+            let ci = ctx.options.case_insensitive_keys
+            let track_missing = ctx.options.strict_variables || Host.has_hooks()
+            if !root.is_empty() && all_static_props {
+                // Fast zero-copy path for `a.b.c`
+                let mp: Option<str> = .None
+                if st.try_resolve_static_local(root, steps, ctx, ci, track_missing, mut mp) is .Some(v) {
+                    if v is .Undefined {
+                        let uname = mp ?? root.clone()
+                        return handle_undefined_var(uname, ctx)?
+                    }
+                    return move v
+                }
+                for e in ctx.options.global_values {
+                    if key_matches(e.key, root, ci) {
+                        let gmp: Option<str> = .None
+                        let gv = walk_static_props(e.value, steps, 0u64, ci, track_missing, mut gmp)
+                        if gv is .Undefined {
+                            let uname = gmp ?? root.clone()
+                            return handle_undefined_var(uname, ctx)?
+                        }
+                        return move gv
+                    }
+                }
+                if !st.is_render_isolated && Host.has_resolver() {
+                    let props: Vec<str> = Vec.with_capacity(steps.len())
+                    for step in steps {
+                        if step is .Prop(p) { props.push(p.clone()) }
+                    }
+                    if Host.resolve_var(root, props) is .Some(v) {
+                        return move v
+                    }
+                }
+                return handle_undefined_var(root, ctx)?
+            }
+
+            // General path (bracketed root `{{ [x] }}` or dynamic indexers `a[b].c`)
+            let cur: Value = .Nil
+            let start_step: u64 = 0
+            if root.is_empty() {
+                if !steps.is_empty() {
+                    if steps[0] is .ExprIndex(idx_box) {
+                        let kv = eval_expr(idx_box.view(), mut st, ctx)?
+                        let key = kv.to_liquid_str()
+                        cur = resolve_root_var(key, st, ctx)?
+                        start_step = 1u64
+                    }
+                }
+            } else {
+                cur = resolve_root_var(root, st, ctx)?
+            }
+
+            for si in start_step..steps.len() {
+                let step_mp: Option<str> = .None
+                match steps[si] {
+                    .Prop(prop) => {
+                        cur = access_prop_val(cur, prop, ci, track_missing, mut step_mp)
+                    }
+                    .IntProp(idx) => {
+                        cur = access_index_val(cur, .Int(idx), ci, track_missing, mut step_mp)
+                    }
+                    .ExprIndex(idx_box) => {
+                        let iv = eval_expr(idx_box.view(), mut st, ctx)?
+                        cur = access_index_val(cur, iv, ci, track_missing, mut step_mp)
+                    }
+                }
+                if cur is .Undefined && step_mp is .Some(mname) {
+                    cur = handle_undefined_var(mname, ctx)?
+                }
+            }
+            move cur
+        }
+        .Range { start, end } => {
+            let sv = eval_expr(start.view(), mut st, ctx)?
+            let ev = eval_expr(end.view(), mut st, ctx)?
+            let lo = range_bound_to_i64(sv)?
+            let hi = range_bound_to_i64(ev)?
+            let len = Value.range_len(lo, hi)
+            if len > 2147483647u64 {
+                fail render_err(.ResourceLimit, "The range ($lo..$hi) has too many items.")
+            }
+            st.budget.check_collection(len)?
+            .Range { start: lo, end: hi }
+        }
+        .Filter { input, calls } => {
+            let start_ci: u64 = 0
+            let cur: Value = .Nil
+            let handled_first = false
+
+            // Host fast-path for `var.prop | host_filter` (e.g. bouze's `collections.post | previous_item`)
+            if !st.is_render_isolated && Host.has_custom_filters() && !calls.is_empty() {
+                let input_v = input.view()
+                if input_v is .Var { root, steps, all_static_props } && !root.is_empty() && all_static_props {
+                    if !st.has_local_or_data(root, ctx, ctx.options.case_insensitive_keys) {
+                        let first_call = calls[0]
+                        let eval_args: Vec<FilterArgValue> = Vec.with_capacity(first_call.args.len())
+                        for a in first_call.args {
+                            let av = eval_expr(a.value, mut st, ctx)?
+                            eval_args.push(FilterArgValue { name: a.name.clone(), value: move av })
+                        }
+                        let props: Vec<str> = Vec.with_capacity(steps.len())
+                        for step in steps {
+                            if step is .Prop(p) { props.push(p.clone()) }
+                        }
+                        let root_s = root.clone()
+                        let hvf = Host.apply_var_filter(first_call.name, root_s, props, eval_args)?
+                        match move hvf {
+                            .Some(v) => {
+                                cur = move v
+                                start_ci = 1u64
+                                handled_first = true
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+
+            if !handled_first {
+                cur = eval_expr(input.view(), mut st, ctx)?
+            }
+
+            let now_sec = Host.now_unix_sec() ?? ctx.options.now_unix_sec
+            for ci in start_ci..calls.len() {
+                st.budget.step()?
+                let call = calls[ci]
+                let eval_args: Vec<FilterArgValue> = Vec.with_capacity(call.args.len())
+                for a in call.args {
+                    let av = eval_expr(a.value, mut st, ctx)?
+                    eval_args.push(FilterArgValue { name: a.name.clone(), value: move av })
+                }
+
+                // 1. Check ctx.custom_filters (can override built-ins)
+                if !ctx.custom_filters.is_empty() {
+                    let matched_cf = false
+                    for cf in ctx.custom_filters {
+                        if cf.name == call.name {
+                            let f = cf.func
+                            let fr = f(cur, eval_args)
+                            match move fr {
+                                .Ok(v) => { cur = v.clone() }
+                                .Err(e) => fail e.clone()
+                            }
+                            matched_cf = true
+                            break
+                        }
+                    }
+                    if matched_cf {
+                        continue
+                    }
+                }
+                // 2. Check Host custom filters (can override built-ins)
+                if Host.has_custom_filters() {
+                    let hf = Host.apply_filter(call.name, cur, eval_args)?
+                    match move hf {
+                        .Some(res) => {
+                            cur = move res
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+                // 3. O(1) built-in filter dispatch
+                if !(call.builtin is .Custom) {
+                    let prev = std.mem.replace(mut cur, .Nil)
+                    cur = apply_builtin_filter(call.builtin, call.name, move prev, eval_args, ctx.options, mut st.budget, now_sec)?
+                } else if ctx.options.strict_filters {
+                    fail render_err(.UnknownFilter, "unknown filter '${call.name}'")
+                }
+                // Non-strict unknown filter passes `cur` through unchanged
+            }
+            move cur
+        }
+        .Not(inner) => {
+            let v = eval_expr(inner.view(), mut st, ctx)?
+            .Bool(!v.is_truthy())
+        }
+        .Binary { op, left, right } => {
+            match op {
+                .And => {
+                    let lv = eval_expr(left.view(), mut st, ctx)?
+                    if !lv.is_truthy() {
+                        return .Bool(false)
+                    }
+                    let rv = eval_expr(right.view(), mut st, ctx)?
+                    .Bool(rv.is_truthy())
+                }
+                .Or => {
+                    let lv = eval_expr(left.view(), mut st, ctx)?
+                    if lv.is_truthy() {
+                        return .Bool(true)
+                    }
+                    let rv = eval_expr(right.view(), mut st, ctx)?
+                    .Bool(rv.is_truthy())
+                }
+                _ => {
+                    let lv = eval_expr(left.view(), mut st, ctx)?
+                    let rv = eval_expr(right.view(), mut st, ctx)?
+                    .Bool(eval_bin_cmp(op, lv, rv)?)
+                }
+            }
+        }
+    }
+}
+
+priv fn range_bound_to_i64(v: Value) -> i64 fails { Error } {
+    match v {
+        .Int(n) => n
+        .Float(_) => fail render_err(.InvalidArguments, "range bound cannot be a float")
+        .BigInt(bi) => {
+            if (try { bi.to_i64_checked()? }) is .Ok(n) {
+                n
+            } else {
+                fail render_err(.InvalidArguments, "The range bound ${bi.to_str()} is out of range.")
+            }
+        }
+        .Str(s) | .RawStr(s) => match parse_liquid_str_num(s) {
+            .Int(n) => n
+            .Float(f) => {
+                let t = f.trunc()
+                if t >= -9223372036854775808.0 && t < 9223372036854775808.0 {
+                    t.to_i64()
+                } else {
+                    fail render_err(.InvalidArguments, "The range bound $s is out of range.")
+                }
+            }
+            .BigInt(bi) => {
+                if (try { bi.to_i64_checked()? }) is .Ok(n) {
+                    n
+                } else {
+                    fail render_err(.InvalidArguments, "The range bound ${bi.to_str()} is out of range.")
+                }
+            }
+        }
+        _ => 0i64
+    }
+}
+
+priv fn access_prop_val(v: Value, prop: str, ci: bool, track_missing: bool, mut missing_prop: Option<str>) -> Value {
+    match v {
+        .Object(entries) => {
+            for e in entries {
+                if key_matches(e.key, prop, ci) {
+                    return e.value.clone()
+                }
+            }
+            if prop == "size" { .Int(entries.len().to_i64()) }
+            else if prop == "first" && !entries.is_empty() {
+                .Array([.Str(entries[0].key.clone()), entries[0].value.clone()])
+            }
+            else if prop == "empty" { .Bool(entries.is_empty()) }
+            else if track_missing {
+                missing_prop = .Some(prop.clone())
+                .Undefined
+            }
+            else { .Nil }
+        }
+        .Array(xs) => {
+            if prop == "size" { .Int(xs.len().to_i64()) }
+            else if prop == "first" { if xs.is_empty() { .Nil } else { xs[0].clone() } }
+            else if prop == "last" { if xs.is_empty() { .Nil } else { xs[xs.len() - 1].clone() } }
+            else if prop == "empty" { .Bool(xs.is_empty()) }
+            else { .Nil }
+        }
+        .Range { start, end } => {
+            if prop == "size" { .Int(Value.range_len(start, end).to_i64()) }
+            else if prop == "first" { .Int(start) }
+            else if prop == "last" { .Int(end) }
+            else { .Nil }
+        }
+        .Str(s) | .RawStr(s) => {
+            if prop == "size" { .Int(utf8_codepoint_len(s).to_i64()) }
+            else if prop == "first" { utf8_first_char(s) }
+            else if prop == "last" { utf8_last_char(s) }
+            else { .Nil }
+        }
+        .BinaryStr { text, .. } => {
+            if prop == "size" { .Int(utf8_codepoint_len(text).to_i64()) }
+            else { .Nil }
+        }
+        .ForLoop(fl) => forloop_state_prop(fl, prop)
+        .TableRowLoop(tr) => {
+            let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
+            tablerowloop_prop(trf, prop)
+        }
+        _ => .Nil
+    }
+}
+
+priv fn access_index_val(v: Value, idx: Value, ci: bool, track_missing: bool, mut missing_prop: Option<str>) -> Value {
+    match v {
+        .Object(entries) => {
+            let key = idx.to_liquid_str()
+            for e in entries {
+                if key_matches(e.key, key, ci) {
+                    return e.value.clone()
+                }
+            }
+            if key == "size" { .Int(entries.len().to_i64()) }
+            else if key == "first" && !entries.is_empty() {
+                .Array([.Str(entries[0].key.clone()), entries[0].value.clone()])
+            }
+            else if key == "empty" { .Bool(entries.is_empty()) }
+            else if track_missing {
+                missing_prop = .Some(move key)
+                .Undefined
+            }
+            else { .Nil }
+        }
+        .Array(xs) => {
+            if idx.is_number() {
+                let i = match value_to_num(idx) {
+                    .Int(n) => n
+                    .Float(f) => f.trunc().to_i64()
+                    .BigInt(_) => return .Nil
+                }
+                let n = xs.len().to_i64()
+                let actual = if i < 0i64 { n + i } else { i }
+                if actual >= 0i64 && actual < n {
+                    xs[actual.to_u64()].clone()
+                } else {
+                    .Nil
+                }
+            } else if idx.is_string() {
+                access_prop_val(v, idx.to_liquid_str(), ci, false, mut missing_prop)
+            } else {
+                .Nil
+            }
+        }
+        .ForLoop(fl) => forloop_state_prop(fl, idx.to_liquid_str())
+        .TableRowLoop(tr) => {
+            let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
+            tablerowloop_prop(trf, idx.to_liquid_str())
+        }
+        .Str(_) | .RawStr(_) | .BinaryStr { .. } => {
+            if idx.is_string() {
+                access_prop_val(v, idx.to_liquid_str(), ci, false, mut missing_prop)
+            } else {
+                .Nil
+            }
+        }
+        .Range { .. } => {
+            if idx.is_string() {
+                access_prop_val(v, idx.to_liquid_str(), ci, false, mut missing_prop)
+            } else {
+                .Nil
+            }
+        }
+        _ => .Nil
+    }
+}
+
+priv fn eval_bin_cmp(op: BinOp, a: Value, b: Value) -> bool fails { Error } {
+    match op {
+        .Eq => value_eq(a, b)
+        .Ne => !value_eq(a, b)
+        .Lt => match compare_relational(a, b)? {
+            .Some(.Less) => true
+            _ => false
+        }
+        .Le => match compare_relational(a, b)? {
+            .Some(.Less) | .Some(.Equal) => true
+            _ => false
+        }
+        .Gt => match compare_relational(a, b)? {
+            .Some(.Greater) => true
+            _ => false
+        }
+        .Ge => match compare_relational(a, b)? {
+            .Some(.Greater) | .Some(.Equal) => true
+            _ => false
+        }
+        .Contains => {
+            if b.is_strict_nil() {
+                return false
+            }
+            match a {
+                .Str(s) | .RawStr(s) => s.contains(b.to_liquid_str())
+                .BinaryStr { text, .. } => text.contains(b.to_liquid_str())
+                .Array(xs) => {
+                    if b is .Bool(false) {
+                        return false
+                    }
+                    for x in xs {
+                        if value_eq(x, b) { return true }
+                    }
+                    false
+                }
+                .Object(entries) => {
+                    let key = b.to_liquid_str()
+                    for e in entries {
+                        if e.key == key { return true }
+                    }
+                    false
+                }
+                .Range { start, end } => {
+                    if !b.is_number() {
+                        false
+                    } else {
+                        let f = value_to_num(b).to_f64()
+                        f >= start.to_f64() && f <= end.to_f64()
+                    }
+                }
+                _ => false
+            }
+        }
+        .StartsWith => {
+            if b.is_strict_nil() { return false }
+            match a {
+                .Str(s) | .RawStr(s) => s.starts_with(b.to_liquid_str())
+                .Array(xs) => !xs.is_empty() && value_eq(xs[0], b)
+                _ => false
+            }
+        }
+        .EndsWith => {
+            if b.is_strict_nil() { return false }
+            match a {
+                .Str(s) | .RawStr(s) => s.ends_with(b.to_liquid_str())
+                .Array(xs) => !xs.is_empty() && value_eq(xs[xs.len() - 1], b)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}

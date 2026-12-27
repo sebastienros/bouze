@@ -1,0 +1,334 @@
+namespace liquid
+
+/// Source byte span recorded when `ParserOptions.track_statement_locations` is enabled.
+@derive(Copy, Eq, Show)
+pub struct SourceSpan {
+    pub offset: u64,
+    pub length: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Built-in filters resolved to an integer enum at parse time for O(1) jump-table dispatch.
+@derive(Copy, Eq, Show)
+pub enum BuiltinFilter {
+    Custom,
+    // Math
+    Abs,
+    AtLeast,
+    AtMost,
+    Ceil,
+    DividedBy,
+    Floor,
+    Minus,
+    Modulo,
+    Plus,
+    Round,
+    Times,
+    // Array
+    Compact,
+    Concat,
+    Find,
+    FindIndex,
+    First,
+    Has,
+    Join,
+    Last,
+    Map,
+    Reject,
+    Reverse,
+    Size,
+    Slice,
+    Sort,
+    SortNatural,
+    Sum,
+    Uniq,
+    Where,
+    // String
+    Append,
+    Base64Decode,
+    Base64Encode,
+    Base64UrlSafeDecode,
+    Base64UrlSafeEncode,
+    Capitalize,
+    Downcase,
+    Escape,
+    EscapeOnce,
+    Handleize,
+    LStrip,
+    NewlineToBr,
+    Prepend,
+    Remove,
+    RemoveFirst,
+    RemoveLast,
+    Replace,
+    ReplaceFirst,
+    ReplaceLast,
+    RStrip,
+    Split,
+    Squish,
+    Strip,
+    StripHtml,
+    StripNewlines,
+    Truncate,
+    TruncateWords,
+    Upcase,
+    UrlDecode,
+    UrlEncode,
+    // Misc / Fluid
+    Date,
+    Default,
+    Json,
+    Raw,
+    TimeZone,
+}
+
+pub fn resolve_builtin_filter(name: str) -> BuiltinFilter {
+    match name {
+        "abs" => .Abs
+        "at_least" => .AtLeast
+        "at_most" => .AtMost
+        "ceil" => .Ceil
+        "divided_by" => .DividedBy
+        "floor" => .Floor
+        "minus" => .Minus
+        "modulo" => .Modulo
+        "plus" => .Plus
+        "round" => .Round
+        "times" => .Times
+        "compact" => .Compact
+        "concat" => .Concat
+        "find" => .Find
+        "find_index" => .FindIndex
+        "first" => .First
+        "has" => .Has
+        "join" => .Join
+        "last" => .Last
+        "map" => .Map
+        "reject" => .Reject
+        "reverse" => .Reverse
+        "size" => .Size
+        "slice" => .Slice
+        "sort" => .Sort
+        "sort_natural" => .SortNatural
+        "sum" => .Sum
+        "uniq" => .Uniq
+        "where" => .Where
+        "append" => .Append
+        "base64_decode" => .Base64Decode
+        "base64_encode" => .Base64Encode
+        "base64_url_safe_decode" => .Base64UrlSafeDecode
+        "base64_url_safe_encode" => .Base64UrlSafeEncode
+        "capitalize" => .Capitalize
+        "downcase" => .Downcase
+        "escape" | "h" => .Escape
+        "escape_once" => .EscapeOnce
+        "handle" | "handleize" => .Handleize
+        "lstrip" => .LStrip
+        "newline_to_br" => .NewlineToBr
+        "prepend" => .Prepend
+        "remove" => .Remove
+        "remove_first" => .RemoveFirst
+        "remove_last" => .RemoveLast
+        "replace" => .Replace
+        "replace_first" => .ReplaceFirst
+        "replace_last" => .ReplaceLast
+        "rstrip" => .RStrip
+        "split" => .Split
+        "squish" => .Squish
+        "strip" => .Strip
+        "strip_html" => .StripHtml
+        "strip_newlines" => .StripNewlines
+        "truncate" => .Truncate
+        "truncatewords" => .TruncateWords
+        "upcase" => .Upcase
+        "url_decode" => .UrlDecode
+        "url_encode" => .UrlEncode
+        "date" => .Date
+        "default" => .Default
+        "json" => .Json
+        "raw" => .Raw
+        "time_zone" => .TimeZone
+        _ => .Custom
+    }
+}
+
+pub enum IndexStep {
+    Prop(str),
+    IntProp(i64),
+    ExprIndex(Box<Expr>),
+}
+
+pub struct FilterArg {
+    pub name: str,
+    pub value: Expr,
+}
+
+pub struct FilterCall {
+    pub name: str,
+    pub builtin: BuiltinFilter,
+    pub args: Vec<FilterArg>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+    StartsWith,
+    EndsWith,
+    And,
+    Or,
+}
+
+pub enum Expr {
+    LitNil,
+    LitBool(bool),
+    LitInt(i64),
+    LitBigInt(std.bigint.BigInt),
+    LitFloat(f64),
+    LitStr(str),
+    LitEmpty,
+    LitBlank,
+    /// Variable path: `root` is identifier name (empty when starting with bracketed root like `[something]`).
+    Var { root: str, steps: Vec<IndexStep>, all_static_props: bool },
+    Range { start: Box<Expr>, end: Box<Expr> },
+    Filter { input: Box<Expr>, calls: Vec<FilterCall> },
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
+    Not(Box<Expr>),
+}
+
+pub struct IfBranch {
+    pub cond: Expr,
+    pub body: Vec<Stmt>,
+}
+
+pub enum CaseBlock {
+    When { values: Vec<Expr>, body: Vec<Stmt> },
+    Else { body: Vec<Stmt> },
+}
+
+pub struct NamedArg {
+    pub name: str,
+    pub value: Expr,
+}
+
+pub enum OffsetSpec {
+    None,
+    Continue,
+    Expr(Expr),
+}
+
+pub const ADJ_LEFT_TAG: u8 = 1u8
+pub const ADJ_LEFT_OUT: u8 = 2u8
+pub const ADJ_LEFT_FORCE: u8 = 4u8
+pub const ADJ_RIGHT_TAG: u8 = 8u8
+pub const ADJ_RIGHT_OUT: u8 = 16u8
+pub const ADJ_RIGHT_FORCE: u8 = 32u8
+
+pub enum Stmt {
+    /// Zero-copy slice `[start..end)` into `Template.source` (with adjacency flags for render-time trimming).
+    TextSpan { start: u64, end: u64, is_blank: bool, adj: u8 },
+    /// Comment / doc / no-op statement (`is_blank = false` for non-empty `{% doc %}`).
+    NoOp { is_blank: bool },
+    Output(Expr),
+    Assign { name: str, value: Expr },
+    Capture { name: str, body: Vec<Stmt> },
+    If {
+        branches: Vec<IfBranch>,
+        else_body: Vec<Stmt>,
+        is_blank: bool,
+    },
+    Unless {
+        cond: Expr,
+        elsif_branches: Vec<IfBranch>,
+        body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        is_blank: bool,
+    },
+    For {
+        var_name: str,
+        collection: Expr,
+        collection_name: str,
+        limit: Option<Expr>,
+        offset: OffsetSpec,
+        reversed: bool,
+        body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        is_blank: bool,
+    },
+    TableRow {
+        var_name: str,
+        collection: Expr,
+        cols: Option<Expr>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    Case {
+        target: Expr,
+        blocks: Vec<CaseBlock>,
+        is_blank: bool,
+    },
+    IfChanged {
+        body: Vec<Stmt>,
+    },
+    Include {
+        template_expr: Expr,
+        with_expr: Option<Expr>,
+        for_expr: Option<Expr>,
+        alias: str,
+        args: Vec<NamedArg>,
+    },
+    Render {
+        template_name: str,
+        with_expr: Option<Expr>,
+        for_expr: Option<Expr>,
+        alias: str,
+        args: Vec<NamedArg>,
+    },
+    Break,
+    Continue,
+    Increment(str),
+    Decrement(str),
+    Cycle {
+        group: Option<Expr>,
+        items: Vec<Expr>,
+        /// Precomputed static key for unnamed cycles (shared if literal-only, unique site id otherwise).
+        unnamed_key: str,
+    },
+}
+
+/// Immutable parsed Liquid template AST. Parse once, render many times (zero-copy literal spans into `source`).
+pub struct Template {
+    pub source: str,
+    pub stmts: Vec<Stmt>,
+    pub is_blank: bool,
+    pub has_liquid: bool,
+    pub locations: Vec<SourceSpan>,
+    pub parser_trimming: TrimmingFlags,
+    pub parser_greedy: bool,
+}
+
+pub fn Template.plain_text(source: str) -> Template {
+    let n = source.len()
+    let blank = is_blank_str(source)
+    let stmts: Vec<Stmt> = if n > 0 {
+        [.TextSpan { start: 0u64, end: n, is_blank: blank, adj: 0u8 }]
+    } else {
+        []
+    }
+    Template {
+        source: source.clone(),
+        stmts: move stmts,
+        is_blank: blank,
+        has_liquid: false,
+        locations: [],
+        parser_trimming: TrimmingFlags.none(),
+        parser_greedy: true,
+    }
+}

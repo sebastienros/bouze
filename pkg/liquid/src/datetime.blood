@@ -1,0 +1,1446 @@
+namespace liquid
+
+/// Named or fixed timezone representation (pure Blood, zero FFI/FS).
+@derive(Copy, Eq, Show)
+pub enum TzRuleKind {
+    Utc,
+    Fixed,
+    UsPacific,
+    UsEastern,
+    UsCentral,
+    UsMountain,
+    EuropeLondon,
+    EuropeCentral,
+}
+
+@derive(Eq)
+pub struct TimeZone {
+    pub name: str,
+    pub kind: TzRuleKind,
+    pub fixed_offset_sec: i32,
+    pub std_abbrev: str,
+    pub dst_abbrev: str,
+}
+
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone {
+        name: "UTC",
+        kind: .Utc,
+        fixed_offset_sec: 0i32,
+        std_abbrev: "UTC",
+        dst_abbrev: "UTC",
+    }
+}
+
+pub fn TimeZone.fixed(offset_sec: i32, abbrev: str) -> TimeZone {
+    TimeZone {
+        name: abbrev.clone(),
+        kind: .Fixed,
+        fixed_offset_sec: offset_sec,
+        std_abbrev: abbrev.clone(),
+        dst_abbrev: abbrev.clone(),
+    }
+}
+
+pub fn TimeZone.pacific() -> TimeZone {
+    TimeZone {
+        name: "America/Los_Angeles",
+        kind: .UsPacific,
+        fixed_offset_sec: -28800i32,
+        std_abbrev: "PST",
+        dst_abbrev: "PDT",
+    }
+}
+
+pub fn TimeZone.from_id(id: str) -> Option<TimeZone> {
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let low = ascii_lower_str(trimmed)
+    match low {
+        "utc" | "etc/utc" | "z" | "gmt" | "etc/gmt" => .Some(TimeZone.utc())
+        "america/los_angeles" | "us/pacific" | "pacific standard time" => .Some(TimeZone.pacific())
+        "america/new_york" | "us/eastern" | "eastern standard time" => .Some(TimeZone {
+            name: "America/New_York",
+            kind: .UsEastern,
+            fixed_offset_sec: -18000i32,
+            std_abbrev: "EST",
+            dst_abbrev: "EDT",
+        })
+        "america/chicago" | "us/central" | "central standard time" => .Some(TimeZone {
+            name: "America/Chicago",
+            kind: .UsCentral,
+            fixed_offset_sec: -21600i32,
+            std_abbrev: "CST",
+            dst_abbrev: "CDT",
+        })
+        "america/denver" | "us/mountain" | "mountain standard time" => .Some(TimeZone {
+            name: "America/Denver",
+            kind: .UsMountain,
+            fixed_offset_sec: -25200i32,
+            std_abbrev: "MST",
+            dst_abbrev: "MDT",
+        })
+        "europe/london" | "gb" | "gmt standard time" => .Some(TimeZone {
+            name: "Europe/London",
+            kind: .EuropeLondon,
+            fixed_offset_sec: 0i32,
+            std_abbrev: "GMT",
+            dst_abbrev: "BST",
+        })
+        "europe/paris" | "europe/berlin" | "europe/amsterdam" | "europe/madrid" | "europe/rome" | "cet" => .Some(TimeZone {
+            name: trimmed.clone(),
+            kind: .EuropeCentral,
+            fixed_offset_sec: 3600i32,
+            std_abbrev: "CET",
+            dst_abbrev: "CEST",
+        })
+        "asia/tokyo" | "jst" => .Some(TimeZone.fixed(32400i32, "JST"))
+        "asia/dubai" => .Some(TimeZone.fixed(14400i32, "+04"))
+        "pacific/chatham" => .Some(TimeZone.fixed(45900i32, "+1245"))
+        "australia/lord_howe" => .Some(TimeZone.fixed(37800i32, "+1030"))
+        "europe/dublin" => .Some(TimeZone {
+            name: "Europe/Dublin",
+            kind: .EuropeLondon,
+            fixed_offset_sec: 0i32,
+            std_abbrev: "GMT",
+            dst_abbrev: "IST",
+        })
+        "asia/shanghai" | "asia/hong_kong" | "asia/singapore" => .Some(TimeZone.fixed(28800i32, "CST"))
+        "asia/kolkata" | "asia/calcutta" | "ist" => .Some(TimeZone.fixed(19800i32, "IST"))
+        "australia/sydney" => .Some(TimeZone.fixed(36000i32, "AEST"))
+        "pst" => .Some(TimeZone.fixed(-28800i32, "PST"))
+        "pdt" => .Some(TimeZone.fixed(-25200i32, "PDT"))
+        "est" => .Some(TimeZone.fixed(-18000i32, "EST"))
+        "edt" => .Some(TimeZone.fixed(-14400i32, "EDT"))
+        "cst" => .Some(TimeZone.fixed(-21600i32, "CST"))
+        "cdt" => .Some(TimeZone.fixed(-18000i32, "CDT"))
+        "mst" => .Some(TimeZone.fixed(-25200i32, "MST"))
+        "mdt" => .Some(TimeZone.fixed(-21600i32, "MDT"))
+        _ => {
+            if parse_tz_offset_str(trimmed) is .Some(off) {
+                .Some(TimeZone.fixed(off, trimmed))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Returns `(offset_sec, abbrev)` for this timezone at a given UTC instant (`unix_sec`).
+pub fn TimeZone.offset_at_utc(tz: TimeZone, unix_sec: i64) -> (i32, str) {
+    match tz.kind {
+        .Utc => (0i32, "UTC")
+        .Fixed => (tz.fixed_offset_sec, tz.std_abbrev.clone())
+        .UsPacific => us_dst_offset(unix_sec, -28800i32, tz.std_abbrev, tz.dst_abbrev)
+        .UsMountain => us_dst_offset(unix_sec, -25200i32, tz.std_abbrev, tz.dst_abbrev)
+        .UsCentral => us_dst_offset(unix_sec, -21600i32, tz.std_abbrev, tz.dst_abbrev)
+        .UsEastern => us_dst_offset(unix_sec, -18000i32, tz.std_abbrev, tz.dst_abbrev)
+        .EuropeLondon => eu_dst_offset(unix_sec, 0i32, tz.std_abbrev, tz.dst_abbrev)
+        .EuropeCentral => eu_dst_offset(unix_sec, 3600i32, tz.std_abbrev, tz.dst_abbrev)
+    }
+}
+
+/// Resolve a local civil date-time (no explicit offset) in this timezone to `(unix_sec, offset_sec, abbrev)`.
+pub fn TimeZone.resolve_local(tz: TimeZone, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> (i64, i32, str) {
+    let local_sec = days_from_civil(year, month, day) * 86400i64
+        + (hour.to_u64() * 3600u64 + minute.to_u64() * 60u64 + second.to_u64()).to_i64()
+    match tz.kind {
+        .Utc => (local_sec, 0i32, "UTC")
+        .Fixed => (local_sec - tz.fixed_offset_sec.to_i64(), tz.fixed_offset_sec, tz.std_abbrev.clone())
+        _ => {
+            // First estimate with standard offset, then refine once
+            let guess_utc = local_sec - tz.fixed_offset_sec.to_i64()
+            let (off1, ab1) = tz.offset_at_utc(guess_utc)
+            let refined_utc = local_sec - off1.to_i64()
+            let (off2, ab2) = tz.offset_at_utc(refined_utc)
+            if off1 == off2 {
+                (refined_utc, off2, ab2)
+            } else {
+                (local_sec - off2.to_i64(), off2, ab2)
+            }
+        }
+    }
+}
+
+priv fn nth_sunday_day(year: i32, month: u8, n: u8) -> u8 {
+    let first_days = days_from_civil(year, month, 1u8)
+    let wd_raw = (first_days + 4i64) % 7i64
+    let first_wd = (if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }).to_u8()
+    let first_sun = if first_wd == 0u8 { 1u8 } else { 8u8 - first_wd }
+    first_sun + (n - 1u8) * 7u8
+}
+
+priv fn last_sunday_day(year: i32, month: u8) -> u8 {
+    let dim = days_in_month(year, month)
+    let last_days = days_from_civil(year, month, dim)
+    let wd_raw = (last_days + 4i64) % 7i64
+    let last_wd = (if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }).to_u8()
+    dim - last_wd
+}
+
+priv fn us_dst_offset(unix_sec: i64, std_off: i32, std_ab: str, dst_ab: str) -> (i32, str) {
+    let approx_days = floor_div_i64(unix_sec + std_off.to_i64(), 86400i64)
+    let (year, _, _) = civil_from_days(approx_days)
+    if year < 1967i32 {
+        return (std_off, std_ab.clone())
+    }
+    let (start_m, start_d, end_m, end_d): (u8, u8, u8, u8) = if year >= 2007i32 {
+        (3u8, nth_sunday_day(year, 3u8, 2u8), 11u8, nth_sunday_day(year, 11u8, 1u8))
+    } else if year >= 1987i32 {
+        (4u8, nth_sunday_day(year, 4u8, 1u8), 10u8, last_sunday_day(year, 10u8))
+    } else {
+        (4u8, last_sunday_day(year, 4u8), 10u8, last_sunday_day(year, 10u8))
+    }
+    // Transitions occur at 02:00 local time (standard -> DST at 02:00 std; DST -> standard at 02:00 dst = 01:00 std)
+    let dst_off = std_off + 3600i32
+    let start_utc = days_from_civil(year, start_m, start_d) * 86400i64 + 7200i64 - std_off.to_i64()
+    let end_utc = days_from_civil(year, end_m, end_d) * 86400i64 + 7200i64 - dst_off.to_i64()
+    if unix_sec >= start_utc && unix_sec < end_utc {
+        (dst_off, dst_ab.clone())
+    } else {
+        (std_off, std_ab.clone())
+    }
+}
+
+priv fn eu_dst_offset(unix_sec: i64, std_off: i32, std_ab: str, dst_ab: str) -> (i32, str) {
+    let approx_days = floor_div_i64(unix_sec + std_off.to_i64(), 86400i64)
+    let (year, _, _) = civil_from_days(approx_days)
+    if year < 1981i32 {
+        return (std_off, std_ab.clone())
+    }
+    // EU DST: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC
+    let start_utc = days_from_civil(year, 3u8, last_sunday_day(year, 3u8)) * 86400i64 + 3600i64
+    let end_utc = days_from_civil(year, 10u8, last_sunday_day(year, 10u8)) * 86400i64 + 3600i64
+    if unix_sec >= start_utc && unix_sec < end_utc {
+        (std_off + 3600i32, dst_ab.clone())
+    } else {
+        (std_off, std_ab.clone())
+    }
+}
+
+/// A point in time with subsecond nanoseconds, UTC offset, and optional explicit timezone abbreviation.
+@derive(Eq, Show)
+pub struct DateTime {
+    pub unix_sec: i64,
+    pub nanos: u32,
+    pub offset_sec: i32,
+    /// Whether this date represents UTC (for `%Z` rendering as "UTC").
+    pub is_utc: bool,
+    /// Optional explicit timezone abbreviation (e.g. set by `time_zone` filter).
+    pub tz_name: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CivilParts {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    /// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+    pub weekday: u8,
+    /// 1..=366
+    pub day_of_year: u16,
+}
+
+pub fn DateTime.from_unix(sec: i64, offset_sec: i32) -> DateTime {
+    DateTime { unix_sec: sec, nanos: 0u32, offset_sec, is_utc: offset_sec == 0i32, tz_name: "" }
+}
+
+pub fn DateTime.from_unix_with_tz(sec: i64, tz: TimeZone) -> DateTime {
+    let (off, _) = tz.offset_at_utc(sec)
+    DateTime { unix_sec: sec, nanos: 0u32, offset_sec: off, is_utc: tz.kind is .Utc, tz_name: "" }
+}
+
+pub fn DateTime.with_tz(dt: DateTime, tz: TimeZone) -> DateTime {
+    let (off, ab) = tz.offset_at_utc(dt.unix_sec)
+    let is_utc = tz.kind is .Utc
+    let zname = if is_utc {
+        "UTC"
+    } else if !ab.is_empty() {
+        move ab
+    } else if off == 0i32 {
+        "UTC"
+    } else {
+        let tb = std.text.Builder.new()
+        push_tz_offset(mut tb, off, 1u8, false)
+        tb.finish()
+    }
+    DateTime { unix_sec: dt.unix_sec, nanos: dt.nanos, offset_sec: off, is_utc, tz_name: move zname }
+}
+
+pub fn DateTime.cmp_instant(a: DateTime, b: DateTime) -> std.Ordering {
+    if a.unix_sec < b.unix_sec {
+        .Less
+    } else if a.unix_sec > b.unix_sec {
+        .Greater
+    } else if a.nanos < b.nanos {
+        .Less
+    } else if a.nanos > b.nanos {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline
+pub fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 }
+        _ => 30u8
+    }
+}
+
+/// Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+pub fn civil_from_days(z_in: i64) -> (i32, u8, u8) {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if m <= 2u64 { y + 1i64 } else { y }
+    (year.to_i32(), m.to_u8(), d.to_u8())
+}
+
+/// Howard Hinnant's days_from_civil algorithm (days since 1970-01-01).
+pub fn days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
+    let y = if m_in <= 2u8 { y_in.to_i64() - 1i64 } else { y_in.to_i64() }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = (y - era * 400i64).to_u64()
+    let m = m_in.to_u64()
+    let d = d_in.to_u64()
+    let mp = if m > 2u64 { m - 3u64 } else { m + 9u64 }
+    let doy = (153u64 * mp + 2u64) / 5u64 + d - 1u64
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146097i64 + doe.to_i64() - 719468i64
+}
+
+pub fn day_of_year(year: i32, month: u8, day: u8) -> u16 {
+    let jan1 = days_from_civil(year, 1u8, 1u8)
+    let cur = days_from_civil(year, month, day)
+    (cur - jan1 + 1i64).to_u16()
+}
+
+/// ISO 8601 week year and week number `(iso_year, iso_week)` (1..=53).
+pub fn iso_week_date(year: i32, month: u8, day: u8) -> (i32, u8) {
+    let days = days_from_civil(year, month, day)
+    let wd_raw = (days + 4i64) % 7i64
+    let dow_sun0 = if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }
+    let iso_dow = if dow_sun0 == 0i64 { 7i64 } else { dow_sun0 } // 1=Mon..7=Sun
+    // Move to Thursday of this ISO week
+    let thu_days = days + (4i64 - iso_dow)
+    let (iso_year, _, _) = civil_from_days(thu_days)
+    let jan1_iso = days_from_civil(iso_year, 1u8, 1u8)
+    let week = ((thu_days - jan1_iso) / 7i64 + 1i64).to_u8()
+    (iso_year, week)
+}
+
+pub fn DateTime.to_civil(dt: DateTime) -> CivilParts {
+    let local_sec = dt.unix_sec + dt.offset_sec.to_i64()
+    let days = floor_div_i64(local_sec, 86400i64)
+    let rem = (local_sec - days * 86400i64).to_u64()
+    let hour = (rem / 3600u64).to_u8()
+    let minute = ((rem % 3600u64) / 60u64).to_u8()
+    let second = (rem % 60u64).to_u8()
+    let (year, month, day) = civil_from_days(days)
+    let wd_raw = (days + 4i64) % 7i64
+    let weekday = (if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }).to_u8()
+    let doy = day_of_year(year, month, day)
+    CivilParts { year, month, day, hour, minute, second, weekday, day_of_year: doy }
+}
+
+priv fn weekday_short_name(wd: u8) -> str {
+    match wd {
+        0u8 => "Sun"
+        1u8 => "Mon"
+        2u8 => "Tue"
+        3u8 => "Wed"
+        4u8 => "Thu"
+        5u8 => "Fri"
+        _ => "Sat"
+    }
+}
+
+priv fn weekday_long_name(wd: u8) -> str {
+    match wd {
+        0u8 => "Sunday"
+        1u8 => "Monday"
+        2u8 => "Tuesday"
+        3u8 => "Wednesday"
+        4u8 => "Thursday"
+        5u8 => "Friday"
+        _ => "Saturday"
+    }
+}
+
+priv fn month_short_name(m: u8) -> str {
+    match m {
+        1u8 => "Jan"
+        2u8 => "Feb"
+        3u8 => "Mar"
+        4u8 => "Apr"
+        5u8 => "May"
+        6u8 => "Jun"
+        7u8 => "Jul"
+        8u8 => "Aug"
+        9u8 => "Sep"
+        10u8 => "Oct"
+        11u8 => "Nov"
+        _ => "Dec"
+    }
+}
+
+priv fn month_long_name(m: u8) -> str {
+    match m {
+        1u8 => "January"
+        2u8 => "February"
+        3u8 => "March"
+        4u8 => "April"
+        5u8 => "May"
+        6u8 => "June"
+        7u8 => "July"
+        8u8 => "August"
+        9u8 => "September"
+        10u8 => "October"
+        11u8 => "November"
+        _ => "December"
+    }
+}
+
+priv fn push_pad2(mut out: std.text.Builder, v: u64) {
+    if v < 10u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(v)
+}
+
+priv fn push_pad4_year(mut out: std.text.Builder, v: i32) {
+    let abs_v = if v < 0i32 {
+        out.push_byte('-')
+        (-v).to_u64()
+    } else {
+        v.to_u64()
+    }
+    if abs_v < 10u64 {
+        out.push_str("000")
+    } else if abs_v < 100u64 {
+        out.push_str("00")
+    } else if abs_v < 1000u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(abs_v)
+}
+
+priv fn push_tz_offset(mut out: std.text.Builder, offset_sec: i32, colons: u8, z_for_utc: bool) {
+    if z_for_utc && offset_sec == 0i32 {
+        out.push_byte('Z')
+        return
+    }
+    let abs_sec = if offset_sec < 0i32 {
+        out.push_byte('-')
+        (-offset_sec).to_u64()
+    } else {
+        out.push_byte('+')
+        offset_sec.to_u64()
+    }
+    let hh = abs_sec / 3600u64
+    let mm = (abs_sec % 3600u64) / 60u64
+    let ss = abs_sec % 60u64
+    push_pad2(mut out, hh)
+    if colons == 0u8 {
+        push_pad2(mut out, mm)
+    } else if colons == 1u8 {
+        out.push_byte(':')
+        push_pad2(mut out, mm)
+    } else if colons == 2u8 {
+        out.push_byte(':')
+        push_pad2(mut out, mm)
+        out.push_byte(':')
+        push_pad2(mut out, ss)
+    } else {
+        // %:::z: hours only if mm==0 && ss==0, else hh:mm, else hh:mm:ss
+        if ss != 0u64 {
+            out.push_byte(':')
+            push_pad2(mut out, mm)
+            out.push_byte(':')
+            push_pad2(mut out, ss)
+        } else if mm != 0u64 {
+            out.push_byte(':')
+            push_pad2(mut out, mm)
+        }
+    }
+}
+
+pub fn DateTime.format_rfc3339(dt: DateTime) -> str {
+    let c = dt.to_civil()
+    let out = std.text.Builder.new()
+    out.reserve(32)
+    push_pad4_year(mut out, c.year)
+    out.push_byte('-')
+    push_pad2(mut out, c.month.to_u64())
+    out.push_byte('-')
+    push_pad2(mut out, c.day.to_u64())
+    out.push_byte('T')
+    push_pad2(mut out, c.hour.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.minute.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.second.to_u64())
+    push_tz_offset(mut out, dt.offset_sec, 1u8, true)
+    out.finish()
+}
+
+pub fn DateTime.format_rfc822(dt: DateTime) -> str {
+    let c = dt.to_civil()
+    let out = std.text.Builder.new()
+    out.reserve(32)
+    out.push_str(weekday_short_name(c.weekday))
+    out.push_str(", ")
+    push_pad2(mut out, c.day.to_u64())
+    out.push_byte(' ')
+    out.push_str(month_short_name(c.month))
+    out.push_byte(' ')
+    push_pad4_year(mut out, c.year)
+    out.push_byte(' ')
+    push_pad2(mut out, c.hour.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.minute.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.second.to_u64())
+    out.push_byte(' ')
+    push_tz_offset(mut out, dt.offset_sec, 0u8, false)
+    out.finish()
+}
+
+/// Default Ruby/Liquid Time#to_s format: `2024-01-01 09:00:00 +0000` or `UTC`
+pub fn DateTime.format_default(dt: DateTime) -> str {
+    let c = dt.to_civil()
+    let out = std.text.Builder.new()
+    out.reserve(28)
+    push_pad4_year(mut out, c.year)
+    out.push_byte('-')
+    push_pad2(mut out, c.month.to_u64())
+    out.push_byte('-')
+    push_pad2(mut out, c.day.to_u64())
+    out.push_byte(' ')
+    push_pad2(mut out, c.hour.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.minute.to_u64())
+    out.push_byte(':')
+    push_pad2(mut out, c.second.to_u64())
+    out.push_byte(' ')
+    if dt.is_utc && dt.offset_sec == 0i32 {
+        out.push_str("UTC")
+    } else {
+        push_tz_offset(mut out, dt.offset_sec, 0u8, false)
+    }
+    out.finish()
+}
+
+priv fn append_formatted_num(
+    mut out: std.text.Builder,
+    val: i64,
+    default_pad: u8,
+    default_width: u64,
+    no_pad: bool,
+    pad_override: u8,
+    width_override: u64,
+) {
+    let is_neg = val < 0i64
+    let mag: u64 = if is_neg { (-val).to_u64() } else { val.to_u64() }
+    let digits = "$mag"
+    let pad = if pad_override != 0u8 { pad_override } else { default_pad }
+    let width = if width_override > 0u64 { width_override } else if no_pad { 0u64 } else { default_width }
+    let total_len = digits.len() + (if is_neg { 1u64 } else { 0u64 })
+    if width <= total_len {
+        if is_neg { out.push_byte('-') }
+        out.push_str(digits)
+        return
+    }
+    let pad_count = width - total_len
+    if pad == '0' {
+        if is_neg { out.push_byte('-') }
+        for _ in 0..pad_count { out.push_byte('0') }
+        out.push_str(digits)
+    } else {
+        for _ in 0..pad_count { out.push_byte(' ') }
+        if is_neg { out.push_byte('-') }
+        out.push_str(digits)
+    }
+}
+
+priv fn append_formatted_text(
+    mut out: std.text.Builder,
+    text: str,
+    upper: bool,
+    lower: bool,
+    pad: u8,
+    width: u64,
+) {
+    let s = if upper { ascii_upper_str(text) } else if lower { ascii_lower_str(text) } else { text.clone() }
+    if width > s.len() {
+        let p = if pad == '0' { '0' } else { ' ' }
+        for _ in 0..(width - s.len()) {
+            out.push_byte(p)
+        }
+    }
+    out.push_str(s)
+}
+
+/// Full Ruby/Fluid-compatible strftime formatting.
+pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
+    let c = dt.to_civil()
+    let out = std.text.Builder.new()
+    out.reserve(fmt.len() + 16)
+    let raw: [u8] = fmt
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] != '%' {
+            let start = i
+            while i < n && raw[i] != '%' {
+                i = i + 1
+            }
+            out.push_str_range(fmt, start, i - start)
+            continue
+        }
+        let start = i
+        i = i + 1
+        if i >= n {
+            out.push_byte('%')
+            break
+        }
+        let no_pad = false
+        let pad_override: u8 = 0u8
+        let upper = false
+        let change_case = false
+        let width: u64 = 0
+        let colons: u8 = 0u8
+        let done = false
+
+        while i < n && !done {
+            let ch = raw[i]
+            if ch >= '0' && ch <= '9' {
+                if ch == '0' && width == 0u64 {
+                    pad_override = '0'
+                    no_pad = false
+                    i = i + 1
+                    continue
+                }
+                while i < n && raw[i] >= '0' && raw[i] <= '9' {
+                    width = std.num.min(width * 10u64 + (raw[i] - '0').to_u64(), 1024u64)
+                    i = i + 1
+                }
+                continue
+            }
+            if width > 0u64 && (ch == '-' || ch == '_' || ch == '^' || ch == '#') {
+                out.push_str_range(fmt, start, i - start + 1)
+                i = i + 1
+                done = true
+                break
+            }
+            match ch {
+                '-' => { no_pad = true; pad_override = 0u8; width = 0; i = i + 1 }
+                '_' => { pad_override = ' '; no_pad = false; i = i + 1 }
+                '^' => { upper = true; i = i + 1 }
+                '#' => { change_case = true; i = i + 1 }
+                ':' => {
+                    let cnt: u8 = 0u8
+                    while i + cnt.to_u64() < n && raw[i + cnt.to_u64()] == ':' {
+                        cnt = cnt + 1u8
+                    }
+                    if cnt <= 3u8 && i + cnt.to_u64() < n && raw[i + cnt.to_u64()] == 'z' {
+                        colons = cnt
+                        i = i + cnt.to_u64()
+                    } else {
+                        out.push_str_range(fmt, start, i - start + 1)
+                        i = i + 1
+                        done = true
+                    }
+                }
+                'E' => {
+                    if i + 1 < n && is_e_modifier_target(raw[i + 1]) {
+                        i = i + 1
+                    } else {
+                        out.push_str_range(fmt, start, i - start + 1)
+                        i = i + 1
+                        done = true
+                    }
+                }
+                'O' => {
+                    if i + 1 < n && is_o_modifier_target(raw[i + 1]) {
+                        i = i + 1
+                    } else {
+                        out.push_str_range(fmt, start, i - start + 1)
+                        i = i + 1
+                        done = true
+                    }
+                }
+                '%' => {
+                    append_formatted_text(mut out, "%", false, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'n' => {
+                    append_formatted_text(mut out, "\n", false, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                't' => {
+                    append_formatted_text(mut out, "\t", false, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'a' => {
+                    append_formatted_text(mut out, weekday_short_name(c.weekday), upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'A' => {
+                    append_formatted_text(mut out, weekday_long_name(c.weekday), upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'b' | 'h' => {
+                    append_formatted_text(mut out, month_short_name(c.month), upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'B' => {
+                    append_formatted_text(mut out, month_long_name(c.month), upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'p' => {
+                    let s = if c.hour < 12u8 { "AM" } else { "PM" }
+                    let lo = change_case
+                    let up = !lo
+                    append_formatted_text(mut out, s, up, lo, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'P' => {
+                    let s = if c.hour < 12u8 { "am" } else { "pm" }
+                    let up = upper || change_case
+                    append_formatted_text(mut out, s, up, !up, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'C' => {
+                    append_formatted_num(mut out, floor_div_i64(c.year.to_i64(), 100i64), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'd' => {
+                    append_formatted_num(mut out, c.day.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'e' => {
+                    append_formatted_num(mut out, c.day.to_i64(), ' ', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'H' => {
+                    append_formatted_num(mut out, c.hour.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'k' => {
+                    append_formatted_num(mut out, c.hour.to_i64(), ' ', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'I' => {
+                    let h12: i64 = if c.hour == 0u8 { 12i64 } else if c.hour > 12u8 { (c.hour - 12u8).to_i64() } else { c.hour.to_i64() }
+                    append_formatted_num(mut out, h12, '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'l' => {
+                    let h12: i64 = if c.hour == 0u8 { 12i64 } else if c.hour > 12u8 { (c.hour - 12u8).to_i64() } else { c.hour.to_i64() }
+                    append_formatted_num(mut out, h12, ' ', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'j' => {
+                    append_formatted_num(mut out, c.day_of_year.to_i64(), '0', 3u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'm' => {
+                    append_formatted_num(mut out, c.month.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'M' => {
+                    append_formatted_num(mut out, c.minute.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'S' => {
+                    append_formatted_num(mut out, c.second.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                's' => {
+                    append_formatted_num(mut out, dt.unix_sec, '0', 1u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'u' => {
+                    let u: i64 = if c.weekday == 0u8 { 7i64 } else { c.weekday.to_i64() }
+                    append_formatted_num(mut out, u, '0', 1u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'w' => {
+                    append_formatted_num(mut out, c.weekday.to_i64(), '0', 1u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'U' => {
+                    let w = (c.day_of_year.to_i64() - 1i64 + 7i64 - c.weekday.to_i64()) / 7i64
+                    append_formatted_num(mut out, w, '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'W' => {
+                    let mon0 = if c.weekday == 0u8 { 6i64 } else { c.weekday.to_i64() - 1i64 }
+                    let w = (c.day_of_year.to_i64() - 1i64 + 7i64 - mon0) / 7i64
+                    append_formatted_num(mut out, w, '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'V' => {
+                    let (_, week) = iso_week_date(c.year, c.month, c.day)
+                    append_formatted_num(mut out, week.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'G' => {
+                    let (iso_yr, _) = iso_week_date(c.year, c.month, c.day)
+                    append_formatted_num(mut out, iso_yr.to_i64(), '0', 4u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'g' => {
+                    let (iso_yr, _) = iso_week_date(c.year, c.month, c.day)
+                    let rem = iso_yr % 100i32
+                    let yy = if rem < 0i32 { rem + 100i32 } else { rem }
+                    append_formatted_num(mut out, yy.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'Y' => {
+                    append_formatted_num(mut out, c.year.to_i64(), '0', 4u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'y' => {
+                    let rem = c.year % 100i32
+                    let yy = if rem < 0i32 { rem + 100i32 } else { rem }
+                    append_formatted_num(mut out, yy.to_i64(), '0', 2u64, no_pad, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'L' | 'N' => {
+                    let digits = if width > 0u64 { width } else if ch == 'L' { 3u64 } else { 9u64 }
+                    let frac9 = format_nanos_9(dt.nanos)
+                    if digits <= 9u64 {
+                        out.push_str_range(frac9, 0u64, digits)
+                    } else {
+                        out.push_str(frac9)
+                        for _ in 0..(digits - 9u64) {
+                            out.push_byte('0')
+                        }
+                    }
+                    i = i + 1; done = true
+                }
+                'z' => {
+                    let tb = std.text.Builder.new()
+                    push_tz_offset(mut tb, dt.offset_sec, colons, false)
+                    let zs = tb.finish()
+                    append_formatted_text(mut out, zs, false, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'Z' => {
+                    let lo = change_case
+                    let zw = if no_pad { 0u64 } else { width }
+                    if dt.is_utc {
+                        append_formatted_text(mut out, "UTC", upper && !lo, lo, pad_override, zw)
+                    } else if !dt.tz_name.is_empty() {
+                        append_formatted_text(mut out, dt.tz_name, upper && !lo, lo, pad_override, zw)
+                    } else {
+                        let (tz_off, tz_ab) = tz.offset_at_utc(dt.unix_sec)
+                        let zname = if tz_off == dt.offset_sec {
+                            if !tz_ab.is_empty() {
+                                tz_ab
+                            } else if dt.offset_sec == 0i32 {
+                                "UTC"
+                            } else {
+                                let tb = std.text.Builder.new()
+                                push_tz_offset(mut tb, dt.offset_sec, 1u8, false)
+                                tb.finish()
+                            }
+                        } else {
+                            ""
+                        }
+                        append_formatted_text(mut out, zname, upper && !lo, lo, pad_override, zw)
+                    }
+                    i = i + 1; done = true
+                }
+                'F' => {
+                    let sub = dt.format_strftime("%Y-%m-%d", tz)
+                    append_formatted_text(mut out, sub, upper, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'T' | 'X' => {
+                    let sub = dt.format_strftime("%H:%M:%S", tz)
+                    append_formatted_text(mut out, sub, upper, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'R' => {
+                    let sub = dt.format_strftime("%H:%M", tz)
+                    append_formatted_text(mut out, sub, upper, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'D' | 'x' => {
+                    let sub = dt.format_strftime("%m/%d/%y", tz)
+                    append_formatted_text(mut out, sub, upper, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'r' => {
+                    let sub = dt.format_strftime("%I:%M:%S %p", tz)
+                    append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'c' => {
+                    let sub = dt.format_strftime("%a %b %e %H:%M:%S %Y", tz)
+                    append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                'v' => {
+                    let sub = dt.format_strftime("%e-%^b-%Y", tz)
+                    append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                '+' => {
+                    let sub = dt.format_strftime("%a %b %e %H:%M:%S %Z %Y", tz)
+                    append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
+                    i = i + 1; done = true
+                }
+                _ => {
+                    out.push_str_range(fmt, start, i - start + 1)
+                    i = i + 1; done = true
+                }
+            }
+        }
+        if !done {
+            // Unterminated specifier like trailing "%-"
+            out.push_str_range(fmt, start, n - start)
+        }
+    }
+    out.finish()
+}
+
+priv fn format_nanos_9(nanos: u32) -> str {
+    let s = "$nanos"
+    let b = std.text.Builder.new()
+    b.reserve(9)
+    if s.len() < 9 {
+        for _ in 0..(9 - s.len()) {
+            b.push_byte('0')
+        }
+    }
+    b.push_str(s)
+    b.finish()
+}
+
+priv fn is_e_modifier_target(b: u8) -> bool {
+    b == 'c' || b == 'C' || b == 'x' || b == 'X' || b == 'y' || b == 'Y'
+}
+
+priv fn is_o_modifier_target(b: u8) -> bool {
+    b == 'd' || b == 'e' || b == 'H' || b == 'k' || b == 'I' || b == 'l'
+        || b == 'm' || b == 'M' || b == 'S' || b == 'u' || b == 'U' || b == 'V'
+        || b == 'w' || b == 'W' || b == 'y'
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let has_upper = false
+    for i in 0..raw.len() {
+        if raw[i] >= 'A' && raw[i] <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let raw: [u8] = s
+    let has_lower = false
+    for i in 0..raw.len() {
+        if raw[i] >= 'a' && raw[i] <= 'z' {
+            has_lower = true
+            break
+        }
+    }
+    if !has_lower {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_digits_u64(raw: [u8], at: u64, count: u64) -> Option<u64> {
+    if at + count > raw.len() {
+        return .None
+    }
+    let acc: u64 = 0
+    for j in 0..count {
+        let b = raw[at + j]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_tz_offset_str(s: str) -> Option<i32> {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 3 {
+        return .None
+    }
+    let first = raw[0]
+    if first != '+' && first != '-' {
+        return .None
+    }
+    let sign: i32 = if first == '-' { -1i32 } else { 1i32 }
+    let pos: u64 = 1
+    let .Some(hh) = parse_digits_u64(raw, pos, 2) else { return .None }
+    pos = pos + 2
+    let mm: u64 = 0
+    let ss: u64 = 0
+    if pos < n {
+        if raw[pos] == ':' {
+            pos = pos + 1
+        }
+        let .Some(m) = parse_digits_u64(raw, pos, 2) else { return .None }
+        mm = m
+        pos = pos + 2
+        if pos < n {
+            if raw[pos] == ':' {
+                pos = pos + 1
+            }
+            let .Some(sec) = parse_digits_u64(raw, pos, 2) else { return .None }
+            ss = sec
+            pos = pos + 2
+        }
+    }
+    if pos != n || hh > 23 || mm > 59 || ss > 59 {
+        return .None
+    }
+    .Some(sign * (hh * 3600u64 + mm * 60u64 + ss).to_i32())
+}
+
+priv fn parse_month_name(word: str) -> Option<u8> {
+    match word {
+        "jan" | "january" => .Some(1u8)
+        "feb" | "february" => .Some(2u8)
+        "mar" | "march" => .Some(3u8)
+        "apr" | "april" => .Some(4u8)
+        "may" => .Some(5u8)
+        "jun" | "june" => .Some(6u8)
+        "jul" | "july" => .Some(7u8)
+        "aug" | "august" => .Some(8u8)
+        "sep" | "sept" | "september" => .Some(9u8)
+        "oct" | "october" => .Some(10u8)
+        "nov" | "november" => .Some(11u8)
+        "dec" | "december" => .Some(12u8)
+        _ => .None
+    }
+}
+
+priv fn is_weekday_name(word: str) -> bool {
+    match word {
+        "sun" | "sunday" | "mon" | "monday" | "tue" | "tues" | "tuesday"
+        | "wed" | "wednesday" | "thu" | "thur" | "thurs" | "thursday"
+        | "fri" | "friday" | "sat" | "saturday" => true
+        _ => false
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a Liquid `date` filter string input (ISO-8601, RFC 2822, English dates like `March 14, 2016`,
+/// positive integer unix timestamps, `"now"`, `"today"`) using `tz` and `now_unix_sec`.
+pub fn parse_liquid_date(raw_in: str, tz: TimeZone, now_unix_sec: i64) -> Option<DateTime> {
+    let s = raw_in.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let low = ascii_lower_str(s)
+    if low == "now" || low == "today" {
+        return .Some(DateTime.from_unix_with_tz(now_unix_sec, tz))
+    }
+
+    // Pure unsigned integer string => Unix epoch timestamp (like Liquid: negative strings like '-1152098955' are NOT timestamps!)
+    if is_all_digits(s) && s.len() <= 19 {
+        let ts_opt: Option<i64> = try { std.num.parse_i64(s)? }
+        if ts_opt is .Some(ts) {
+            return .Some(DateTime.from_unix_with_tz(ts, tz))
+        }
+    }
+
+    // Fast path: ISO 8601 / YYYY-MM-DD[...]
+    if parse_iso_datetime(s, tz) is .Some(dt) {
+        return .Some(dt)
+    }
+
+    // General human-readable dates: "March 14, 2016", "14 March 2016", "Tue, 14 Mar 2016 12:30:00 +0000", "03/14/2016", etc.
+    parse_human_datetime(s, tz)
+}
+
+priv fn parse_iso_datetime(s: str, tz: TimeZone) -> Option<DateTime> {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 10 {
+        return .None
+    }
+    let .Some(year) = parse_digits_u64(raw, 0, 4) else { return .None }
+    let sep_date = raw[4]
+    if sep_date != '-' && sep_date != '/' {
+        return .None
+    }
+    let .Some(month) = parse_digits_u64(raw, 5, 2) else { return .None }
+    if raw[7] != sep_date {
+        return .None
+    }
+    let .Some(day) = parse_digits_u64(raw, 8, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year.to_i32(), month.to_u8()).to_u64() {
+        return .None
+    }
+
+    let pos: u64 = 10
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let nanos: u32 = 0u32
+    let explicit_offset: Option<i32> = .None
+    let is_utc = false
+
+    if pos < n {
+        let sep = raw[pos]
+        if sep != 'T' && sep != 't' && sep != ' ' {
+            return .None
+        }
+        while pos < n && (raw[pos] == ' ' || raw[pos] == 'T' || raw[pos] == 't') {
+            pos = pos + 1
+        }
+        if pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+            let .Some(h) = parse_digits_u64(raw, pos, 2) else { return .None }
+            hour = h
+            pos = pos + 2
+            if pos >= n || raw[pos] != ':' {
+                return .None
+            }
+            pos = pos + 1
+            let .Some(m) = parse_digits_u64(raw, pos, 2) else { return .None }
+            minute = m
+            pos = pos + 2
+            if pos < n && raw[pos] == ':' {
+                pos = pos + 1
+                let .Some(sec) = parse_digits_u64(raw, pos, 2) else { return .None }
+                second = sec
+                pos = pos + 2
+                if pos < n && (raw[pos] == '.' || raw[pos] == ',') {
+                    pos = pos + 1
+                    let frac_val: u64 = 0
+                    let frac_digits: u64 = 0
+                    while pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+                        if frac_digits < 9 {
+                            frac_val = frac_val * 10u64 + (raw[pos] - '0').to_u64()
+                            frac_digits = frac_digits + 1
+                        }
+                        pos = pos + 1
+                    }
+                    while frac_digits < 9 {
+                        frac_val = frac_val * 10u64
+                        frac_digits = frac_digits + 1
+                    }
+                    nanos = frac_val.to_u32()
+                }
+            }
+        }
+        while pos < n && raw[pos] == ' ' {
+            pos = pos + 1
+        }
+        if pos < n {
+            let rest = s[pos..n].trim()
+            let rest_low = ascii_lower_str(rest)
+            if rest_low == "z" || rest_low == "utc" || rest_low == "ut" {
+                explicit_offset = .Some(0i32)
+                is_utc = true
+            } else if rest_low == "gmt" {
+                explicit_offset = .Some(0i32)
+            } else if parse_tz_offset_str(rest) is .Some(off) {
+                explicit_offset = .Some(off)
+                if rest == "-00:00" || rest == "-0000" || rest == "-00" {
+                    is_utc = true
+                }
+            } else if TimeZone.from_id(rest) is .Some(parsed_tz) {
+                explicit_offset = .Some(parsed_tz.fixed_offset_sec)
+            } else {
+                return .None
+            }
+        }
+    }
+
+    if hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+
+    if explicit_offset is .Some(off) {
+        let local_sec = days_from_civil(year.to_i32(), month.to_u8(), day.to_u8()) * 86400i64
+            + (hour * 3600u64 + minute * 60u64 + second).to_i64()
+        let unix_sec = local_sec - off.to_i64()
+        .Some(DateTime { unix_sec, nanos, offset_sec: off, is_utc, tz_name: "" })
+    } else {
+        let (unix_sec, off, _) = tz.resolve_local(year.to_i32(), month.to_u8(), day.to_u8(), hour.to_u8(), minute.to_u8(), second.to_u8())
+        .Some(DateTime { unix_sec, nanos, offset_sec: off, is_utc: tz.kind is .Utc, tz_name: "" })
+    }
+}
+
+priv fn parse_human_datetime(s: str, tz: TimeZone) -> Option<DateTime> {
+    // Tokenize by spaces and commas
+    let low = ascii_lower_str(s)
+    let toks: Vec<str> = []
+    let raw: [u8] = low
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == ',') {
+            i = i + 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != ',' {
+            i = i + 1
+        }
+        toks.push(low[start..i].clone())
+    }
+    if toks.is_empty() {
+        return .None
+    }
+
+    let year_opt: Option<i32> = .None
+    let month_opt: Option<u8> = .None
+    let day_opt: Option<u8> = .None
+    let hour: u8 = 0u8
+    let minute: u8 = 0u8
+    let second: u8 = 0u8
+    let nanos: u32 = 0u32
+    let explicit_offset: Option<i32> = .None
+    let is_utc = false
+    let am_pm: u8 = 0u8 // 1 = am, 2 = pm
+
+    let ti: u64 = 0
+    while ti < toks.len() {
+        let tok = toks[ti]
+        ti = ti + 1
+        if is_weekday_name(tok) {
+            continue
+        }
+        if tok == "am" || tok == "a.m." {
+            am_pm = 1u8
+            continue
+        }
+        if tok == "pm" || tok == "p.m." {
+            am_pm = 2u8
+            continue
+        }
+        if tok == "utc" || tok == "z" || tok == "ut" {
+            explicit_offset = .Some(0i32)
+            is_utc = true
+            continue
+        }
+        if tok == "gmt" {
+            explicit_offset = .Some(0i32)
+            continue
+        }
+        if (tok.starts_with("+") || tok.starts_with("-")) && parse_tz_offset_str(tok) is .Some(off) {
+            explicit_offset = .Some(off)
+            if tok == "-00:00" || tok == "-0000" || tok == "-00" {
+                is_utc = true
+            }
+            continue
+        }
+        if parse_month_name(tok) is .Some(m) {
+            month_opt = .Some(m)
+            continue
+        }
+        // Time token HH:MM[:SS[.fff]][am|pm]
+        if tok.contains(":") {
+            let tstr = tok.clone()
+            if tstr.ends_with("am") {
+                am_pm = 1u8
+                tstr = tstr[0..tstr.len() - 2].clone()
+            } else if tstr.ends_with("pm") {
+                am_pm = 2u8
+                tstr = tstr[0..tstr.len() - 2].clone()
+            }
+            let parts = tstr.split(":")
+            if parts.len() >= 2 && parts.len() <= 3 {
+                let .Some(h) = parse_u64_opt(parts[0]) else { return .None }
+                let .Some(m) = parse_u64_opt(parts[1]) else { return .None }
+                hour = h.to_u8()
+                minute = m.to_u8()
+                if parts.len() == 3 {
+                    let sp = parts[2]
+                    if (try { sp.find(".")? }) is .Ok(dot_pos) {
+                        let .Some(sv) = parse_u64_opt(sp[0..dot_pos]) else { return .None }
+                        second = sv.to_u8()
+                        let fpart = sp[dot_pos + 1..sp.len()]
+                        let fraw: [u8] = fpart
+                        let fval: u64 = 0
+                        let fcnt: u64 = 0
+                        for fi in 0..fraw.len() {
+                            if fraw[fi] >= '0' && fraw[fi] <= '9' && fcnt < 9 {
+                                fval = fval * 10u64 + (fraw[fi] - '0').to_u64()
+                                fcnt = fcnt + 1
+                            }
+                        }
+                        while fcnt < 9 { fval = fval * 10u64; fcnt = fcnt + 1 }
+                        nanos = fval.to_u32()
+                    } else {
+                        let .Some(sv) = parse_u64_opt(sp) else { return .None }
+                        second = sv.to_u8()
+                    }
+                }
+                continue
+            }
+        }
+        // Slash date MM/DD/YYYY or DD/MM/YYYY or YYYY/MM/DD
+        if tok.contains("/") {
+            let parts = tok.split("/")
+            if parts.len() == 3 {
+                let .Some(a) = parse_u64_opt(parts[0]) else { return .None }
+                let .Some(b) = parse_u64_opt(parts[1]) else { return .None }
+                let .Some(c) = parse_u64_opt(parts[2]) else { return .None }
+                if parts[0].len() == 4 {
+                    year_opt = .Some(a.to_i32())
+                    month_opt = .Some(b.to_u8())
+                    day_opt = .Some(c.to_u8())
+                } else {
+                    month_opt = .Some(a.to_u8())
+                    day_opt = .Some(b.to_u8())
+                    let y = if c < 100 { if c >= 69 { 1900u64 + c } else { 2000u64 + c } } else { c }
+                    year_opt = .Some(y.to_i32())
+                }
+                continue
+            }
+        }
+        // Hyphenated date like 14-Mar-2016
+        if tok.contains("-") {
+            let parts = tok.split("-")
+            if parts.len() == 3 {
+                if parse_month_name(parts[1]) is .Some(m) {
+                    let .Some(d) = parse_u64_opt(parts[0]) else { return .None }
+                    let .Some(y) = parse_u64_opt(parts[2]) else { return .None }
+                    day_opt = .Some(d.to_u8())
+                    month_opt = .Some(m)
+                    year_opt = .Some(y.to_i32())
+                    continue
+                }
+            }
+        }
+        // Ordinal day like "14th", "1st", "2nd", "3rd"
+        let num_tok = strip_ordinal_suffix(tok)
+        if is_all_digits(num_tok) {
+            let .Some(v) = parse_u64_opt(num_tok) else { return .None }
+            if num_tok.len() == 4 && year_opt is .None {
+                year_opt = .Some(v.to_i32())
+            } else if day_opt is .None && v >= 1 && v <= 31 {
+                day_opt = .Some(v.to_u8())
+            } else if year_opt is .None {
+                let y = if v < 100 { if v >= 69 { 1900u64 + v } else { 2000u64 + v } } else { v }
+                year_opt = .Some(y.to_i32())
+            }
+            continue
+        }
+        if TimeZone.from_id(tok) is .Some(parsed_tz) {
+            explicit_offset = .Some(parsed_tz.fixed_offset_sec)
+            continue
+        }
+    }
+
+    let .Some(year) = year_opt else { return .None }
+    let .Some(month) = month_opt else { return .None }
+    let day = day_opt ?? 1u8
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > days_in_month(year, month) {
+        return .None
+    }
+    if am_pm == 1u8 && hour == 12u8 {
+        hour = 0u8
+    } else if am_pm == 2u8 && hour < 12u8 {
+        hour = hour + 12u8
+    }
+    if hour > 23u8 || minute > 59u8 || second > 59u8 {
+        return .None
+    }
+    if explicit_offset is .Some(off) {
+        let local_sec = days_from_civil(year, month, day) * 86400i64
+            + (hour.to_u64() * 3600u64 + minute.to_u64() * 60u64 + second.to_u64()).to_i64()
+        let unix_sec = local_sec - off.to_i64()
+        .Some(DateTime { unix_sec, nanos, offset_sec: off, is_utc, tz_name: "" })
+    } else {
+        let (unix_sec, off, _) = tz.resolve_local(year, month, day, hour, minute, second)
+        .Some(DateTime { unix_sec, nanos, offset_sec: off, is_utc: tz.kind is .Utc, tz_name: "" })
+    }
+}
+
+priv fn strip_ordinal_suffix(s: str) -> str {
+    if s.len() > 2 {
+        if s.ends_with("st") || s.ends_with("nd") || s.ends_with("rd") || s.ends_with("th") {
+            let prefix = s[0..s.len() - 2]
+            if is_all_digits(prefix) {
+                return prefix.clone()
+            }
+        }
+    }
+    s.clone()
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let r: Option<u64> = try { std.num.parse_u64(s)? }
+    r
+}

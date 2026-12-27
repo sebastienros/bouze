@@ -1,0 +1,1259 @@
+namespace liquid
+
+@derive(Copy, Eq, Show)
+pub enum EncoderKind {
+    None,
+    Html,
+    Xml,
+    Json,
+}
+
+/// Bulk-copy HTML-escaped text directly into `out`.
+pub fn push_html_encoded(mut out: std.text.Builder, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let seg: u64 = 0
+    for i in 0..n {
+        let esc = match raw[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#x27;"
+            _ => ""
+        }
+        if !esc.is_empty() {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            out.push_str(esc)
+            seg = i + 1
+        }
+    }
+    if seg < n {
+        out.push_str_range(s, seg, n - seg)
+    }
+}
+
+/// Bulk-copy XML-escaped text directly into `out` (also used by Liquid's `escape` filter: `'` -> `&#39;`).
+pub fn push_xml_encoded(mut out: std.text.Builder, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let seg: u64 = 0
+    for i in 0..n {
+        let esc = match raw[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if !esc.is_empty() {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            out.push_str(esc)
+            seg = i + 1
+        }
+    }
+    if seg < n {
+        out.push_str_range(s, seg, n - seg)
+    }
+}
+
+/// Bulk-copy JSON string body (without surrounding quotes) into `out`.
+pub fn push_json_str_body(mut out: std.text.Builder, s: str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let seg: u64 = 0
+    for i in 0..n {
+        let b = raw[i]
+        let esc = match b {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            8u8 => "\\b"
+            12u8 => "\\f"
+            _ => ""
+        }
+        if !esc.is_empty() {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            out.push_str(esc)
+            seg = i + 1
+        } else if b < 32u8 {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b / 16u8).to_u64()))
+            out.push_byte(hex.byte((b % 16u8).to_u64()))
+            seg = i + 1
+        }
+    }
+    if seg < n {
+        out.push_str_range(s, seg, n - seg)
+    }
+}
+
+pub fn push_encoded_str(mut out: std.text.Builder, s: str, enc: EncoderKind) {
+    match enc {
+        .None => out.push_str(s)
+        .Html => push_html_encoded(mut out, s)
+        .Xml => push_xml_encoded(mut out, s)
+        .Json => push_json_str_body(mut out, s)
+    }
+}
+
+pub fn html_encode(s: str) -> str {
+    let out = std.text.Builder.new()
+    out.reserve(s.len())
+    push_html_encoded(mut out, s)
+    out.finish()
+}
+
+pub fn xml_encode(s: str) -> str {
+    let out = std.text.Builder.new()
+    out.reserve(s.len())
+    push_xml_encoded(mut out, s)
+    out.finish()
+}
+
+/// Key-value entry in an ordered Liquid object (hash).
+@derive(Eq)
+pub struct Entry {
+    pub key: str,
+    pub value: Value,
+}
+
+/// Snapshot of a `forloop` drop (materialized only when passed around as a value).
+@derive(Eq)
+pub struct ForLoopState {
+    pub length: u64,
+    pub index0: u64,
+    pub name: str,
+    pub is_render_loop: bool,
+    pub parent: Option<Box<ForLoopState>>,
+}
+
+/// Snapshot of a `tablerowloop` drop.
+@derive(Copy, Eq)
+pub struct TableRowLoopState {
+    pub length: u64,
+    pub index0: u64,
+    pub row: u64,
+    pub col: u64,
+    pub cols: i64,
+}
+
+/// Liquid runtime value.
+@derive(Eq)
+pub enum Value {
+    Nil,
+    Undefined,
+    Empty,
+    Blank,
+    Bool(bool),
+    Int(i64),
+    BigInt(std.bigint.BigInt),
+    Float(f64),
+    Str(str),
+    RawStr(str),
+    BinaryStr { text: str, raw_bytes: Vec<u8> },
+    Date(DateTime),
+    Range { start: i64, end: i64 },
+    Array(Vec<Value>),
+    Object(Vec<Entry>),
+    ForLoop(ForLoopState),
+    TableRowLoop(TableRowLoopState),
+}
+
+pub fn Value.empty_object() -> Value {
+    .Object([])
+}
+
+pub fn Value.empty_array() -> Value {
+    .Array([])
+}
+
+pub fn Value.is_nil(v: Value) -> bool {
+    v is .Nil | .Undefined | .Empty | .Blank
+}
+
+pub fn Value.is_strict_nil(v: Value) -> bool {
+    v is .Nil | .Undefined
+}
+
+pub fn Value.is_undefined(v: Value) -> bool {
+    v is .Undefined
+}
+
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        .Nil | .Undefined => false
+        .Bool(b) => b
+        .ForLoop(_) | .TableRowLoop(_) => false
+        _ => true
+    }
+}
+
+pub fn Value.is_string(v: Value) -> bool {
+    v is .Str(_) | .RawStr(_) | .BinaryStr { .. }
+}
+
+pub fn Value.is_number(v: Value) -> bool {
+    v is .Int(_) | .BigInt(_) | .Float(_)
+}
+
+pub fn Value.is_integer_value(v: Value) -> bool {
+    v is .Int(_) | .BigInt(_)
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) | .RawStr(s) => .Some(s.clone())
+        .BinaryStr { text, .. } => .Some(text.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.range_len(start: i64, end: i64) -> u64 {
+    if end < start {
+        0u64
+    } else {
+        // Compute (end - start + 1) safely using u64 arithmetic
+        let diff: u64 = if start >= 0i64 {
+            (end - start).to_u64()
+        } else if end < 0i64 {
+            (end - start).to_u64()
+        } else {
+            let neg_part: u64 = if start == -9223372036854775807i64 - 1i64 {
+                9223372036854775808u64
+            } else {
+                (-start).to_u64()
+            }
+            neg_part + end.to_u64()
+        }
+        diff + 1u64
+    }
+}
+
+/// Count Unicode scalar values (code points) in a UTF-8 string.
+pub fn utf8_codepoint_len(s: str) -> u64 {
+    let raw: [u8] = s
+    let n = raw.len()
+    let count: u64 = 0
+    for i in 0..n {
+        // Continuation bytes are 10xxxxxx (0x80..0xBF)
+        if (raw[i] & 0xC0u8) != 0x80u8 {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Get byte offset of the `cp_index`-th Unicode code point (0-based), or `s.len()` if at end.
+pub fn utf8_cp_byte_offset(s: str, cp_index: u64) -> u64 {
+    let raw: [u8] = s
+    let n = raw.len()
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if seen == cp_index {
+            return i
+        }
+        if (raw[i] & 0xC0u8) != 0x80u8 {
+            seen = seen + 1
+        }
+        i = i + 1
+        while i < n && (raw[i] & 0xC0u8) == 0x80u8 {
+            i = i + 1
+        }
+    }
+    n
+}
+
+pub fn utf8_first_char(s: str) -> Value {
+    if s.is_empty() {
+        return .Nil
+    }
+    let dec = std.text.decode_char(s, 0u64)
+    let len = if dec.len == 0u64 { 1u64 } else { dec.len }
+    .Str(s[0..len].clone())
+}
+
+pub fn utf8_last_char(s: str) -> Value {
+    if s.is_empty() {
+        return .Nil
+    }
+    let raw: [u8] = s
+    let i = raw.len() - 1
+    while i > 0 && (raw[i] & 0xC0u8) == 0x80u8 {
+        i = i - 1
+    }
+    .Str(s[i..raw.len()].clone())
+}
+
+/// Convert a finite integral `f64` (already truncated/floored/ceiled/rounded) to an exact `BigInt`.
+pub fn f64_int_to_bigint(f: f64) -> std.bigint.BigInt {
+    if f == 0.0 || std.f64.is_nan(f) || std.f64.is_infinite(f) {
+        return std.bigint.BigInt.zero()
+    }
+    let bits = std.f64.to_bits(f)
+    let neg = (bits >> 63u64) != 0u64
+    let exp_raw = ((bits >> 52u64) & 0x7FFu64).to_i64()
+    if exp_raw == 0i64 {
+        return std.bigint.BigInt.zero()
+    }
+    let mant = (bits & 0x000FFFFFFFFFFFFFu64) | 0x0010000000000000u64
+    let shift = exp_raw - 1023i64 - 52i64
+    let mag = if shift >= 0i64 {
+        std.bigint.BigInt.from_u64(mant).shl(shift.to_u64())
+    } else {
+        let r = (-shift).to_u64()
+        if r >= 64u64 {
+            std.bigint.BigInt.zero()
+        } else {
+            std.bigint.BigInt.from_u64(mant >> r)
+        }
+    }
+    if neg && !mag.is_zero() { mag.neg() } else { move mag }
+}
+
+/// Exact comparison between a `BigInt` and an `f64` (returns `.None` if `f` is NaN).
+pub fn cmp_bigint_f64(bi: std.bigint.BigInt, f: f64) -> Option<std.Ordering> {
+    if std.f64.is_nan(f) {
+        return .None
+    }
+    if std.f64.is_infinite(f) {
+        return .Some(if f > 0.0 { .Less } else { .Greater })
+    }
+    let f_trunc = f.trunc()
+    let f_frac = f - f_trunc
+    let f_bi = f64_int_to_bigint(f_trunc)
+    match bi.cmp(f_bi) {
+        .Less => .Some(.Less)
+        .Greater => .Some(.Greater)
+        .Equal => {
+            if f_frac > 0.0 { .Some(.Less) }
+            else if f_frac < 0.0 { .Some(.Greater) }
+            else { .Some(.Equal) }
+        }
+    }
+}
+
+/// Format an `f64` like Ruby / Liquid `Float#to_s`:
+/// - `3.0` -> `"3.0"`
+/// - `1.5` -> `"1.5"`
+/// - `0.000001` -> `"1.0e-06"`
+/// - `1e29` -> `"1.0e+29"`
+pub fn format_ruby_f64(f: f64) -> str {
+    if std.f64.is_nan(f) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(f) {
+        return if f < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if f == 0.0 {
+        return "0.0"
+    }
+    let abs_f = f.abs()
+    let raw = "$f"
+    if raw.contains("e") || raw.contains("E") {
+        return normalize_sci(raw, true)
+    }
+    if abs_f < 0.0001 {
+        return format_small_sci(f, true)
+    }
+    if abs_f >= 1000000000000000.0 {
+        return format_large_sci_from_raw(raw, true)
+    }
+    if !raw.contains(".") {
+        return "$raw.0"
+    }
+    let bytes: [u8] = raw
+    let end = bytes.len()
+    while end > 2 && bytes[end - 1] == '0' && bytes[end - 2] != '.' {
+        end = end - 1
+    }
+    if end == bytes.len() {
+        raw
+    } else {
+        raw[0..end].clone()
+    }
+}
+
+/// Format a finite `f64` for Shopify/Fluid `json` filter (scientific without `.0`, e.g. `1e+29`).
+pub fn format_json_f64(f: f64) -> str {
+    if std.f64.is_nan(f) || std.f64.is_infinite(f) {
+        return "null"
+    }
+    if f == 0.0 {
+        return "0.0"
+    }
+    let abs_f = f.abs()
+    let raw = "$f"
+    if raw.contains("e") || raw.contains("E") {
+        return normalize_sci(raw, false)
+    }
+    if abs_f < 0.0001 {
+        return format_small_sci(f, false)
+    }
+    if abs_f >= 1000000000000000.0 {
+        return format_large_sci_from_raw(raw, false)
+    }
+    raw
+}
+
+priv fn normalize_sci(raw: str, keep_dot_zero: bool) -> str {
+    let e_pos_opt: Option<u64> = try { raw.find("e")? }
+    let e_pos = match e_pos_opt {
+        .Some(p) => p
+        .None => {
+            let p2: Option<u64> = try { raw.find("E")? }
+            match p2 {
+                .Some(p) => p
+                .None => return raw.clone()
+            }
+        }
+    }
+    let mant = raw[0..e_pos]
+    let exp_str = raw[e_pos + 1..raw.len()]
+    let out = std.text.Builder.new()
+    if !keep_dot_zero && mant.ends_with(".0") {
+        out.push_str(mant[0..mant.len() - 2])
+    } else {
+        out.push_str(mant)
+        if keep_dot_zero && !mant.contains(".") {
+            out.push_str(".0")
+        }
+    }
+    out.push_byte('e')
+    let sign: u8 = '+'
+    let digits = exp_str
+    if exp_str.starts_with("-") {
+        sign = '-'
+        digits = exp_str[1..exp_str.len()]
+    } else if exp_str.starts_with("+") {
+        digits = exp_str[1..exp_str.len()]
+    }
+    out.push_byte(sign)
+    if digits.len() == 1 {
+        out.push_byte('0')
+    }
+    out.push_str(digits)
+    out.finish()
+}
+
+priv fn format_large_sci_from_raw(raw: str, keep_dot_zero: bool) -> str {
+    let neg = raw.starts_with("-")
+    let body = if neg { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    let dot_opt: Option<u64> = try { body.find(".")? }
+    let int_part = match dot_opt {
+        .Some(d) => body[0..d]
+        .None => body
+    }
+    if int_part.is_empty() {
+        return raw.clone()
+    }
+    let exp = int_part.len() - 1u64
+    let sig_end = int_part.len()
+    let bytes: [u8] = int_part
+    while sig_end > 1 && bytes[sig_end - 1] == '0' {
+        sig_end = sig_end - 1
+    }
+    let out = std.text.Builder.new()
+    if neg { out.push_byte('-') }
+    out.push_byte(bytes[0])
+    if sig_end > 1 {
+        out.push_byte('.')
+        out.push_str_range(int_part, 1u64, sig_end - 1u64)
+    } else if keep_dot_zero {
+        out.push_str(".0")
+    }
+    out.push_str("e+")
+    if exp < 10u64 { out.push_byte('0') }
+    out.push_u64(exp)
+    out.finish()
+}
+
+priv fn format_small_sci(f: f64, keep_dot_zero: bool) -> str {
+    let neg = f < 0.0
+    let x = f.abs()
+    let exp: i64 = 0i64
+    while x < 1.0 && exp > -320i64 {
+        x = x * 10.0
+        exp = exp - 1i64
+    }
+    let s = "$x"
+    let mant = if s.contains(".") {
+        let bytes: [u8] = s
+        let end = bytes.len()
+        while end > 2 && bytes[end - 1] == '0' && bytes[end - 2] != '.' {
+            end = end - 1
+        }
+        let trimmed = s[0..end]
+        if !keep_dot_zero && trimmed.ends_with(".0") {
+            trimmed[0..trimmed.len() - 2].clone()
+        } else {
+            trimmed.clone()
+        }
+    } else if keep_dot_zero {
+        "$s.0"
+    } else {
+        s.clone()
+    }
+    let out = std.text.Builder.new()
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_str(mant)
+    out.push_str("e-")
+    let abs_exp = (-exp).to_u64()
+    if abs_exp < 10u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(abs_exp)
+    out.finish()
+}
+
+/// Convert any Liquid value to its string representation (matching `ToStringValue` in Fluid / Liquid).
+pub fn Value.to_liquid_str(v: Value) -> str {
+    match v {
+        .Nil | .Undefined | .Empty | .Blank => ""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .BigInt(bi) => bi.to_str()
+        .Float(f) => format_ruby_f64(f)
+        .Str(s) | .RawStr(s) => s.clone()
+        .BinaryStr { text, .. } => text.clone()
+        .Date(dt) => dt.format_default()
+        .Range { start, end } => "$start..$end"
+        .Array(items) => {
+            let out = std.text.Builder.new()
+            for item in items {
+                write_value_unencoded(item, mut out)
+            }
+            out.finish()
+        }
+        .Object(entries) => {
+            // Ruby Hash#inspect / Liquid output of a hash: `{"a"=>1, "b"=>2}`
+            // Wait: in Golden Liquid, how do hashes render? Let's match Ruby/Fluid LiquidInspect!
+            let out = std.text.Builder.new()
+            write_hash_inspect(entries, mut out)
+            out.finish()
+        }
+        .ForLoop(_) => "forloop"
+        .TableRowLoop(_) => "tablerowloop"
+    }
+}
+
+priv fn write_value_unencoded(v: Value, mut out: std.text.Builder) {
+    match v {
+        .Nil | .Undefined | .Empty | .Blank => {}
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(bi) => out.push_str(bi.to_str())
+        .Float(f) => out.push_str(format_ruby_f64(f))
+        .Str(s) | .RawStr(s) => out.push_str(s)
+        .BinaryStr { text, .. } => out.push_str(text)
+        .Date(dt) => out.push_str(dt.format_default())
+        .Range { start, end } => {
+            out.push_i64(start)
+            out.push_str("..")
+            out.push_i64(end)
+        }
+        .Array(items) => {
+            for item in items {
+                write_value_unencoded(item, mut out)
+            }
+        }
+        .Object(entries) => write_hash_inspect(entries, mut out)
+        .ForLoop(_) | .TableRowLoop(_) => {}
+    }
+}
+
+/// Ruby `Hash#inspect` format used by Liquid/Fluid when rendering a dictionary/hash directly.
+pub fn write_hash_inspect(entries: Vec<Entry>, mut out: std.text.Builder) {
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        write_ruby_inspect_str(entries[i].key, mut out)
+        out.push_str("=>")
+        write_ruby_inspect_val(entries[i].value, mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_ruby_inspect_str(s: str, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        match raw[i] {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            b if b < 128u8 => out.push_byte(b)
+            _ => {
+                // Multi-byte UTF-8 sequence copied cleanly via str slice
+                let dec = std.text.decode_char(s, i)
+                if dec.len > 0 {
+                    out.push_str_range(s, i, dec.len)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_ruby_inspect_val(v: Value, mut out: std.text.Builder) {
+    match v {
+        .Nil | .Undefined => out.push_str("nil")
+        .Empty => out.push_str("empty")
+        .Blank => out.push_str("blank")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(bi) => out.push_str(bi.to_str())
+        .Float(f) => out.push_str(format_ruby_f64(f))
+        .Str(s) | .RawStr(s) => write_ruby_inspect_str(s, mut out)
+        .BinaryStr { text, .. } => write_ruby_inspect_str(text, mut out)
+        .Date(dt) => write_ruby_inspect_str(dt.format_default(), mut out)
+        .Range { start, end } => {
+            out.push_i64(start)
+            out.push_str("..")
+            out.push_i64(end)
+        }
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_ruby_inspect_val(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(entries) => write_hash_inspect(entries, mut out)
+        .ForLoop(_) => out.push_str("ForLoopDrop")
+        .TableRowLoop(_) => out.push_str("TableRowLoopDrop")
+    }
+}
+
+/// Write a `Value` directly to the output builder with output encoding (zero temporary string allocations on hot paths).
+pub fn write_value_to(v: Value, mut out: std.text.Builder, enc: EncoderKind) {
+    match v {
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(bi) => out.push_str(bi.to_str())
+        .Float(f) => {
+            let s = format_ruby_f64(f)
+            push_encoded_str(mut out, s, enc)
+        }
+        .Str(s) => push_encoded_str(mut out, s, enc)
+        .RawStr(s) => out.push_str(s)
+        .BinaryStr { text, .. } => push_encoded_str(mut out, text, enc)
+        .Date(dt) => {
+            let s = dt.format_default()
+            push_encoded_str(mut out, s, enc)
+        }
+        .Range { start, end } => {
+            out.push_i64(start)
+            out.push_str("..")
+            out.push_i64(end)
+        }
+        .Array(items) => {
+            for item in items {
+                write_value_to(item, mut out, enc)
+            }
+        }
+        .Object(entries) => {
+            if enc is .None {
+                write_hash_inspect(entries, mut out)
+            } else {
+                let tmp = std.text.Builder.new()
+                write_hash_inspect(entries, mut tmp)
+                push_encoded_str(mut out, tmp.finish(), enc)
+            }
+        }
+    }
+}
+
+/// Check if a string consists only of Liquid whitespace.
+pub fn is_blank_str(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != 12u8 && b != 11u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Liquid equality (`==` / `!=` / `case when` / `where` / `uniq`).
+pub fn value_eq(a: Value, b: Value) -> bool {
+    // Handle Blank and Empty first (symmetric)
+    if a is .Blank {
+        return equals_blank(b)
+    }
+    if b is .Blank {
+        return equals_blank(a)
+    }
+    if a is .Empty {
+        return equals_empty(b)
+    }
+    if b is .Empty {
+        return equals_empty(a)
+    }
+
+    match a {
+        .Nil | .Undefined => b is .Nil | .Undefined
+        .Bool(ab) => match b {
+            .Bool(bb) => ab == bb
+            _ => false
+        }
+        .Int(ai) => match b {
+            .Int(bi) => ai == bi
+            .BigInt(bbi) => std.bigint.BigInt.from_i64(ai) == bbi
+            .Float(bf) => ai.to_f64() == bf
+            _ => false
+        }
+        .BigInt(abi) => match b {
+            .Int(bi) => abi == std.bigint.BigInt.from_i64(bi)
+            .BigInt(bbi) => abi == bbi
+            .Float(bf) => cmp_bigint_f64(abi, bf) is .Some(.Equal)
+            _ => false
+        }
+        .Float(af) => match b {
+            .Float(bf) => af == bf
+            .Int(bi) => cmp_bigint_f64(std.bigint.BigInt.from_i64(bi), af) is .Some(.Equal)
+            .BigInt(bbi) => cmp_bigint_f64(bbi, af) is .Some(.Equal)
+            _ => false
+        }
+        .Str(as_) | .RawStr(as_) => match b {
+            .Str(bs) | .RawStr(bs) => as_ == bs
+            .BinaryStr { text, .. } => as_ == text
+            _ => false
+        }
+        .BinaryStr { text: at, .. } => match b {
+            .Str(bs) | .RawStr(bs) => at == bs
+            .BinaryStr { text: bt, .. } => at == bt
+            _ => false
+        }
+        .Date(ad) => match b {
+            .Date(bd) => DateTime.cmp_instant(ad, bd) is .Equal
+            _ => false
+        }
+        .Range { start: s1, end: e1 } => match b {
+            .Range { start: s2, end: e2 } => s1 == s2 && e1 == e2
+            _ => false
+        }
+        .Array(ax) => match b {
+            .Array(bx) => {
+                if ax.len() != bx.len() {
+                    return false
+                }
+                for i in 0..ax.len() {
+                    if !value_eq(ax[i], bx[i]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .Object(ae) => match b {
+            .Object(be) => {
+                if ae.len() != be.len() {
+                    return false
+                }
+                for e in ae {
+                    let found = false
+                    for f in be {
+                        if e.key == f.key {
+                            if !value_eq(e.value, f.value) {
+                                return false
+                            }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .ForLoop(_) | .TableRowLoop(_) => false
+        .Empty | .Blank => false
+    }
+}
+
+priv fn equals_empty(other: Value) -> bool {
+    match other {
+        .Empty => true
+        .Str(s) | .RawStr(s) => s.is_empty()
+        .BinaryStr { text, .. } => text.is_empty()
+        .Array(xs) => xs.is_empty()
+        .Object(es) => es.is_empty()
+        _ => false
+    }
+}
+
+priv fn equals_blank(other: Value) -> bool {
+    match other {
+        .Blank => true
+        .Empty => false
+        .Nil | .Undefined => true
+        .Bool(b) => !b
+        .Str(s) | .RawStr(s) => is_blank_str(s)
+        .BinaryStr { text, .. } => is_blank_str(text)
+        .Array(xs) => xs.is_empty()
+        .Object(es) => es.is_empty()
+        _ => false
+    }
+}
+
+/// Parsed numeric representation used by math filters and comparisons.
+pub enum Num {
+    Int(i64),
+    BigInt(std.bigint.BigInt),
+    Float(f64),
+}
+
+pub fn Num.to_value(move n: Num) -> Value {
+    match move n {
+        .Int(v) => .Int(v)
+        .BigInt(bi) => {
+            if (try { bi.to_i64_checked()? }) is .Ok(v) {
+                .Int(v)
+            } else {
+                .BigInt(move bi)
+            }
+        }
+        .Float(f) => .Float(f)
+    }
+}
+
+pub fn Num.to_f64(n: Num) -> f64 {
+    match n {
+        .Int(v) => v.to_f64()
+        .BigInt(bi) => bi.to_f64()
+        .Float(f) => f
+    }
+}
+
+pub fn Num.is_float(n: Num) -> bool {
+    n is .Float(_)
+}
+
+pub fn Num.is_zero(n: Num) -> bool {
+    match n {
+        .Int(v) => v == 0i64
+        .BigInt(bi) => bi.is_zero()
+        .Float(f) => f == 0.0
+    }
+}
+
+pub fn Num.to_bigint(n: Num) -> std.bigint.BigInt {
+    match n {
+        .Int(v) => std.bigint.BigInt.from_i64(v)
+        .BigInt(bi) => bi.clone()
+        .Float(f) => std.bigint.BigInt.from_i64(f.trunc().to_i64())
+    }
+}
+
+/// Convert a Liquid `Value` to a `Num` (following Ruby/Liquid's `Utils.to_number`).
+/// - Numbers stay numbers.
+/// - Strings: `"-123"` -> Int, `"-12.5"` -> Float, `"123abc"` -> Int(123), `"12.5abc"` -> Float(12.5), `"abc"` -> Int(0).
+/// - Anything else -> Int(0).
+pub fn value_to_num(v: Value) -> Num {
+    match v {
+        .Int(n) => .Int(n)
+        .BigInt(bi) => .BigInt(bi.clone())
+        .Float(f) => .Float(f)
+        .Str(s) | .RawStr(s) => parse_liquid_str_num(s)
+        .BinaryStr { text, .. } => parse_liquid_str_num(text)
+        _ => .Int(0i64)
+    }
+}
+
+/// Parse a string like Shopify Liquid's `Utils.to_number` (`^-?\d+$` -> int, `^-?\d+\.\d+` -> float, else leading prefix or 0).
+pub fn parse_liquid_str_num(raw_in: str) -> Num {
+    let s = raw_in.trim()
+    if s.is_empty() {
+        return .Int(0i64)
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0
+    if bytes[i] == '-' || bytes[i] == '+' {
+        i = i + 1
+    }
+    let int_start = i
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+        i = i + 1
+    }
+    if i == int_start {
+        // Also handle `.5`? In Ruby Liquid `.5` is 0; must start with digit
+        return .Int(0i64)
+    }
+    let is_float = false
+    if i + 1 < n && bytes[i] == '.' && bytes[i + 1] >= '0' && bytes[i + 1] <= '9' {
+        is_float = true
+        i = i + 1
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            i = i + 1
+        }
+    }
+    // Check optional exponent ONLY if whole string is a valid float or scientific number (e.g. `1e5`, `1.5e-2`)
+    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        let save = i
+        i = i + 1
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+            i = i + 1
+        }
+        let exp_start = i
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            i = i + 1
+        }
+        if i > exp_start {
+            is_float = true
+        } else {
+            i = save
+        }
+    }
+    // Notice: Liquid's `to_number` checks whether the ENTIRE string matches `/^-?\d+$/` for integer,
+    // or `/^-?\d+\.\d+$/` for float; wait: what about `"12.3abc"` or `"12abc"`?
+    // In Shopify Liquid (`Utils.to_number`):
+    //   when /\A-?\d+\z/ then obj.to_i
+    //   when /\A-?\d+\.\d+\z/ then obj.to_f
+    //   else 0 (Wait: Ruby `to_i` on "12px" or does Liquid match leading? Wait: let's check Golden Liquid tests!)
+    let tok = s[0..i]
+    if is_float {
+        if (try { std.num.parse_f64(tok)? }) is .Ok(f) {
+            return .Float(f)
+        }
+        return .Int(0i64)
+    }
+    // Integer: strip leading '+' if present
+    let int_tok = if tok.starts_with("+") { tok[1..tok.len()] } else { tok }
+    let iv_opt: Option<i64> = try { std.num.parse_i64(int_tok)? }
+    if iv_opt is .Some(v) {
+        return .Int(v)
+    }
+    if (try { std.bigint.BigInt.parse(int_tok)? }) is .Ok(bi) {
+        return .BigInt(move bi)
+    }
+    .Int(0i64)
+}
+
+/// Strict integer check for Liquid `to_integer` (used in `limit`, `offset`, `slice`, `round`, etc.):
+/// Parses valid integer strings and saturates out-of-i64 integers like Shopify/Fluid.
+pub fn parse_strict_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let clean: view str = if t.starts_with("+") { t[1..t.len()] } else { t[0..t.len()] }
+    let iv_opt: Option<i64> = try { std.num.parse_i64(clean)? }
+    if iv_opt is .Some(v) {
+        return .Some(v)
+    }
+    if (try { std.bigint.BigInt.parse(clean)? }) is .Ok(bi) {
+        return .Some(if bi.is_neg() { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 })
+    }
+    .None
+}
+
+/// Ruby `String#to_i` used by `tablerow` parameters (`'2abc'` -> 2, `' 1_0'` -> 10, `'x'` -> 0, huge -> saturated).
+pub fn parse_ruby_to_i(raw_in: str) -> i64 {
+    let s = raw_in.trim()
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0 { return 0i64 }
+    let i: u64 = 0
+    let neg = false
+    if bytes[i] == '-' { neg = true; i = i + 1 }
+    else if bytes[i] == '+' { i = i + 1 }
+    let buf = std.bytes.Bytes.new()
+    if neg { buf.push_byte('-') }
+    let any_digit = false
+    let prev_us = false
+    while i < n {
+        let b = bytes[i]
+        if b >= '0' && b <= '9' {
+            buf.push_byte(b)
+            any_digit = true
+            prev_us = false
+            i = i + 1
+        } else if b == '_' && any_digit && !prev_us && i + 1 < n && bytes[i + 1] >= '0' && bytes[i + 1] <= '9' {
+            prev_us = true
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if !any_digit { return 0i64 }
+    let num_s = buf.to_str() ?? "0"
+    let iv_opt: Option<i64> = try { std.num.parse_i64(num_s)? }
+    if iv_opt is .Some(v) {
+        return v
+    }
+    if neg { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }
+}
+
+/// Parse Liquid numeric value strictly for `sum` / `to_number` checking whether a string is decimal.
+pub fn is_decimal_str(s: str) -> bool {
+    let t = s.trim()
+    let raw: [u8] = t
+    let n = raw.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    if raw[i] == '-' || raw[i] == '+' { i = i + 1 }
+    let d1 = i
+    while i < n && raw[i] >= '0' && raw[i] <= '9' { i = i + 1 }
+    if i == d1 || i >= n || raw[i] != '.' { return false }
+    i = i + 1
+    let d2 = i
+    while i < n && raw[i] >= '0' && raw[i] <= '9' { i = i + 1 }
+    i > d2 && i == n
+}
+
+/// Compare two `Num`s (exact for Int/BigInt vs Float).
+pub fn cmp_liquid_num(a: Num, b: Num) -> std.Ordering {
+    match a {
+        .Int(ai) => match b {
+            .Int(bi) => if ai < bi { .Less } else if ai > bi { .Greater } else { .Equal }
+            .BigInt(bbi) => std.bigint.BigInt.from_i64(ai).cmp(bbi)
+            .Float(bf) => cmp_bigint_f64(std.bigint.BigInt.from_i64(ai), bf) ?? .Equal
+        }
+        .BigInt(abi) => match b {
+            .Int(bi) => abi.cmp(std.bigint.BigInt.from_i64(bi))
+            .BigInt(bbi) => abi.cmp(bbi)
+            .Float(bf) => cmp_bigint_f64(abi, bf) ?? .Equal
+        }
+        .Float(af) => match b {
+            .Float(bf) => cmp_f64(af, bf)
+            .Int(bi) => match cmp_bigint_f64(std.bigint.BigInt.from_i64(bi), af) {
+                .Some(.Less) => .Greater
+                .Some(.Greater) => .Less
+                _ => .Equal
+            }
+            .BigInt(bbi) => match cmp_bigint_f64(bbi, af) {
+                .Some(.Less) => .Greater
+                .Some(.Greater) => .Less
+                _ => .Equal
+            }
+        }
+    }
+}
+
+pub fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less }
+    else if a > b { .Greater }
+    else { .Equal }
+}
+
+/// Compare two Liquid values for relational operators (`<`, `<=`, `>`, `>=`).
+/// Returns `Ok(.Some(ord))` if ordered, `Ok(.None)` if comparison evaluates to `false` (e.g. comparing with nil/bool/array),
+/// or fails with `InvalidOperation` when comparing incompatible ordered types (number vs string, date vs number/string).
+pub fn compare_relational(a: Value, b: Value) -> Option<std.Ordering> fails { Error } {
+    if a.is_number() {
+        if b.is_string() {
+            fail render_err(.InvalidOperation, "comparison of Integer with String failed")
+        }
+        if b is .Date(_) {
+            fail render_err(.InvalidOperation, "comparison of Integer with Date failed")
+        }
+        if !b.is_number() {
+            return .None
+        }
+        return .Some(cmp_liquid_num(value_to_num(a), value_to_num(b)))
+    }
+    if a.is_string() {
+        if b.is_number() {
+            fail render_err(.InvalidOperation, "comparison of String with Integer failed")
+        }
+        if b is .Date(_) {
+            fail render_err(.InvalidOperation, "comparison of String with Date failed")
+        }
+        if !b.is_string() {
+            return .None
+        }
+        let sa = a.to_liquid_str()
+        let sb = b.to_liquid_str()
+        return .Some(std.bytes.cmp(sa, sb))
+    }
+    if a is .Date(ad) {
+        if b is .Date(bd) {
+            return .Some(DateTime.cmp_instant(ad, bd))
+        }
+        if b.is_number() || b.is_string() {
+            fail render_err(.InvalidOperation, "comparison of Date with incompatible type failed")
+        }
+        return .None
+    }
+    .None
+}
+
+/// Convert `std.json.Value` into a `liquid.Value` (exact integer/bigint/float preservation!).
+pub fn Value.from_json(jv: std.json.Value) -> Value {
+    match jv {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Str(value.clone())
+        .Number { value } => {
+            let txt = value.text
+            if txt.contains(".") || txt.contains("e") || txt.contains("E") {
+                let f: f64 = std.num.parse_f64(txt) ?? 0.0
+                .Float(f)
+            } else {
+                let iv_opt: Option<i64> = try { std.num.parse_i64(txt)? }
+                if iv_opt is .Some(n) {
+                    .Int(n)
+                } else if (try { std.bigint.BigInt.parse(txt)? }) is .Ok(bi) {
+                    .BigInt(move bi)
+                } else {
+                    let f: f64 = std.num.parse_f64(txt) ?? 0.0
+                    .Float(f)
+                }
+            }
+        }
+        .List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(Value.from_json(items[i]))
+            }
+            .Array(move out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<Entry> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                out.push(Entry { key: keys[i].clone(), value: Value.from_json(values[i]) })
+            }
+            .Object(move out)
+        }
+    }
+}
+
+/// Serialize a Liquid `Value` to compact JSON (used by the `json` filter).
+pub fn Value.to_json(v: Value) -> str {
+    let out = std.text.Builder.new()
+    out.reserve(64)
+    write_value_json(v, mut out)
+    out.finish()
+}
+
+pub fn write_value_json(v: Value, mut out: std.text.Builder) {
+    match v {
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(bi) => {
+            // Like Shopify/Fluid: integers outside 64-bit signed range serialize as JSON strings
+            out.push_byte('"')
+            out.push_str(bi.to_str())
+            out.push_byte('"')
+        }
+        .Float(f) => {
+            out.push_str(format_json_f64(f))
+        }
+        .Str(s) | .RawStr(s) => {
+            out.push_byte('"')
+            push_json_str_body(mut out, s)
+            out.push_byte('"')
+        }
+        .BinaryStr { text, .. } => {
+            out.push_byte('"')
+            push_json_str_body(mut out, text)
+            out.push_byte('"')
+        }
+        .Date(dt) => {
+            out.push_byte('"')
+            out.push_str(dt.format_rfc3339())
+            out.push_byte('"')
+        }
+        .Range { start, end } => {
+            out.push_byte('[')
+            let len = Value.range_len(start, end)
+            for i in 0..len {
+                if i > 0 { out.push_byte(',') }
+                out.push_i64(start + i.to_i64())
+            }
+            out.push_byte(']')
+        }
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_value_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('"')
+                push_json_str_body(mut out, entries[i].key)
+                out.push_str("\":")
+                write_value_json(entries[i].value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Object helper methods.
+pub fn Value.obj_get(v: Value, key: str, case_insensitive: bool) -> Option<Value> {
+    match v {
+        .Object(entries) => {
+            if !case_insensitive {
+                for e in entries {
+                    if e.key == key {
+                        return .Some(e.value.clone())
+                    }
+                }
+            } else {
+                for e in entries {
+                    if std.text.eq_ignore_ascii_case(e.key, key) {
+                        return .Some(e.value.clone())
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.obj_set(mut v: Value, key: str, move val: Value) {
+    let old = std.mem.replace(mut v, .Nil)
+    match move old {
+        .Object(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == key {
+                    entries[i].value = move val
+                    v = .Object(move entries)
+                    return
+                }
+            }
+            entries.push(Entry { key: key.clone(), value: move val })
+            v = .Object(move entries)
+        }
+        other => {
+            v = move other
+        }
+    }
+}

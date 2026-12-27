@@ -1,429 +1,42 @@
 namespace douze
 
-pub struct EvalArg {
-    pub name: str,
-    pub val: LiquidVal,
-}
-
-/// Apply a Liquid filter (both standard Liquid and Douze custom filters).
-pub fn apply_filter(
+/// Apply Douze-specific custom Liquid filters (standard Liquid filters are handled by `pkg/liquid`).
+/// Returns `.Some(val)` if handled by Douze, or `.None` to delegate to `pkg/liquid` built-ins.
+pub fn apply_douze_filter(
     name: str,
-    move input: LiquidVal,
-    args: Vec<EvalArg>,
+    input: liquid.Value,
+    args: [liquid.FilterArgValue],
     scopes: ScopeSet,
     meta: Metadata,
     fallback: Option<Node>,
     ctx: BuildContext,
-) -> LiquidVal fails { DouzeError } {
+) -> Option<liquid.Value> fails { DouzeError } {
     match name {
-        "raw" => LiquidVal { node: move input.node, raw: true }
-
         "slug" => {
-            let s = input.node.to_display_str()
-            LiquidVal.of(.Str(slugify(s)))
+            .Some(.Str(slugify(input.to_liquid_str())))
         }
 
         "json" | "jsonify" => {
-            LiquidVal.of(.Str(input.node.to_json()))
+            .Some(.Str(liquid_to_node(input).to_json()))
         }
 
-        "default" => {
-            let allow_false = false
-            for a in args {
-                if a.name == "allow_false" && a.val.node.is_truthy() {
-                    allow_false = true
-                }
-            }
-            let is_empty_val = match input.node {
-                .Null => true
-                .Bool(b) => !b && !allow_false
-                .Str(s) => s.is_empty()
-                .List(xs) => xs.is_empty()
-                .Obj(es) => es.is_empty()
-                _ => false
-            }
-            if is_empty_val {
-                if pos_arg(args, 0) is .Some(fb) {
-                    fb
-                } else {
-                    LiquidVal.of(.Str(""))
-                }
-            } else {
-                input
-            }
-        }
-
-        "size" => {
-            let sz: i64 = match input.node {
-                .Str(s) => s.len().to_i64()
-                .List(xs) => xs.len().to_i64()
-                .Obj(es) => es.len().to_i64()
-                _ => 0i64
-            }
-            LiquidVal.of(.Int(sz))
-        }
-
-        "first" => {
-            match input.node {
-                .List(xs) if !xs.is_empty() => LiquidVal.of(xs[0].clone())
-                _ => LiquidVal.of(.Null)
-            }
-        }
-
-        "last" => {
-            match input.node {
-                .List(xs) if !xs.is_empty() => LiquidVal.of(xs[xs.len() - 1].clone())
-                _ => LiquidVal.of(.Null)
-            }
-        }
-
-        "reverse" => {
-            match input.node {
-                .List(xs) => {
-                    let rev: Vec<Node> = []
-                    let i = xs.len()
-                    while i > 0 {
-                        i = i - 1
-                        rev.push(xs[i].clone())
-                    }
-                    LiquidVal.of(.List(move rev))
-                }
-                _ => input
-            }
-        }
-
-        "split" => {
-            let s = input.node.to_display_str()
-            let sep = arg_str(args, 0, "")
-            if sep.is_empty() {
-                let chars_out: Vec<Node> = []
-                let i: u64 = 0
-                while i < s.len() {
-                    let dec = std.text.decode_char(s, i)
-                    let next = if dec.len == 0 { i + 1 } else { i + dec.len }
-                    chars_out.push(.Str(s[i..next].clone()))
-                    i = next
-                }
-                LiquidVal.of(.List(move chars_out))
-            } else {
-                let parts = s.split(sep)
-                let out: Vec<Node> = []
-                for p in move parts {
-                    out.push(.Str(move p))
-                }
-                LiquidVal.of(.List(move out))
-            }
-        }
-
-        "join" => {
-            let sep = arg_str(args, 0, " ")
-            match input.node {
-                .List(xs) => {
-                    let strs: Vec<str> = []
-                    for x in xs { strs.push(x.to_display_str()) }
-                    LiquidVal.of(.Str(std.text.join(strs, sep)))
-                }
-                other => LiquidVal.of(.Str(other.to_display_str()))
-            }
-        }
-
-        "append" => {
-            let s = input.node.to_display_str()
-            let suf = arg_str(args, 0, "")
-            LiquidVal.of(.Str("$s$suf"))
-        }
-
-        "prepend" => {
-            let s = input.node.to_display_str()
-            let pre = arg_str(args, 0, "")
-            LiquidVal.of(.Str("$pre$s"))
-        }
-
-        "replace" => {
-            let s = input.node.to_display_str()
-            let from = arg_str(args, 0, "")
-            let to = arg_str(args, 1, "")
-            if from.is_empty() {
-                LiquidVal.of(.Str(s))
-            } else {
-                LiquidVal.of(.Str(s.replace(from, to)))
-            }
-        }
-
-        "replace_first" => {
-            let s = input.node.to_display_str()
-            let from = arg_str(args, 0, "")
-            let to = arg_str(args, 1, "")
-            LiquidVal.of(.Str(replace_first_str(s, from, to)))
-        }
-
-        "replace_last" => {
-            let s = input.node.to_display_str()
-            let from = arg_str(args, 0, "")
-            let to = arg_str(args, 1, "")
-            LiquidVal.of(.Str(replace_last_str(s, from, to)))
-        }
-
-        "remove" => {
-            let s = input.node.to_display_str()
-            let sub = arg_str(args, 0, "")
-            if sub.is_empty() { LiquidVal.of(.Str(s)) } else { LiquidVal.of(.Str(s.replace(sub, ""))) }
-        }
-
-        "remove_first" => {
-            let s = input.node.to_display_str()
-            let sub = arg_str(args, 0, "")
-            LiquidVal.of(.Str(replace_first_str(s, sub, "")))
-        }
-
-        "remove_last" => {
-            let s = input.node.to_display_str()
-            let sub = arg_str(args, 0, "")
-            LiquidVal.of(.Str(replace_last_str(s, sub, "")))
-        }
-
-        "downcase" => LiquidVal.of(.Str(to_ascii_lower(input.node.to_display_str())))
-        "upcase" => LiquidVal.of(.Str(to_ascii_upper(input.node.to_display_str())))
-        "capitalize" => {
-            let s = input.node.to_display_str()
-            if s.is_empty() {
-                LiquidVal.of(.Str(""))
-            } else {
-                let first = to_ascii_upper(s[0..1].clone())
-                let rest = to_ascii_lower(s[1..s.len()].clone())
-                LiquidVal.of(.Str("$first$rest"))
-            }
-        }
-
-        "strip" => LiquidVal.of(.Str(input.node.to_display_str().trim()))
-        "lstrip" => LiquidVal.of(.Str(lstrip_str(input.node.to_display_str())))
-        "rstrip" => LiquidVal.of(.Str(rstrip_str(input.node.to_display_str())))
-        "strip_newlines" => {
-            let s = input.node.to_display_str().replace("\r\n", "").replace("\n", "").replace("\r", "")
-            LiquidVal.of(.Str(move s))
-        }
+        // Douze renders `newline_to_br` as raw HTML when output encoding is `.Html`.
         "newline_to_br" => {
-            let s = input.node.to_display_str().replace("\r\n", "\n").replace("\n", "<br />\n")
-            LiquidVal.raw_str(s)
-        }
-        "strip_html" => {
-            LiquidVal.of(.Str(strip_html_tags(input.node.to_display_str())))
-        }
-        "escape" | "xml_escape" => {
-            LiquidVal.raw_str(xml_encode(input.node.to_display_str()))
-        }
-        "escape_once" => {
-            LiquidVal.raw_str(html_encode(input.node.to_display_str()))
-        }
-        "url_encode" | "cgi_escape" | "uri_escape" => {
-            LiquidVal.of(.Str(url_encode_str(input.node.to_display_str())))
-        }
-        "truncate" => {
-            let s = input.node.to_display_str()
-            let max_len = arg_i64(args, 0, 50i64)
-            let ell = arg_str(args, 1, "...")
-            if max_len <= 0i64 || s.len() <= max_len.to_u64() {
-                LiquidVal.of(.Str(s))
-            } else {
-                let target = if max_len.to_u64() > ell.len() { max_len.to_u64() - ell.len() } else { 0u64 }
-                let cut = s.floor_char_boundary(target)
-                let head = s[0..cut]
-                LiquidVal.of(.Str("$head$ell"))
-            }
-        }
-        "truncatewords" => {
-            let s = input.node.to_display_str()
-            let max_w = arg_i64(args, 0, 15i64)
-            let ell = arg_str(args, 1, "...")
-            let words = split_nonempty(s, " ")
-            if max_w <= 0i64 || words.len() <= max_w.to_u64() {
-                LiquidVal.of(.Str(s))
-            } else {
-                let kept: Vec<str> = []
-                for i in 0..max_w.to_u64() { kept.push(words[i].clone()) }
-                let head = std.text.join(kept, " ")
-                LiquidVal.of(.Str("$head$ell"))
-            }
-        }
-        "slice" => {
-            let offset = arg_i64(args, 0, 0i64)
-            let length = arg_i64(args, 1, 1i64)
-            match input.node {
-                .List(xs) => {
-                    let n = xs.len().to_i64()
-                    let start = if offset < 0i64 { n + offset } else { offset }
-                    if start < 0i64 { start = 0i64 }
-                    let out: Vec<Node> = []
-                    let k = 0i64
-                    while k < length && start + k < n {
-                        out.push(xs[(start + k).to_u64()].clone())
-                        k = k + 1i64
-                    }
-                    LiquidVal.of(.List(move out))
-                }
-                other => {
-                    let s = other.to_display_str()
-                    let n = s.len().to_i64()
-                    let start = if offset < 0i64 { n + offset } else { offset }
-                    if start < 0i64 { start = 0i64 }
-                    let end = std.num.min(start + std.num.max(length, 0i64), n)
-                    if start >= n {
-                        LiquidVal.of(.Str(""))
-                    } else {
-                        let a = s.floor_char_boundary(start.to_u64())
-                        let b = s.floor_char_boundary(end.to_u64())
-                        LiquidVal.of(.Str(s[a..b].clone()))
-                    }
-                }
-            }
+            let s = input.to_liquid_str().replace("\r\n", "\n").replace("\n", "<br />\n")
+            .Some(.RawStr(move s))
         }
 
-        // Math filters
-        "plus" => math_bin(input.node, pos_arg_node(args, 0), 0u8)
-        "minus" => math_bin(input.node, pos_arg_node(args, 0), 1u8)
-        "times" => math_bin(input.node, pos_arg_node(args, 0), 2u8)
-        "divided_by" => math_bin(input.node, pos_arg_node(args, 0), 3u8)
-        "modulo" => math_bin(input.node, pos_arg_node(args, 0), 4u8)
-        "abs" => {
-            match input.node {
-                .Int(v) => LiquidVal.of(.Int(if v < 0i64 { -v } else { v }))
-                .Float(f) => LiquidVal.of(.Float(if f < 0.0 { -f } else { f }))
-                other => LiquidVal.of(.Int(other.as_i64() ?? 0i64))
-            }
+        // Aliases supported by Douze / Jekyll templates
+        "xml_escape" => {
+            .Some(.RawStr(xml_encode(input.to_liquid_str())))
         }
-        "at_least" => {
-            let a = input.node.as_i64() ?? 0i64
-            let b = arg_i64(args, 0, 0i64)
-            LiquidVal.of(.Int(std.num.max(a, b)))
-        }
-        "at_most" => {
-            let a = input.node.as_i64() ?? 0i64
-            let b = arg_i64(args, 0, 0i64)
-            LiquidVal.of(.Int(std.num.min(a, b)))
-        }
-        "floor" => {
-            let f = input.node.as_f64() ?? 0.0
-            let i = f.to_i64()
-            let res = if i.to_f64() > f { i - 1i64 } else { i }
-            LiquidVal.of(.Int(res))
-        }
-        "ceil" => {
-            let f = input.node.as_f64() ?? 0.0
-            let i = f.to_i64()
-            let res = if i.to_f64() < f { i + 1i64 } else { i }
-            LiquidVal.of(.Int(res))
-        }
-        "round" => {
-            let f = input.node.as_f64() ?? 0.0
-            let res = if f >= 0.0 { (f + 0.5).to_i64() } else { (f - 0.5).to_i64() }
-            LiquidVal.of(.Int(res))
+        "cgi_escape" | "uri_escape" => {
+            .Some(.Str(url_encode_str(input.to_liquid_str())))
         }
 
-        // Array filters
-        "sort" | "sort_natural" => {
-            let natural = name == "sort_natural"
-            let prop = arg_str(args, 0, "")
-            match input.node {
-                .List(items) => {
-                    let sorted = items.clone()
-                    sorted.sort_by { a, b =>
-                        let va = if prop.is_empty() { a.clone() } else { get_dotted_prop(a, prop) }
-                        let vb = if prop.is_empty() { b.clone() } else { get_dotted_prop(b, prop) }
-                        cmp_nodes(va, vb, natural)
-                    }
-                    LiquidVal.of(.List(move sorted))
-                }
-                _ => input
-            }
-        }
-        "map" => {
-            let prop = arg_str(args, 0, "")
-            match input.node {
-                .List(items) => {
-                    let out: Vec<Node> = []
-                    for it in items {
-                        out.push(get_dotted_prop(it, prop))
-                    }
-                    LiquidVal.of(.List(move out))
-                }
-                _ => LiquidVal.of(Node.empty_list())
-            }
-        }
-        "where" | "reject" => {
-            let reject_mode = name == "reject"
-            let prop = arg_str(args, 0, "")
-            let has_target = pos_arg(args, 1) is .Some(_)
-            let target = pos_arg_node(args, 1)
-            match input.node {
-                .List(items) => {
-                    let out: Vec<Node> = []
-                    for it in items {
-                        let v = get_dotted_prop(it, prop)
-                        let matched = if has_target {
-                            nodes_equal(v, target)
-                        } else {
-                            v.is_truthy()
-                        }
-                        if (matched && !reject_mode) || (!matched && reject_mode) {
-                            out.push(it.clone())
-                        }
-                    }
-                    LiquidVal.of(.List(move out))
-                }
-                _ => LiquidVal.of(Node.empty_list())
-            }
-        }
-        "uniq" => {
-            match input.node {
-                .List(items) => {
-                    let out: Vec<Node> = []
-                    for it in items {
-                        let seen = false
-                        for ex in out {
-                            if nodes_equal(ex, it) { seen = true; break }
-                        }
-                        if !seen { out.push(it.clone()) }
-                    }
-                    LiquidVal.of(.List(move out))
-                }
-                _ => input
-            }
-        }
-        "compact" => {
-            match input.node {
-                .List(items) => {
-                    let out: Vec<Node> = []
-                    for it in items {
-                        if !it.is_null() { out.push(it.clone()) }
-                    }
-                    LiquidVal.of(.List(move out))
-                }
-                _ => input
-            }
-        }
-        "concat" => {
-            let out: Vec<Node> = match input.node {
-                .List(xs) => xs.clone()
-                _ => []
-            }
-            if pos_arg_node(args, 0) is .List(ys) {
-                for y in ys { out.push(y.clone()) }
-            }
-            LiquidVal.of(.List(move out))
-        }
-
-        // Date filters
-        "date" => {
-            let fmt = arg_str(args, 0, "%c")
-            let dt_opt = resolve_filter_date(input.node, ctx.build_date)
-            if dt_opt is .Some(dt) {
-                LiquidVal.of(.Str(dt.format_strftime(fmt)))
-            } else {
-                input
-            }
-        }
+        // Douze Date filters
         "date_to_xmlschema" => {
-            let dt_opt = resolve_filter_date(input.node, ctx.build_date)
+            let dt_opt = resolve_filter_date(liquid_to_node(input), ctx.build_date)
             if dt_opt is .Some(dt) {
                 let s = dt.format_rfc3339()
                 let xml_dt = if s.ends_with("Z") {
@@ -432,102 +45,108 @@ pub fn apply_filter(
                 } else {
                     s
                 }
-                LiquidVal.of(.Str(xml_dt))
+                .Some(.Str(xml_dt))
             } else {
-                input
+                .Some(input.clone())
             }
         }
         "date_to_rfc822" => {
-            let dt_opt = resolve_filter_date(input.node, ctx.build_date)
+            let dt_opt = resolve_filter_date(liquid_to_node(input), ctx.build_date)
             if dt_opt is .Some(dt) {
-                LiquidVal.of(.Str(dt.format_rfc822()))
+                .Some(.Str(dt.format_rfc822()))
             } else {
-                input
+                .Some(input.clone())
             }
         }
 
-        // URL filters
+        // Douze URL filters
         "relative_url" => {
-            let raw = input.node.to_display_str()
+            let raw = input.to_liquid_str()
             if raw.contains("://") {
-                LiquidVal.of(.Str(raw))
+                .Some(.Str(raw))
             } else {
                 let u = if raw.starts_with("/") { raw } else { "/$raw" }
-                LiquidVal.of(.Str(u))
+                .Some(.Str(u))
             }
         }
         "absolute_url" => {
-            let raw = input.node.to_display_str()
+            let raw = input.to_liquid_str()
             let root = resolve_site_url(scopes, meta, fallback, ctx)
-            LiquidVal.of(.Str(make_absolute_url(root, raw)))
+            .Some(.Str(make_absolute_url(root, raw)))
         }
 
         // Douze Navigation filters
         "nav_active" => {
-            let page_url = arg_str(args, 0, "")
+            let page_url = farg_str(args, 0, "")
             let coll_urls = scopes.resolve_dotted(meta, "collections.urls", fallback)
-            LiquidVal.of(nav_active_filter(input.node, page_url, coll_urls))
+            .Some(node_to_liquid(nav_active_filter(liquid_to_node(input), page_url, coll_urls)))
         }
         "nav_prev_next" => {
-            let page_url = arg_str(args, 0, "")
-            let across = named_arg_bool(args, "across", false)
+            let page_url = farg_str(args, 0, "")
+            let across = fnamed_bool(args, "across", false)
             let coll_urls = scopes.resolve_dotted(meta, "collections.urls", fallback)
-            LiquidVal.of(nav_prev_next_filter(input.node, page_url, across, coll_urls))
+            .Some(node_to_liquid(nav_prev_next_filter(liquid_to_node(input), page_url, across, coll_urls)))
         }
         "nav_breadcrumbs" => {
-            let page_url = arg_str(args, 0, "")
+            let page_url = farg_str(args, 0, "")
             let coll_urls = scopes.resolve_dotted(meta, "collections.urls", fallback)
-            LiquidVal.of(nav_breadcrumbs_filter(input.node, page_url, coll_urls))
+            .Some(node_to_liquid(nav_breadcrumbs_filter(liquid_to_node(input), page_url, coll_urls)))
         }
         "nav_flatten" => {
             let coll_urls = scopes.resolve_dotted(meta, "collections.urls", fallback)
-            LiquidVal.of(nav_flatten_filter(input.node, coll_urls))
+            .Some(node_to_liquid(nav_flatten_filter(liquid_to_node(input), coll_urls)))
         }
         "nav_section" => {
-            let page_url = arg_str(args, 0, "")
+            let page_url = farg_str(args, 0, "")
             let coll_urls = scopes.resolve_dotted(meta, "collections.urls", fallback)
-            LiquidVal.of(nav_section_filter(input.node, page_url, coll_urls))
+            .Some(node_to_liquid(nav_section_filter(liquid_to_node(input), page_url, coll_urls)))
         }
         "nav_label" => {
-            match input.node {
-                .Str(_) => input
-                .Obj(_) => LiquidVal.of(input.node.obj_get("label") ?? .Null)
-                _ => LiquidVal.of(.Null)
+            match input {
+                .Str(_) | .RawStr(_) => .Some(input.clone())
+                _ => {
+                    let n = liquid_to_node(input)
+                    match n {
+                        .Obj(_) => .Some(node_to_liquid(n.obj_get("label") ?? .Null))
+                        _ => .Some(.Nil)
+                    }
+                }
             }
         }
         "nav_link" => {
-            match input.node {
-                .Str(s) => LiquidVal.of(.Str(normalize_url(s)))
+            let n = liquid_to_node(input)
+            match n {
+                .Str(s) => .Some(.Str(normalize_url(s)))
                 .Obj(_) => {
-                    if input.node.obj_get("link") is .Some(.Str(s)) {
-                        LiquidVal.of(.Str(normalize_url(s)))
+                    if n.obj_get("link") is .Some(.Str(s)) {
+                        .Some(.Str(normalize_url(s)))
                     } else {
-                        LiquidVal.of(.Null)
+                        .Some(.Nil)
                     }
                 }
-                _ => LiquidVal.of(.Null)
+                _ => .Some(.Nil)
             }
         }
 
         // Douze TOC filter: {{ toc | toc: class: "outline__list", max-depth: 3 | raw }}
         "toc" => {
-            let css_class = named_arg_str(args, "class", "")
-            let max_depth = named_arg_i64(args, "max-depth", 6i64)
+            let css_class = fnamed_str(args, "class", "")
+            let max_depth = fnamed_i64(args, "max-depth", 6i64)
             let out = std.bytes.Bytes.new()
-            render_toc_list(input.node, css_class, max_depth, mut out)
-            LiquidVal.raw_str(out.to_str() ?? "")
+            render_toc_list(liquid_to_node(input), css_class, max_depth, mut out)
+            .Some(.RawStr(out.to_str() ?? ""))
         }
 
-        // Douze Taxonomy filters: group_by, term, terms
+        // Douze Taxonomy filters: group_by, term
         "group_by" => {
-            let key = arg_str(args, 0, "")
+            let key = farg_str(args, 0, "")
             if key.is_empty() {
-                return LiquidVal.of(Node.empty_list())
+                return .Some(.Array([]))
             }
-            let .List(items) = input.node else {
-                return LiquidVal.of(Node.empty_list())
+            let .List(items) = liquid_to_node(input) else {
+                return .Some(.Array([]))
             }
-            let format = named_arg_str(args, "format", "")
+            let format = fnamed_str(args, "format", "")
             let is_terms = format.is_empty() && key != "date"
             let date_fmt = if !format.is_empty() { format } else if key == "date" { "%Y" } else { "" }
             let names_per_item: Vec<Vec<str>> = []
@@ -556,55 +175,52 @@ pub fn apply_filter(
                 t.obj_set("items", .List(move g.items))
                 out.push(move t)
             }
-            LiquidVal.of(.List(move out))
+            .Some(node_to_liquid(.List(move out)))
         }
         "term" => {
-            let term_name = input.node.to_display_str()
-            let key = arg_str(args, 0, "tags")
+            let term_name = input.to_liquid_str()
+            let key = farg_str(args, 0, "tags")
             let tax_root = scopes.resolve(meta, "taxonomies", fallback)
             let tax_map: Option<Node> = if tax_root is .Some(tr) { tr.obj_get(key) } else { .None }
             let entry: Option<Node> = if tax_map is .Some(tm) { tm.obj_get(term_name) } else { .None }
-            LiquidVal.of(taxonomy_create_term(term_name, entry))
+            .Some(node_to_liquid(taxonomy_create_term(term_name, entry)))
         }
 
-        // Douze Content filters: excerpt, page_content, reading_time
+        // Douze Content filters: excerpt, reading_time
         "excerpt" => {
-            let html = compute_item_excerpt(input.node, scopes, ctx)
-            LiquidVal.raw_str(html)
+            let html = compute_item_excerpt(liquid_to_node(input), scopes, ctx)
+            .Some(.RawStr(move html))
         }
         "reading_time" => {
-            let words = compute_item_words(input.node, ctx)
+            let words = compute_item_words(liquid_to_node(input), ctx)
             let mins = (words + 199u64) / 200u64
-            LiquidVal.of(.Int(std.num.max(mins, 1u64).to_i64()))
+            .Some(.Int(std.num.max(mins, 1u64).to_i64()))
         }
 
         // Douze Collection neighbor filters: previous_item, next_item
         "previous_item" => {
-            LiquidVal.of(collection_neighbor(input.node, args, scopes, meta, fallback, ctx, -1i64))
+            .Some(node_to_liquid(collection_neighbor(liquid_to_node(input), args, scopes, meta, fallback, ctx, -1i64)))
         }
         "next_item" => {
-            LiquidVal.of(collection_neighbor(input.node, args, scopes, meta, fallback, ctx, 1i64))
+            .Some(node_to_liquid(collection_neighbor(liquid_to_node(input), args, scopes, meta, fallback, ctx, 1i64)))
         }
 
         // Douze Feed filter: {{ collections.post | feed: "rss" }}
         "feed" => {
-            let xml_str = render_feed_filter(input.node, args, scopes, meta, fallback, ctx)?
-            LiquidVal.raw_str(xml_str)
+            let xml_str = render_feed_filter(liquid_to_node(input), args, scopes, meta, fallback, ctx)?
+            .Some(.RawStr(move xml_str))
         }
 
-        _ => {
-            // Unknown filter passes input through gracefully
-            input
-        }
+        _ => .None
     }
 }
 
-priv fn pos_arg(args: Vec<EvalArg>, index: u64) -> Option<LiquidVal> {
+priv fn fpos_arg(args: [liquid.FilterArgValue], index: u64) -> Option<liquid.Value> {
     let cur: u64 = 0
     for a in args {
         if a.name.is_empty() {
             if cur == index {
-                return .Some(a.val.clone())
+                return .Some(a.value.clone())
             }
             cur = cur + 1
         }
@@ -612,121 +228,41 @@ priv fn pos_arg(args: Vec<EvalArg>, index: u64) -> Option<LiquidVal> {
     .None
 }
 
-priv fn pos_arg_node(args: Vec<EvalArg>, index: u64) -> Node {
-    if pos_arg(args, index) is .Some(v) { v.node } else { .Null }
-}
-
-priv fn arg_str(args: Vec<EvalArg>, index: u64, def: str) -> str {
-    if pos_arg(args, index) is .Some(v) {
-        if v.node.is_null() { def.clone() } else { v.node.to_display_str() }
+priv fn farg_str(args: [liquid.FilterArgValue], index: u64, def: str) -> str {
+    if fpos_arg(args, index) is .Some(v) {
+        if v.is_strict_nil() { def.clone() } else { v.to_liquid_str() }
     } else {
         def.clone()
     }
 }
 
-priv fn arg_i64(args: Vec<EvalArg>, index: u64, def: i64) -> i64 {
-    if pos_arg(args, index) is .Some(v) {
-        v.node.as_i64() ?? def
-    } else {
-        def
-    }
-}
-
-priv fn named_arg_str(args: Vec<EvalArg>, name: str, def: str) -> str {
+priv fn fnamed_str(args: [liquid.FilterArgValue], name: str, def: str) -> str {
     for a in args {
         if a.name == name {
-            if !a.val.node.is_null() {
-                return a.val.node.to_display_str()
+            if !a.value.is_strict_nil() {
+                return a.value.to_liquid_str()
             }
         }
     }
     def.clone()
 }
 
-priv fn named_arg_i64(args: Vec<EvalArg>, name: str, def: i64) -> i64 {
+priv fn fnamed_i64(args: [liquid.FilterArgValue], name: str, def: i64) -> i64 {
     for a in args {
         if a.name == name {
-            return a.val.node.as_i64() ?? def
+            return liquid_to_node(a.value).as_i64() ?? def
         }
     }
     def
 }
 
-priv fn named_arg_bool(args: Vec<EvalArg>, name: str, def: bool) -> bool {
+priv fn fnamed_bool(args: [liquid.FilterArgValue], name: str, def: bool) -> bool {
     for a in args {
         if a.name == name {
-            return a.val.node.is_truthy()
+            return a.value.is_truthy()
         }
     }
     def
-}
-
-priv fn math_bin(a: Node, b: Node, op: u8) -> LiquidVal {
-    let is_float = (a is .Float(_)) || (b is .Float(_))
-    if is_float {
-        let fa = a.as_f64() ?? 0.0
-        let fb = b.as_f64() ?? 0.0
-        let r = match op {
-            0u8 => fa + fb
-            1u8 => fa - fb
-            2u8 => fa * fb
-            3u8 => if fb == 0.0 { 0.0 } else { fa / fb }
-            _ => fa
-        }
-        LiquidVal.of(.Float(r))
-    } else {
-        let ia = a.as_i64() ?? 0i64
-        let ib = b.as_i64() ?? 0i64
-        let r = match op {
-            0u8 => ia + ib
-            1u8 => ia - ib
-            2u8 => ia * ib
-            3u8 => if ib == 0i64 { 0i64 } else { ia / ib }
-            _ => if ib == 0i64 { 0i64 } else { ia % ib }
-        }
-        LiquidVal.of(.Int(r))
-    }
-}
-
-priv fn replace_first_str(s: str, from: str, to: str) -> str {
-    if from.is_empty() { return s.clone() }
-    let idx_res: Option<u64> = try { s.find(from)? }
-    let .Some(idx) = idx_res else { return s.clone() }
-    let head = s[0..idx]
-    let tail = s[idx + from.len()..s.len()]
-    "$head$to$tail"
-}
-
-priv fn replace_last_str(s: str, from: str, to: str) -> str {
-    if from.is_empty() || from.len() > s.len() { return s.clone() }
-    let last_pos: Option<u64> = .None
-    let cur: u64 = 0
-    while cur + from.len() <= s.len() {
-        let found: Option<u64> = try { s.find_from(from, cur)? }
-        let .Some(idx) = found else { break }
-        last_pos = .Some(idx)
-        cur = idx + 1
-    }
-    let .Some(idx) = last_pos else { return s.clone() }
-    let head = s[0..idx]
-    let tail = s[idx + from.len()..s.len()]
-    "$head$to$tail"
-}
-
-priv fn lstrip_str(s: str) -> str {
-    let i: u64 = 0
-    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
-        i = i + 1
-    }
-    s[i..s.len()].clone()
-}
-
-priv fn rstrip_str(s: str) -> str {
-    let end = s.len()
-    while end > 0 && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\r' || s.byte(end - 1) == '\n') {
-        end = end - 1
-    }
-    s[0..end].clone()
 }
 
 pub fn strip_html_tags(s: str) -> str {
@@ -761,19 +297,6 @@ priv fn url_encode_str(s: str) -> str {
         }
     }
     out.to_str() ?? ""
-}
-
-priv fn get_dotted_prop(n: Node, prop: str) -> Node {
-    let segs = prop.split(".")
-    let cur = n.clone()
-    for s in segs {
-        if cur.obj_get(s) is .Some(next) {
-            cur = move next
-        } else {
-            return .Null
-        }
-    }
-    cur
 }
 
 pub fn nodes_equal(a: Node, b: Node) -> bool {
@@ -885,13 +408,11 @@ priv fn make_absolute_url(root: str, url: str) -> str {
 }
 
 priv fn compute_item_excerpt(item: Node, scopes: ScopeSet, ctx: BuildContext) -> str {
-    // 1. Check description in item.data
     if item.obj_get("data") is .Some(data) {
         if data.obj_get("description") is .Some(.Str(desc)) && !desc.trim().is_empty() {
             return "<p>${html_encode(desc)}</p>"
         }
     }
-    // 2. Load source file text if available
     let .Some(.Str(inp)) = item.obj_get("inputPath") else { return "" }
     let .Some(raw_src) = ctx.source_texts.lookup(inp) else { return "" }
     let fm_res = try { split_frontmatter(raw_src)? }
@@ -899,7 +420,6 @@ priv fn compute_item_excerpt(item: Node, scopes: ScopeSet, ctx: BuildContext) ->
         .Ok(r) => r.body
         .Err(_) => raw_src
     }
-    // Check explicit excerpt marker
     let marker_pos: Option<u64> = try { body.find("<!-- more -->")? }
     if marker_pos is .None {
         marker_pos = try { body.find("<!--more-->")? }
@@ -908,7 +428,6 @@ priv fn compute_item_excerpt(item: Node, scopes: ScopeSet, ctx: BuildContext) ->
         let before = body[0..mp].clone()
         return render_markdown_basic(before).trim()
     }
-    // Render markdown and extract first <p>...</p>
     let rendered = render_markdown_basic(body)
     let p_start: Option<u64> = try { rendered.find("<p>")? }
     let .Some(ps) = p_start else { return "" }
@@ -945,18 +464,18 @@ priv fn compute_item_words(item: Node, ctx: BuildContext) -> u64 {
 
 priv fn render_feed_filter(
     input: Node,
-    args: Vec<EvalArg>,
+    args: [liquid.FilterArgValue],
     scopes: ScopeSet,
     meta: Metadata,
     fallback: Option<Node>,
     ctx: BuildContext,
 ) -> str fails { DouzeError } {
-    let format = arg_str(args, 0, "")
+    let format = farg_str(args, 0, "")
     if format != "rss" && format != "atom" && format != "json" {
         fail err("feed needs a format, 'rss', 'atom' or 'json', not '$format'")
     }
-    let content_mode = named_arg_str(args, "content", "excerpt")
-    let limit = named_arg_i64(args, "limit", 20i64)
+    let content_mode = fnamed_str(args, "content", "excerpt")
+    let limit = fnamed_i64(args, "limit", 20i64)
     let root = resolve_site_url(scopes, meta, fallback, ctx)
     if root.is_empty() {
         fail err("a feed needs absolute urls: set 'site.url' in douze.yml or 'url' in _data/site.yml")
@@ -967,18 +486,17 @@ priv fn render_feed_filter(
     let site_lang = if scopes.resolve_dotted(meta, "site.language", fallback) is .Some(.Str(l)) { l } else { "" }
     let site_author = if scopes.resolve_dotted(meta, "site.author", fallback) is .Some(.Str(a)) { a } else { "" }
 
-    let title = named_arg_str(args, "title", site_title)
-    let desc = named_arg_str(args, "description", site_desc)
-    let lang = named_arg_str(args, "language", site_lang)
-    let url_arg = named_arg_str(args, "url", "/")
+    let title = fnamed_str(args, "title", site_title)
+    let desc = fnamed_str(args, "description", site_desc)
+    let lang = fnamed_str(args, "language", site_lang)
+    let url_arg = fnamed_str(args, "url", "/")
     let page_url = if meta.get_own("url") is .Some(.Str(u)) { u } else { "/" }
-    let author_name = named_arg_str(args, "author", if site_author.is_empty() { title.clone() } else { site_author })
+    let author_name = fnamed_str(args, "author", if site_author.is_empty() { title.clone() } else { site_author })
 
     let items: Vec<Node> = match input {
         .List(xs) => xs.clone()
         _ => []
     }
-    // Sort newest first by item.date
     items.sort_by { a, b =>
         let da = if a.obj_get("date") is .Some(v) { v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32) } else { DateTimeOffset.from_unix(0i64, 0i32) }
         let db = if b.obj_get("date") is .Some(v) { v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32) } else { DateTimeOffset.from_unix(0i64, 0i32) }
@@ -1062,7 +580,7 @@ pub fn collection_sig(items: Vec<Node>) -> str {
 
 priv fn collection_neighbor(
     input: Node,
-    args: Vec<EvalArg>,
+    args: [liquid.FilterArgValue],
     scopes: ScopeSet,
     meta: Metadata,
     fallback: Option<Node>,
@@ -1071,7 +589,7 @@ priv fn collection_neighbor(
 ) -> Node {
     let .List(items) = input else { return .Null }
     if items.is_empty() { return .Null }
-    let url_raw = arg_str(args, 0, "")
+    let url_raw = farg_str(args, 0, "")
     if url_raw.is_empty() {
         if scopes.resolve(meta, "url", fallback) is .Some(.Str(u)) {
             url_raw = u
@@ -1082,7 +600,6 @@ priv fn collection_neighbor(
     let target = normalize_url(url_raw)
     let found_idx: Option<u64> = .None
 
-    // Fast O(1) zero-copy lookup via precomputed collection index
     let sig = collection_sig(items)
     if ctx.collection_index_ids.lookup(sig) is .Some(cid) {
         found_idx = ctx.collection_indices[cid].lookup(target)

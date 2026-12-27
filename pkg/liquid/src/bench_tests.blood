@@ -1,0 +1,207 @@
+namespace liquid
+
+priv fn sample_product_template() -> str {
+    "<ul id=\"products\">\n{%- for product in products %}\n  <li class=\"{% if product.featured %}featured{% else %}item{% endif %}\">\n    <h2>{{ product.name }}</h2>\n    <span class=\"price\">$${{ product.price }}</span>\n    <p>{{ product.description | truncate: 40 }}</p>\n  </li>\n{%- endfor %}\n</ul>\n"
+}
+
+priv fn make_products_context(count: u64) -> TemplateContext {
+    let items: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        items.push(.Object([
+            Entry { key: "name", value: .Str("Product #$i") },
+            Entry { key: "price", value: .Int((i * 10u64 + 99u64).to_i64()) },
+            Entry { key: "featured", value: .Bool((i % 3u64) == 0u64) },
+            Entry { key: "description", value: .Str("High-performance handcrafted widget designed for fast static site generation #$i.") },
+        ]))
+    }
+    let ctx = TemplateContext.new()
+    ctx.set_value("products", .Array(move items))
+    move ctx
+}
+
+priv fn sample_blog_template() -> str {
+    "<!doctype html><html><head><title>{{ page.title | escape }} - {{ site.title }}</title></head><body>{% include 'header' %}<main><h1>{{ page.title }}</h1><time>{{ page.date | date: '%B %d, %Y' }}</time><ul class=\"tags\">{% for t in page.tags %}<li>{{ t | downcase }}</li>{% endfor %}</ul></main></body></html>"
+}
+
+priv fn make_blog_context() -> TemplateContext {
+    let ctx = TemplateContext.new()
+    ctx.set_value("site", .Object([Entry { key: "title", value: .Str("Bouze Blog") }]))
+    ctx.set_value("page", .Object([
+        Entry { key: "title", value: .Str("Fast Liquid Templates in Pure Blood") },
+        Entry { key: "date", value: .Str("2026-12-27 12:00:00 UTC") },
+        Entry { key: "tags", value: .Array([.Str("Blood"), .Str("Liquid"), .Str("Performance"), .Str("SSG")]) },
+    ]))
+    ctx.add_partial("header.liquid", "<header><nav><a href=\"/\">{{ site.title }}</a></nav></header>")
+    move ctx
+}
+
+priv fn sample_plain_html() -> str {
+    let b = std.text.Builder.new()
+    b.reserve(2048)
+    for _ in 0..32 {
+        b.push_str("<p>Static paragraph with zero Liquid tags for fast-path copy.</p>\n")
+    }
+    b.finish()
+}
+
+// ============================================================
+// `blood bench` harness functions (stateless, no needs/fails)
+// ============================================================
+
+pub fn bench_parse_products(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_product_template()
+    b.set_bytes_per_iter(src.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { parse(src)? }) is .Ok(t) {
+            acc = acc.wrapping_add(t.stmts.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_products_50(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_product_template()
+    let .Ok(tmpl) = try { parse(src)? } else { return 0u64 }
+    let ctx = make_products_context(50u64)
+    let first_len: u64 = if (try { render(tmpl, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render(tmpl, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_blog_with_partial(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_blog_template()
+    let .Ok(tmpl) = try { parse(src)? } else { return 0u64 }
+    let ctx = make_blog_context()
+    // Warm up partial AST cache once before timing
+    let first_len: u64 = if (try { render(tmpl, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render(tmpl, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_plain_text_2kb(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_plain_html()
+    let .Ok(tmpl) = try { parse(src)? } else { return 0u64 }
+    let ctx = TemplateContext.new()
+    b.set_bytes_per_iter(src.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render(tmpl, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+// ============================================================
+// Repeatable timing + allocation test (`blood test --release --show-output`)
+// ============================================================
+
+test "liquid: parse and render performance benchmark" {
+    provide { std.sys.Host } {
+        let prod_src = sample_product_template()
+        let .Ok(prod_tmpl) = try { parse(prod_src)? } else { assert false; return }
+        let prod_ctx = make_products_context(50u64)
+
+        let blog_src = sample_blog_template()
+        let .Ok(blog_tmpl) = try { parse(blog_src)? } else { assert false; return }
+        let blog_ctx = make_blog_context()
+        let _ = try { render(blog_tmpl, mut blog_ctx)? } // warm partial cache
+
+        let plain_src = sample_plain_html()
+        let .Ok(plain_tmpl) = try { parse(plain_src)? } else { assert false; return }
+        let plain_ctx = TemplateContext.new()
+
+        // 1. Parse benchmark
+        let parse_iters: u64 = 2000u64
+        let t0 = std.perf.now_ns()
+        let acc_p: u64 = 0u64
+        for _ in 0..parse_iters {
+            if (try { parse(prod_src)? }) is .Ok(t) {
+                acc_p = acc_p.wrapping_add(t.stmts.len())
+            }
+        }
+        let parse_ns = std.perf.now_ns() - t0
+        let _ = acc_p.black_box()
+
+        // 2. Render 50-product listing benchmark
+        let prod_iters: u64 = 1000u64
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let t1 = std.perf.now_ns()
+        let acc_r: u64 = 0u64
+        let out_bytes_prod: u64 = 0u64
+        for _ in 0..prod_iters {
+            if (try { render(prod_tmpl, mut prod_ctx)? }) is .Ok(s) {
+                out_bytes_prod = s.len()
+                acc_r = acc_r.wrapping_add(s.len())
+            }
+        }
+        let prod_ns = std.perf.now_ns() - t1
+        let prod_allocs = (std.perf.heap_allocs() - a0) / prod_iters
+        let prod_hbytes = (std.perf.heap_bytes() - b0) / prod_iters
+        let _ = acc_r.black_box()
+
+        // 3. Render blog layout with cached partial & date filter
+        let blog_iters: u64 = 2000u64
+        let t2 = std.perf.now_ns()
+        let acc_b: u64 = 0u64
+        let out_bytes_blog: u64 = 0u64
+        for _ in 0..blog_iters {
+            if (try { render(blog_tmpl, mut blog_ctx)? }) is .Ok(s) {
+                out_bytes_blog = s.len()
+                acc_b = acc_b.wrapping_add(s.len())
+            }
+        }
+        let blog_ns = std.perf.now_ns() - t2
+        let _ = acc_b.black_box()
+
+        // 4. Plain-text 2KB fast path
+        let plain_iters: u64 = 10000u64
+        let pa0 = std.perf.heap_allocs()
+        let t3 = std.perf.now_ns()
+        let acc_pl: u64 = 0u64
+        for _ in 0..plain_iters {
+            if (try { render(plain_tmpl, mut plain_ctx)? }) is .Ok(s) {
+                acc_pl = acc_pl.wrapping_add(s.len())
+            }
+        }
+        let plain_ns = std.perf.now_ns() - t3
+        let plain_allocs = (std.perf.heap_allocs() - pa0) / plain_iters
+        let _ = acc_pl.black_box()
+
+        let parse_us_x10 = (parse_ns / parse_iters) / 100u64
+        let prod_us_x10 = (prod_ns / prod_iters) / 100u64
+        let blog_us_x10 = (blog_ns / blog_iters) / 100u64
+        let plain_ns_each = plain_ns / plain_iters
+
+        let _ = try {
+            std.sys.Stdio.write_out(
+                "Bench parse_products: ${parse_us_x10 / 10}.${parse_us_x10 % 10} us/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench render_products_50 (${out_bytes_prod}B): ${prod_us_x10 / 10}.${prod_us_x10 % 10} us/iter, ~${prod_allocs} allocs, ~${prod_hbytes} B/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench render_blog_partial (${out_bytes_blog}B): ${blog_us_x10 / 10}.${blog_us_x10 % 10} us/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench render_plain_2kb (${plain_src.len()}B): ${plain_ns_each} ns/iter, ~${plain_allocs} allocs/iter\n"
+            )?
+        }
+        assert out_bytes_prod > 5000u64
+        assert out_bytes_blog > 200u64
+    }
+}

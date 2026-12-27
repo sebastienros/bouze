@@ -1,245 +1,228 @@
 namespace douze
 
-@derive(Copy, Eq)
-priv enum FlowSignal {
-    Normal,
-    Break,
-    Continue,
-}
-
-priv struct LocalEntry {
-    pub key: str,
-    pub val: LiquidVal,
-}
-
-@derive(Copy)
-priv struct ForLoopMeta {
-    pub idx: u64,
-    pub total: u64,
-}
-
-pub struct LiquidState {
-    pub locals: Vec<Vec<LocalEntry>>,
-    pub forloops: Vec<ForLoopMeta>,
-    pub captured: Node,
-    pub signal: FlowSignal,
-    pub counters: Map<str, i64>,
-    pub cycles: Map<str, u64>,
-    pub include_depth: u64,
-}
-
-pub fn LiquidState.new() -> LiquidState {
-    LiquidState {
-        locals: [[]],
-        forloops: [],
-        captured: Node.empty_obj(),
-        signal: .Normal,
-        counters: Map.new(),
-        cycles: Map.new(),
-        include_depth: 0,
-    }
-}
-
-priv fn LiquidState.set_local(mut st: LiquidState, name: str, move val: LiquidVal) {
-    if st.locals.is_empty() {
-        st.locals.push([])
-    }
-    let top = st.locals.len() - 1
-    for i in 0..st.locals[top].len() {
-        if st.locals[top][i].key == name {
-            st.locals[top][i].val = move val
-            return
-        }
-    }
-    st.locals[top].push(LocalEntry { key: name.clone(), val: move val })
-}
-
-priv fn LiquidState.set_assign(mut st: LiquidState, name: str, move val: LiquidVal) {
-    // In Liquid, `assign` and `capture` write to the root/outermost scope so assignments inside loops/if persist!
-    if st.locals.is_empty() {
-        st.locals.push([])
-    }
-    for i in 0..st.locals[0].len() {
-        if st.locals[0][i].key == name {
-            st.locals[0][i].val = move val
-            return
-        }
-    }
-    st.locals[0].push(LocalEntry { key: name.clone(), val: move val })
-}
-
-priv fn LiquidState.has_local(st: LiquidState, name: str) -> bool {
-    if name == "forloop" && !st.forloops.is_empty() {
-        return true
-    }
-    let i = st.locals.len()
-    while i > 0 {
-        i = i - 1
-        for entry in st.locals[i] {
-            if entry.key == name {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn LiquidState.lookup_local(st: LiquidState, name: str) -> Option<LiquidVal> {
-    if name == "forloop" && !st.forloops.is_empty() {
-        let fm = st.forloops[st.forloops.len() - 1]
-        return .Some(LiquidVal.of(materialize_forloop(fm)))
-    }
-    let i = st.locals.len()
-    while i > 0 {
-        i = i - 1
-        for entry in st.locals[i] {
-            if entry.key == name {
-                return .Some(entry.val.clone())
-            }
-        }
-    }
-    .None
-}
-
-/// Fast zero-copy write when outputting a bare local string variable (e.g. `{{ content }}`).
-priv fn LiquidState.try_write_local(st: LiquidState, name: str, enc: EncoderKind, mut out: std.bytes.Bytes) -> bool {
-    if name == "forloop" && !st.forloops.is_empty() {
-        return true
-    }
-    let i = st.locals.len()
-    while i > 0 {
-        i = i - 1
-        for entry in st.locals[i] {
-            if entry.key == name {
-                write_liquid_val(entry.val, enc, mut out)
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Walk property steps directly on a borrowed local variable without cloning the outer object.
-/// Returns `.Some(val)` if `root` matched a local variable (or active `forloop`), `.None` if `root` is not local.
-priv fn LiquidState.try_resolve_local_props(st: LiquidState, root: str, steps: Vec<IndexStep>) -> Option<LiquidVal> {
-    if root == "forloop" && !st.forloops.is_empty() {
-        let fm = st.forloops[st.forloops.len() - 1]
-        if steps.is_empty() {
-            return .Some(LiquidVal.of(materialize_forloop(fm)))
-        }
-        if steps.len() == 1 && steps[0] is .Prop(p) {
-            return .Some(LiquidVal.of(forloop_prop(fm, p)))
-        }
-        return .Some(LiquidVal.of(.Null))
-    }
-    let i = st.locals.len()
-    while i > 0 {
-        i = i - 1
-        for entry in st.locals[i] {
-            if entry.key == root {
-                if steps.is_empty() {
-                    return .Some(entry.val.clone())
-                }
-                return .Some(walk_local_prop_steps(entry.val.node, steps, 0u64))
-            }
-        }
-    }
-    .None
-}
-
-priv fn walk_local_prop_steps(node: Node, steps: Vec<IndexStep>, idx: u64) -> LiquidVal {
-    if idx >= steps.len() {
-        return LiquidVal.of(node.clone())
-    }
-    let .Prop(prop) = steps[idx] else {
-        return LiquidVal.of(.Null)
-    }
-    match node {
-        .Obj(entries) => {
-            for e in entries {
-                if e.key == prop {
-                    return walk_local_prop_steps(e.value, steps, idx + 1)
-                }
-            }
-            if prop == "size" && idx + 1 == steps.len() {
-                return LiquidVal.of(.Int(entries.len().to_i64()))
-            }
-            LiquidVal.of(.Null)
-        }
-        .List(xs) => {
-            if prop == "size" && idx + 1 == steps.len() {
-                LiquidVal.of(.Int(xs.len().to_i64()))
-            } else if prop == "first" && !xs.is_empty() {
-                walk_local_prop_steps(xs[0], steps, idx + 1)
-            } else if prop == "last" && !xs.is_empty() {
-                walk_local_prop_steps(xs[xs.len() - 1], steps, idx + 1)
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        .Str(s) => {
-            if prop == "size" && idx + 1 == steps.len() {
-                LiquidVal.of(.Int(s.len().to_i64()))
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        _ => LiquidVal.of(.Null)
-    }
-}
-
-priv fn forloop_prop(fm: ForLoopMeta, prop: str) -> Node {
-    match prop {
-        "index" => .Int((fm.idx + 1).to_i64())
-        "index0" => .Int(fm.idx.to_i64())
-        "rindex" => .Int((fm.total - fm.idx).to_i64())
-        "rindex0" => .Int((fm.total - fm.idx - 1).to_i64())
-        "first" => .Bool(fm.idx == 0)
-        "last" => .Bool(fm.idx + 1 == fm.total)
-        "length" => .Int(fm.total.to_i64())
-        _ => .Null
-    }
-}
-
-priv fn materialize_forloop(fm: ForLoopMeta) -> Node {
-    Node.Obj([
-        NodeEntry { key: "index", value: .Int((fm.idx + 1).to_i64()) },
-        NodeEntry { key: "index0", value: .Int(fm.idx.to_i64()) },
-        NodeEntry { key: "rindex", value: .Int((fm.total - fm.idx).to_i64()) },
-        NodeEntry { key: "rindex0", value: .Int((fm.total - fm.idx - 1).to_i64()) },
-        NodeEntry { key: "first", value: .Bool(fm.idx == 0) },
-        NodeEntry { key: "last", value: .Bool(fm.idx + 1 == fm.total) },
-        NodeEntry { key: "length", value: .Int(fm.total.to_i64()) },
-    ])
-}
-
-priv fn write_liquid_val(val: LiquidVal, enc: EncoderKind, mut out: std.bytes.Bytes) {
-    match val.node {
-        .Null => {}
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Int(v) => out.push_i64(v)
-        .Float(f) => {
-            let s = "$f"
-            if val.raw { out.push_str(s) } else { push_encoded_output(mut out, s, enc) }
-        }
-        .Str(s) => {
-            if val.raw { out.push_str(s) } else { push_encoded_output(mut out, s, enc) }
-        }
-        .Date(dt) => {
-            let s = dt.format_rfc3339()
-            if val.raw { out.push_str(s) } else { push_encoded_output(mut out, s, enc) }
-        }
-        .List(_) => {
-            let text = val.node.to_display_str()
-            if val.raw { out.push_str(text) } else { push_encoded_output(mut out, text, enc) }
-        }
-        .Obj(_) => {}
-    }
-}
-
 pub struct RenderResult {
     pub output: str,
     pub captured: Node,
+}
+
+/// Parser options used by Douze templates (`{% liquid %}` + trailing `?` identifiers).
+pub fn douze_parser_options() -> liquid.ParserOptions {
+    let opts = liquid.ParserOptions.default()
+    opts.allow_liquid_tag = true
+    opts.allow_trailing_question_mark = true
+    opts
+}
+
+/// Parse a Douze Liquid template using `pkg/liquid`.
+pub fn parse_douze_liquid(src: str) -> liquid.Template fails { DouzeError } {
+    try {
+        liquid.parse_with(src, douze_parser_options())?
+    } catch {
+        e => fail err(e.format())
+    }
+}
+
+priv fn map_encoder(enc: EncoderKind) -> liquid.EncoderKind {
+    match enc {
+        .Html => .Html
+        .Xml => .Xml
+        .Json => .Json
+        .None => .None
+    }
+}
+
+/// Convert a Douze `Node` to a `liquid.Value`.
+pub fn node_to_liquid(move n: Node) -> liquid.Value {
+    match move n {
+        .Null => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(v) => .Int(v)
+        .Float(f) => .Float(f)
+        .Str(s) => .Str(move s)
+        .Date(dt) => .Date(liquid.DateTime.from_unix(dt.unix_sec, dt.offset_sec))
+        .List(xs) => {
+            let out: Vec<liquid.Value> = Vec.with_capacity(xs.len())
+            for x in move xs {
+                out.push(node_to_liquid(move x))
+            }
+            .Array(move out)
+        }
+        .Obj(es) => {
+            let out: Vec<liquid.Entry> = Vec.with_capacity(es.len())
+            for e in move es {
+                out.push(liquid.Entry { key: move e.key, value: node_to_liquid(move e.value) })
+            }
+            .Object(move out)
+        }
+    }
+}
+
+/// Convert a `liquid.Value` back to a Douze `Node`.
+pub fn liquid_to_node(v: liquid.Value) -> Node {
+    match v {
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop { .. } | .TableRowLoop { .. } => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => .Int(i)
+        .BigInt(bi) => .Str(bi.to_str())
+        .Float(f) => .Float(f)
+        .Str(s) | .RawStr(s) => .Str(s.clone())
+        .BinaryStr { text, .. } => .Str(text.clone())
+        .Date(dt) => .Date(DateTimeOffset.from_unix(dt.unix_sec, dt.offset_sec))
+        .Array(xs) => {
+            let out: Vec<Node> = Vec.with_capacity(xs.len())
+            for x in xs {
+                out.push(liquid_to_node(x))
+            }
+            .List(move out)
+        }
+        .Object(es) => {
+            let out: Vec<NodeEntry> = Vec.with_capacity(es.len())
+            for e in es {
+                out.push(NodeEntry { key: e.key.clone(), value: liquid_to_node(e.value) })
+            }
+            .Obj(move out)
+        }
+        .Range { start, end } => {
+            let len = liquid.Value.range_len(start, end)
+            let cap = if len > 100000u64 { 100000u64 } else { len }
+            let out: Vec<Node> = Vec.with_capacity(cap)
+            for i in 0..cap {
+                out.push(.Int(start + i.to_i64()))
+            }
+            .List(move out)
+        }
+    }
+}
+
+priv fn liquid_val_to_value(move lv: LiquidVal) -> liquid.Value {
+    if lv.raw {
+        match move lv.node {
+            .Str(s) => .RawStr(move s)
+            other => .RawStr(other.to_display_str())
+        }
+    } else {
+        node_to_liquid(move lv.node)
+    }
+}
+
+/// Douze host layer plugging `ScopeSet` zero-copy lookups, pre-parsed `_includes/` AST cache,
+/// O(1) collection neighbor lookup, and Douze custom filters into `pkg/liquid`.
+priv layer DouzeLiquidHost(
+    scopes: ScopeSet,
+    meta: Metadata,
+    fallback: Option<Node>,
+    ctx: BuildContext,
+): liquid.Host {
+    fn has_resolver() -> bool { true }
+    fn has_custom_filters() -> bool { true }
+    fn has_hooks() -> bool { false }
+    fn has_encoder() -> bool { false }
+
+    fn resolve_var(root: str, props: [str]) -> Option<liquid.Value> {
+        if !props.is_empty() {
+            let pvec: Vec<str> = Vec.with_capacity(props.len())
+            for p in props {
+                pvec.push(p.clone())
+            }
+            match scopes.resolve_props_borrowed(meta, root, pvec, fallback) {
+                .Some(n) => .Some(node_to_liquid(move n))
+                .None => .None
+            }
+        } else {
+            match scopes.resolve(meta, root, fallback) {
+                .Some(n) => .Some(node_to_liquid(move n))
+                .None => .None
+            }
+        }
+    }
+
+    fn apply_var_filter(
+        name: str,
+        root: str,
+        props: [str],
+        args: [liquid.FilterArgValue],
+    ) -> Option<liquid.Value> fails { liquid.Error } {
+        if (name == "previous_item" || name == "next_item") && props.len() == 1u64 {
+            let url_raw = ""
+            for a in args {
+                if a.name.is_empty() {
+                    url_raw = a.value.to_liquid_str()
+                    break
+                }
+            }
+            if url_raw.is_empty() {
+                if scopes.resolve(meta, "url", fallback) is .Some(.Str(u)) {
+                    url_raw = u
+                }
+            }
+            if !url_raw.is_empty() {
+                let offset = if name == "previous_item" { -1i64 } else { 1i64 }
+                if scopes.resolve_collection_neighbor_borrowed(root, props[0], normalize_url(url_raw), offset, ctx) is .Some(n) {
+                    return .Some(node_to_liquid(move n))
+                }
+            }
+        }
+        .None
+    }
+
+    fn apply_filter(
+        name: str,
+        input: liquid.Value,
+        args: [liquid.FilterArgValue],
+    ) -> Option<liquid.Value> fails { liquid.Error } {
+        try {
+            apply_douze_filter(name, input, args, scopes, meta, fallback, ctx)?
+        } catch {
+            e => fail liquid.render_err(.Render, e.msg)
+        }
+    }
+
+    fn load_template(name: str) -> Option<liquid.LoadedPartial> fails { liquid.Error } {
+        if ctx.find_parsed_include_idx(name) is .Some(pidx) {
+            if !ctx.parsed_includes[pidx].has_liquid {
+                return .Some(.PlainText(ctx.parsed_includes[pidx].body.clone()))
+            }
+            return .Some(.Parsed(ctx.parsed_includes[pidx].template.clone()))
+        }
+        let .Some(tmpl_src) = ctx.load_include(name) else {
+            fail liquid.render_err(.TemplateNotFound, "include '$name' not found in '${ctx.site.includes_folder}'")
+        }
+        let fm = try {
+            split_frontmatter(tmpl_src)?
+        } catch {
+            e => fail liquid.render_err(.Render, e.msg)
+        }
+        if !has_liquid_syntax(fm.body) {
+            return .Some(.PlainText(fm.body))
+        }
+        .Some(.Source(fm.body))
+    }
+
+    fn on_assign(_name: str, move value: liquid.Value) -> liquid.Value fails { liquid.Error } { move value }
+    fn on_capture(_name: str, move value: str) -> str fails { liquid.Error } { move value }
+    fn on_undefined(_name: str) -> Option<liquid.Value> fails { liquid.Error } { .None }
+    fn encode_output(_text: str, mut _out: std.text.Builder) -> bool { false }
+    fn now_unix_sec() -> Option<i64> { .Some(ctx.build_date.unix_sec) }
+    fn resolve_time_zone(_id: str) -> Option<liquid.TimeZone> { .None }
+}
+
+priv fn make_douze_context(
+    cap_hint: u64,
+    ctx: BuildContext,
+    enc: EncoderKind,
+) -> liquid.TemplateContext {
+    let opts = liquid.TemplateOptions.default()
+    opts.encoder = map_encoder(enc)
+    opts.max_recursion = 32u64
+    opts.output_buffer_size = if cap_hint > 0u64 { cap_hint } else { 4096u64 }
+    opts.now_unix_sec = ctx.build_date.unix_sec
+    opts.time_zone = if ctx.build_date.offset_sec == 0i32 {
+        liquid.TimeZone.utc()
+    } else {
+        liquid.TimeZone.fixed(ctx.build_date.offset_sec, "")
+    }
+    opts.parser_options = douze_parser_options()
+    liquid.TemplateContext.with_options(move opts)
 }
 
 /// Render a Liquid template string with optional extra local variables (e.g. `content` for layouts).
@@ -263,31 +246,30 @@ pub fn render_liquid(
     if !has_liquid_syntax(work_src) {
         return RenderResult { output: src.clone(), captured: Node.empty_obj() }
     }
-    let tmpl = parse_liquid(work_src)?
-    let st = LiquidState.new()
+    let tmpl = parse_douze_liquid(work_src)?
+    let lctx = make_douze_context(src.len() + 64u64, ctx, enc)
     for pair in extra_locals {
-        st.set_assign(pair.0, pair.1.clone())
+        lctx.set_value(pair.0, liquid_val_to_value(pair.1.clone()))
     }
-    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
-    eval_stmts(tmpl.stmts, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-    let raw_out = out.to_str() ?? ""
-    let final_out = fences.restore(raw_out)
-    // Also restore fences in captured values
-    let final_captured = Node.empty_obj()
-    if st.captured is .Obj(entries) {
-        for e in entries {
-            match e.value {
-                .Str(s) => final_captured.obj_set(e.key, .Str(fences.restore(s)))
-                other => final_captured.obj_set(e.key, other.clone())
-            }
+    let raw_out = provide { DouzeLiquidHost(scopes, meta, fallback, ctx) } {
+        try {
+            liquid.render_with_host(tmpl, mut lctx)?
+        } catch {
+            e => fail err(e.format())
         }
+    }
+    let final_out = fences.restore(raw_out)
+    let final_captured = Node.empty_obj()
+    for e in lctx.captured {
+        let val_s = e.value.to_liquid_str()
+        final_captured.obj_set(e.key, .Str(fences.restore(val_s)))
     }
     RenderResult { output: final_out, captured: final_captured }
 }
 
-/// Render an already-parsed Liquid AST (`Vec<Stmt>`) without re-tokenizing/re-parsing per page.
+/// Render an already-parsed `liquid.Template` AST without re-tokenizing/re-parsing per page.
 pub fn render_parsed_liquid(
-    stmts: Vec<Stmt>,
+    tmpl: liquid.Template,
     cap_hint: u64,
     scopes: ScopeSet,
     meta: Metadata,
@@ -296,507 +278,31 @@ pub fn render_parsed_liquid(
     enc: EncoderKind,
     move extra_locals: Vec<(str, LiquidVal)>,
 ) -> RenderResult fails { DouzeError } {
-    let st = LiquidState.new()
+    let lctx = make_douze_context(cap_hint, ctx, enc)
     for pair in move extra_locals {
-        st.set_assign(pair.0, move pair.1)
+        lctx.set_value(pair.0, liquid_val_to_value(move pair.1))
     }
-    let out = std.bytes.Bytes.with_capacity(cap_hint)
-    eval_stmts(stmts, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-    RenderResult { output: out.to_str() ?? "", captured: st.captured }
+    let output = provide { DouzeLiquidHost(scopes, meta, fallback, ctx) } {
+        try {
+            liquid.render_with_host(tmpl, mut lctx)?
+        } catch {
+            e => fail err(e.format())
+        }
+    }
+    let captured = Node.empty_obj()
+    for e in lctx.captured {
+        captured.obj_set(e.key, .Str(e.value.to_liquid_str()))
+    }
+    RenderResult { output, captured }
 }
 
-priv fn eval_stmts(
-    stmts: Vec<Stmt>,
-    mut st: LiquidState,
-    scopes: ScopeSet,
-    meta: Metadata,
-    fallback: Option<Node>,
-    ctx: BuildContext,
-    enc: EncoderKind,
-    mut out: std.bytes.Bytes,
-) fails { DouzeError } {
-    for stmt in stmts {
-        if !(st.signal is .Normal) {
-            break
-        }
-        eval_stmt(stmt, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-    }
-}
-
-priv fn eval_stmt(
-    stmt: Stmt,
-    mut st: LiquidState,
-    scopes: ScopeSet,
-    meta: Metadata,
-    fallback: Option<Node>,
-    ctx: BuildContext,
-    enc: EncoderKind,
-    mut out: std.bytes.Bytes,
-) fails { DouzeError } {
-    match stmt {
-        .Text(s) => out.push_str(s)
-        .Output(expr) => {
-            // Fast zero-copy path for bare local variable output (e.g. `{{ content }}`)
-            if expr is .Var { root, steps } && steps.is_empty() {
-                if st.try_write_local(root, enc, mut out) {
-                    return
-                }
-            }
-            let val = eval_expr(expr, st, scopes, meta, fallback, ctx)?
-            write_liquid_val(val, enc, mut out)
-        }
-        .Assign { name, value } => {
-            let val = eval_expr(value, st, scopes, meta, fallback, ctx)?
-            st.set_assign(name, move val)
-        }
-        .Capture { name, body } => {
-            let cap_buf = std.bytes.Bytes.new()
-            eval_stmts(body, mut st, scopes, meta, fallback, ctx, enc, mut cap_buf)?
-            let cap_str = cap_buf.to_str() ?? ""
-            st.set_assign(name, LiquidVal.raw_str(cap_str))
-            st.captured.obj_set(name, .Str(move cap_str))
-        }
-        .If { branches, else_body } => {
-            let ran = false
-            for br in branches {
-                let cond_val = eval_expr(br.cond, st, scopes, meta, fallback, ctx)?
-                if cond_val.node.is_truthy() {
-                    eval_stmts(br.body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-                    ran = true
-                    break
-                }
-            }
-            if !ran {
-                eval_stmts(else_body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-            }
-        }
-        .Unless { cond, body, else_body } => {
-            let cond_val = eval_expr(cond, st, scopes, meta, fallback, ctx)?
-            if !cond_val.node.is_truthy() {
-                eval_stmts(body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-            } else {
-                eval_stmts(else_body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-            }
-        }
-        .For { var_name, collection, limit, offset, reversed, body, else_body } => {
-            let coll_val = eval_expr(collection, st, scopes, meta, fallback, ctx)?
-            let raw_items: Vec<Node> = match move coll_val.node {
-                .List(xs) => move xs
-                .Obj(entries) => {
-                    let pairs: Vec<Node> = []
-                    for e in move entries {
-                        pairs.push(.List([.Str(move e.key), move e.value]))
-                    }
-                    move pairs
-                }
-                _ => []
-            }
-            let start_idx: u64 = if offset is .Some(oe) {
-                let ov = eval_expr(oe, st, scopes, meta, fallback, ctx)?
-                std.num.max(ov.node.as_i64() ?? 0i64, 0i64).to_u64()
-            } else {
-                0u64
-            }
-            let items: Vec<Node> = if start_idx == 0u64 && limit is .None && !reversed {
-                move raw_items
-            } else {
-                let sliced: Vec<Node> = []
-                if start_idx < raw_items.len() {
-                    let end_idx = if limit is .Some(le) {
-                        let lv = eval_expr(le, st, scopes, meta, fallback, ctx)?
-                        let lim = std.num.max(lv.node.as_i64() ?? 0i64, 0i64).to_u64()
-                        std.num.min(start_idx + lim, raw_items.len())
-                    } else {
-                        raw_items.len()
-                    }
-                    for k in start_idx..end_idx {
-                        sliced.push(raw_items[k].clone())
-                    }
-                }
-                if reversed {
-                    let rev: Vec<Node> = []
-                    let j = sliced.len()
-                    while j > 0 {
-                        j = j - 1
-                        rev.push(sliced[j].clone())
-                    }
-                    move rev
-                } else {
-                    move sliced
-                }
-            }
-            if items.is_empty() {
-                eval_stmts(else_body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-            } else {
-                let total = items.len()
-                let frame_idx = st.locals.len()
-                st.locals.push([LocalEntry { key: var_name.clone(), val: LiquidVal.of(.Null) }])
-                let fl_idx = st.forloops.len()
-                st.forloops.push(ForLoopMeta { idx: 0u64, total })
-                let idx: u64 = 0
-                for item in move items {
-                    st.forloops[fl_idx].idx = idx
-                    st.locals[frame_idx][0].val = LiquidVal.of(move item)
-                    eval_stmts(body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-                    idx = idx + 1
-                    match st.signal {
-                        .Break => { st.signal = .Normal; break }
-                        .Continue => { st.signal = .Normal }
-                        .Normal => {}
-                    }
-                }
-                let _ = try { st.forloops.pop()? }
-                let _ = try { st.locals.pop()? }
-            }
-        }
-        .Case { target, whens, else_body } => {
-            let tv = eval_expr(target, st, scopes, meta, fallback, ctx)?
-            let matched = false
-            for w in whens {
-                let hit = false
-                for ve in w.values {
-                    let vv = eval_expr(ve, st, scopes, meta, fallback, ctx)?
-                    if nodes_equal(tv.node, vv.node) {
-                        hit = true
-                        break
-                    }
-                }
-                if hit {
-                    eval_stmts(w.body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-                    matched = true
-                    break
-                }
-            }
-            if !matched {
-                eval_stmts(else_body, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-            }
-        }
-        .Include { template_expr, args, isolated } => {
-            if st.include_depth > 32 {
-                fail err("Liquid include nesting limit exceeded")
-            }
-            let tv = eval_expr(template_expr, st, scopes, meta, fallback, ctx)?
-            let tmpl_name = tv.node.to_display_str()
-            if ctx.find_parsed_include_idx(tmpl_name) is .Some(pidx) {
-                if !ctx.parsed_includes[pidx].has_liquid {
-                    out.push_str(ctx.parsed_includes[pidx].body)
-                } else {
-                    st.include_depth = st.include_depth + 1
-                    if isolated {
-                        let sub_st = LiquidState.new()
-                        sub_st.include_depth = st.include_depth
-                        for a in args {
-                            let av = eval_expr(a.value, st, scopes, meta, fallback, ctx)?
-                            sub_st.set_assign(a.name, move av)
-                        }
-                        eval_stmts(ctx.parsed_includes[pidx].stmts, mut sub_st, scopes, meta, fallback, ctx, enc, mut out)?
-                    } else {
-                        st.locals.push([])
-                        for a in args {
-                            let av = eval_expr(a.value, st, scopes, meta, fallback, ctx)?
-                            st.set_local(a.name, move av)
-                        }
-                        eval_stmts(ctx.parsed_includes[pidx].stmts, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-                        let _ = try { st.locals.pop()? }
-                    }
-                    st.include_depth = st.include_depth - 1
-                }
-            } else {
-                let .Some(tmpl_src) = ctx.load_include(tmpl_name) else {
-                    fail err("include '$tmpl_name' not found in '${ctx.site.includes_folder}'")
-                }
-                let fm = split_frontmatter(tmpl_src)?
-                if !has_liquid_syntax(fm.body) {
-                    out.push_str(fm.body)
-                } else {
-                    let parsed = parse_liquid(fm.body)?
-                    st.include_depth = st.include_depth + 1
-                    if isolated {
-                        let sub_st = LiquidState.new()
-                        sub_st.include_depth = st.include_depth
-                        for a in args {
-                            let av = eval_expr(a.value, st, scopes, meta, fallback, ctx)?
-                            sub_st.set_assign(a.name, move av)
-                        }
-                        eval_stmts(parsed.stmts, mut sub_st, scopes, meta, fallback, ctx, enc, mut out)?
-                    } else {
-                        st.locals.push([])
-                        for a in args {
-                            let av = eval_expr(a.value, st, scopes, meta, fallback, ctx)?
-                            st.set_local(a.name, move av)
-                        }
-                        eval_stmts(parsed.stmts, mut st, scopes, meta, fallback, ctx, enc, mut out)?
-                        let _ = try { st.locals.pop()? }
-                    }
-                    st.include_depth = st.include_depth - 1
-                }
-            }
-        }
-        .Break => { st.signal = .Break }
-        .Continue => { st.signal = .Continue }
-        .Increment(name) => {
-            let cur = st.counters.lookup(name) ?? 0i64
-            st.counters.insert(name.clone(), cur + 1i64)
-            out.push_i64(cur)
-        }
-        .Decrement(name) => {
-            let cur = (st.counters.lookup(name) ?? 0i64) - 1i64
-            st.counters.insert(name.clone(), cur)
-            out.push_i64(cur)
-        }
-        .Cycle { group, items } => {
-            if !items.is_empty() {
-                let key = if group.is_empty() { "__default_${items.len()}" } else { group.clone() }
-                let idx = st.cycles.lookup(key) ?? 0u64
-                let chosen = eval_expr(items[idx % items.len()], st, scopes, meta, fallback, ctx)?
-                st.cycles.insert(move key, idx + 1)
-                write_liquid_val(chosen, enc, mut out)
-            }
-        }
-    }
-}
-
-priv fn eval_expr(
-    expr: Expr,
-    st: LiquidState,
-    scopes: ScopeSet,
-    meta: Metadata,
-    fallback: Option<Node>,
-    ctx: BuildContext,
-) -> LiquidVal fails { DouzeError } {
-    match expr {
-        .LitNull => LiquidVal.of(.Null)
-        .LitBool(b) => LiquidVal.of(.Bool(b))
-        .LitInt(v) => LiquidVal.of(.Int(v))
-        .LitFloat(f) => LiquidVal.of(.Float(f))
-        .LitStr(s) => LiquidVal.of(.Str(s.clone()))
-        .LitEmpty => LiquidVal.of(.Str(""))
-        .LitBlank => LiquidVal.of(.Str(""))
-        .Var { root, steps } => {
-            let all_props = true
-            for step in steps {
-                if !(step is .Prop(_)) {
-                    all_props = false
-                    break
-                }
-            }
-            if all_props {
-                // 1. Check locals (and active `forloop`) with zero-copy property chain walk
-                if st.try_resolve_local_props(root, steps) is .Some(v) {
-                    return move v
-                }
-                // 2. Check scopes with zero-copy property chain walk
-                if !steps.is_empty() {
-                    let props: Vec<str> = []
-                    for step in steps {
-                        if step is .Prop(p) {
-                            props.push(p.clone())
-                        }
-                    }
-                    return match scopes.resolve_props_borrowed(meta, root, props, fallback) {
-                        .Some(n) => LiquidVal.of(move n)
-                        .None => LiquidVal.of(.Null)
-                    }
-                }
-                return match scopes.resolve(meta, root, fallback) {
-                    .Some(n) => LiquidVal.of(move n)
-                    .None => LiquidVal.of(.Null)
-                }
-            }
-            let cur = resolve_var_root(root, st, scopes, meta, fallback)
-            for step in steps {
-                match step {
-                    .Prop(prop) => {
-                        cur = access_prop(cur, prop)
-                    }
-                    .ExprIndex(idx_box) => {
-                        let iv = eval_expr(idx_box.view(), st, scopes, meta, fallback, ctx)?
-                        cur = access_index(cur, iv.node)
-                    }
-                }
-            }
-            cur
-        }
-        .Range { start, end } => {
-            let sv = eval_expr(start.view(), st, scopes, meta, fallback, ctx)?
-            let ev = eval_expr(end.view(), st, scopes, meta, fallback, ctx)?
-            let lo = sv.node.as_i64() ?? 0i64
-            let hi = ev.node.as_i64() ?? 0i64
-            let items: Vec<Node> = []
-            let k = lo
-            while k <= hi && items.len() < 100000 {
-                items.push(.Int(k))
-                k = k + 1i64
-            }
-            LiquidVal.of(.List(move items))
-        }
-        .Filter { input, calls } => {
-            // Fast O(1) zero-copy path for `collections.<tag> | previous_item` / `next_item`
-            let start_idx: u64 = 0
-            let cur = LiquidVal.of(.Null)
-            let handled_first = false
-            if !calls.is_empty() && (calls[0].name == "previous_item" || calls[0].name == "next_item") {
-                if input.view() is .Var { root, steps } {
-                    if !st.has_local(root) && steps.len() == 1 {
-                        if steps[0] is .Prop(prop) {
-                            let url_raw = ""
-                            if !calls[0].args.is_empty() && calls[0].args[0].name.is_empty() {
-                                let av = eval_expr(calls[0].args[0].value, st, scopes, meta, fallback, ctx)?
-                                url_raw = av.node.to_display_str()
-                            } else if scopes.resolve(meta, "url", fallback) is .Some(.Str(u)) {
-                                url_raw = u
-                            }
-                            if !url_raw.is_empty() {
-                                let offset = if calls[0].name == "previous_item" { -1i64 } else { 1i64 }
-                                if scopes.resolve_collection_neighbor_borrowed(root, prop, normalize_url(url_raw), offset, ctx) is .Some(n) {
-                                    cur = LiquidVal.of(move n)
-                                    start_idx = 1
-                                    handled_first = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !handled_first {
-                cur = eval_expr(input.view(), st, scopes, meta, fallback, ctx)?
-            }
-            for ci in start_idx..calls.len() {
-                let call = calls[ci]
-                let eval_args: Vec<EvalArg> = []
-                for a in call.args {
-                    let av = eval_expr(a.value, st, scopes, meta, fallback, ctx)?
-                    eval_args.push(EvalArg { name: a.name.clone(), val: move av })
-                }
-                cur = apply_filter(call.name, move cur, eval_args, scopes, meta, fallback, ctx)?
-            }
-            cur
-        }
-        .Not(inner) => {
-            let v = eval_expr(inner.view(), st, scopes, meta, fallback, ctx)?
-            LiquidVal.of(.Bool(!v.node.is_truthy()))
-        }
-        .Binary { op, left, right } => {
-            match op {
-                .And => {
-                    let lv = eval_expr(left.view(), st, scopes, meta, fallback, ctx)?
-                    if !lv.node.is_truthy() {
-                        return LiquidVal.of(.Bool(false))
-                    }
-                    let rv = eval_expr(right.view(), st, scopes, meta, fallback, ctx)?
-                    LiquidVal.of(.Bool(rv.node.is_truthy()))
-                }
-                .Or => {
-                    let lv = eval_expr(left.view(), st, scopes, meta, fallback, ctx)?
-                    if lv.node.is_truthy() {
-                        return LiquidVal.of(.Bool(true))
-                    }
-                    let rv = eval_expr(right.view(), st, scopes, meta, fallback, ctx)?
-                    LiquidVal.of(.Bool(rv.node.is_truthy()))
-                }
-                _ => {
-                    let lv = eval_expr(left.view(), st, scopes, meta, fallback, ctx)?
-                    let rv = eval_expr(right.view(), st, scopes, meta, fallback, ctx)?
-                    let res = eval_cmp(op, lv.node, rv.node)
-                    LiquidVal.of(.Bool(res))
-                }
-            }
-        }
-    }
-}
-
-priv fn resolve_var_root(root: str, st: LiquidState, scopes: ScopeSet, meta: Metadata, fallback: Option<Node>) -> LiquidVal {
-    if st.lookup_local(root) is .Some(v) {
-        return v
-    }
-    if scopes.resolve(meta, root, fallback) is .Some(n) {
-        return LiquidVal.of(move n)
-    }
-    LiquidVal.of(.Null)
-}
-
-priv fn access_prop(cur: LiquidVal, prop: str) -> LiquidVal {
-    match cur.node {
-        .Obj(_) => {
-            if cur.node.obj_get(prop) is .Some(v) {
-                LiquidVal.of(move v)
-            } else if prop == "size" {
-                LiquidVal.of(.Int(cur.node.obj_len().to_i64()))
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        .List(xs) => {
-            if prop == "size" {
-                LiquidVal.of(.Int(xs.len().to_i64()))
-            } else if prop == "first" {
-                if !xs.is_empty() { LiquidVal.of(xs[0].clone()) } else { LiquidVal.of(.Null) }
-            } else if prop == "last" {
-                if !xs.is_empty() { LiquidVal.of(xs[xs.len() - 1].clone()) } else { LiquidVal.of(.Null) }
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        .Str(s) => {
-            if prop == "size" {
-                LiquidVal.of(.Int(s.len().to_i64()))
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        _ => LiquidVal.of(.Null)
-    }
-}
-
-priv fn access_index(cur: LiquidVal, idx: Node) -> LiquidVal {
-    match cur.node {
-        .Obj(_) => {
-            let key = idx.to_display_str()
-            if cur.node.obj_get(key) is .Some(v) {
-                LiquidVal.of(move v)
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        .List(xs) => {
-            if idx.as_i64() is .Some(i) {
-                let n = xs.len().to_i64()
-                let actual = if i < 0i64 { n + i } else { i }
-                if actual >= 0i64 && actual < n {
-                    LiquidVal.of(xs[actual.to_u64()].clone())
-                } else {
-                    LiquidVal.of(.Null)
-                }
-            } else {
-                LiquidVal.of(.Null)
-            }
-        }
-        _ => LiquidVal.of(.Null)
-    }
-}
-
-priv fn eval_cmp(op: BinOp, a: Node, b: Node) -> bool {
-    match op {
-        .Eq => nodes_equal(a, b)
-        .Ne => !nodes_equal(a, b)
-        .Lt => cmp_nodes(a, b, false) is .Less
-        .Le => !(cmp_nodes(a, b, false) is .Greater)
-        .Gt => cmp_nodes(a, b, false) is .Greater
-        .Ge => !(cmp_nodes(a, b, false) is .Less)
-        .Contains => {
-            match a {
-                .Str(s) => s.contains(b.to_display_str())
-                .List(xs) => {
-                    for x in xs {
-                        if nodes_equal(x, b) { return true }
-                    }
-                    false
-                }
-                _ => false
-            }
-        }
-        _ => false
-    }
+test "liquid parser basic" {
+    let t = parse_douze_liquid("{%- assign x = 1 -%}{% for i in (1..3) %}{{ i }}{% endfor %}")?
+    assert t.stmts.len() == 2
+    let t2 = parse_douze_liquid("{{ toc | toc: class: \"outline__list\", max-depth: 3 | raw }}")?
+    assert t2.stmts.len() == 1
+    let t3 = parse_douze_liquid("{% if nav_item.href == nav_clean_url %}a{% elsif nav_item.open and url != \"/x\" %}b{% endif %}")?
+    assert t3.stmts.len() == 1
 }
 
 test "liquid eval end to end" {
@@ -834,4 +340,53 @@ test "liquid eval end to end" {
     )?
     assert res.output == "Hello Bill! &lt;Blue&gt;:2(1/1)"
     assert res.captured.obj_get("foot") == .Some(.Str("<b>hi</b>"))
+}
+
+test "liquid douze host integration: custom filters, pre-parsed includes, and fence protection" {
+    let scopes = ScopeSet.empty()
+    let meta = Metadata.new("/")
+    meta.set("title", .Str("Hello World!"))
+    meta.set("url", .Str("/p2/"))
+
+    let p1 = Node.empty_obj(); p1.obj_set("url", .Str("/p1/")); p1.obj_set("title", .Str("First"))
+    let p2 = Node.empty_obj(); p2.obj_set("url", .Str("/p2/")); p2.obj_set("title", .Str("Second"))
+    let p3 = Node.empty_obj(); p3.obj_set("url", .Str("/p3/")); p3.obj_set("title", .Str("Third"))
+    let colls = Node.empty_obj()
+    colls.obj_set("post", .List([move p1, move p2, move p3]))
+    let site_vals = Node.empty_obj()
+    site_vals.obj_set("collections", move colls)
+    scopes.site.push(SiteScope { source: "test", values: move site_vals })
+
+    let banner_tmpl = parse_douze_liquid("<b>{{ title | slug }}</b>")?
+    let inc_idx: Map<str, u64> = Map.new()
+    inc_idx.insert("banner.html", 0u64)
+    inc_idx.insert("plain.html", 1u64)
+
+    let ctx = BuildContext {
+        source_dir: ".",
+        output_dir: "_site",
+        site: SiteOptions.default(),
+        markdown: MarkdownOptions.default(),
+        build_date: DateTimeOffset.from_unix(1798329600i64, 0i32),
+        drafts: false,
+        quiet: false,
+        verbose: false,
+        parallelism: 0u64,
+        disk_files: [],
+        includes: Map.new(),
+        parsed_includes: [
+            ParsedInclude { body: "<b>{{ title | slug }}</b>", has_liquid: true, template: move banner_tmpl },
+            ParsedInclude { body: "[static]", has_liquid: false, template: liquid.Template.plain_text("") },
+        ],
+        parsed_include_idx: move inc_idx,
+        source_texts: Map.new(),
+        collection_indices: [],
+        collection_index_ids: Map.new(),
+        redirect_froms: [],
+        redirect_prefixes: [],
+    }
+
+    let tpl = "{% include 'banner' %} {% include 'plain' %} prev={% assign p = collections.post | previous_item %}{{ p.title }} next={% assign n = collections.post | next_item %}{{ n.title }}\n```liquid\n{{ not_evaluated }}\n```\n"
+    let res = render_liquid(tpl, scopes, meta, .None, ctx, .Html, true, [])?
+    assert res.output == "<b>hello-world</b> [static] prev=First next=Third\n```liquid\n{{ not_evaluated }}\n```\n"
 }

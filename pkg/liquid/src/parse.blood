@@ -1,0 +1,1699 @@
+namespace liquid
+
+/// Fast scan whether `text` contains any Liquid opening delimiter `{{` or `{%`.
+pub fn has_liquid_syntax(text: str) -> bool {
+    let raw: [u8] = text
+    let n = raw.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if raw[i] == '{' {
+            let next = raw[i + 1]
+            if next == '{' || next == '%' {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+@derive(Copy)
+priv enum RawToken {
+    Text { start: u64, end: u64, is_blank: bool, adj: u8 },
+    Output { body_start: u64, body_end: u64, span: SourceSpan },
+    Tag { body_start: u64, body_end: u64, span: SourceSpan, from_liquid: bool },
+    LiquidBlock { body_start: u64, body_end: u64, span: SourceSpan },
+    Comment { span: SourceSpan, is_blank: bool },
+}
+
+/// Parse Liquid template source with default options.
+pub fn parse(src: str) -> Template fails { Error } {
+    parse_with(src, ParserOptions.default())?
+}
+
+/// Parse Liquid template source with explicit `ParserOptions`.
+pub fn parse_with(src: str, options: ParserOptions) -> Template fails { Error } {
+    if !has_liquid_syntax(src) {
+        let tmpl = Template.plain_text(src)
+        tmpl.parser_trimming = options.trimming
+        tmpl.parser_greedy = options.greedy
+        if options.track_statement_locations && !src.is_empty() {
+            tmpl.locations.push(SourceSpan { offset: 0u64, length: src.len(), line: 1u64, col: 1u64 })
+        }
+        return move tmpl
+    }
+
+    let tokens = tokenize_template(src, options)?
+    let pos: u64 = 0
+    let cycle_counter: u64 = 0
+    let locations: Vec<SourceSpan> = []
+    let (stmts, stop) = parse_block(src, tokens, mut pos, [], options, 0u64, mut cycle_counter, mut locations)?
+    if !stop.is_empty() {
+        fail parse_err("unexpected tag '{% $stop %}'", 1u64, 1u64)
+    }
+    let blank = stmts_are_blank(stmts)
+    Template {
+        source: src.clone(),
+        stmts: move stmts,
+        is_blank: blank,
+        has_liquid: true,
+        locations: move locations,
+        parser_trimming: options.trimming,
+        parser_greedy: options.greedy,
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+priv fn is_span_blank(raw: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if !is_ws_byte(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn advance_lc(raw: [u8], from: u64, to: u64, mut line: u64, mut col: u64) {
+    for k in from..to {
+        if raw[k] == '\n' {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+    }
+}
+
+/// Extract leading tag name from `src[start..end)` (trimmed), returning `(tag_name, rest_start, rest_end)`.
+priv fn split_tag_span(src: str, raw: [u8], start: u64, end: u64) -> (str, u64, u64) {
+    let s = start
+    let e = end
+    while s < e && is_ws_byte(raw[s]) { s = s + 1 }
+    while e > s && is_ws_byte(raw[e - 1]) { e = e - 1 }
+    if s >= e {
+        return ("", s, e)
+    }
+    if raw[s] == '#' {
+        return ("#", s + 1, e)
+    }
+    let t = s
+    while t < e && is_tag_word_char(raw[t]) {
+        t = t + 1
+    }
+    let name = src[s..t].clone()
+    let rs = t
+    while rs < e && is_ws_byte(raw[rs]) { rs = rs + 1 }
+    (name, rs, e)
+}
+
+priv fn is_tag_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Find closing delimiter (`}}` or `%}`) starting from `j`, respecting quotes inside tags/outputs.
+priv fn find_close_delim(raw: [u8], from: u64, close_first: u8, allow_escapes: bool, respect_quotes: bool) -> Option<u64> {
+    let n = raw.len()
+    let k = from
+    let in_sq = false
+    let in_dq = false
+    while k + 1 < n {
+        let b = raw[k]
+        if respect_quotes {
+            if allow_escapes && (in_sq || in_dq) && b == '\\' && k + 1 < n {
+                k = k + 2
+                continue
+            }
+            if b == '\'' && !in_dq { in_sq = !in_sq }
+            else if b == '"' && !in_sq { in_dq = !in_dq }
+        }
+        if !in_sq && !in_dq && b == close_first && raw[k + 1] == '}' {
+            return .Some(k)
+        }
+        k = k + 1
+    }
+    .None
+}
+
+priv fn tokenize_template(src: str, opts: ParserOptions) -> Vec<RawToken> fails { Error } {
+    let raw: [u8] = src
+    let n = raw.len()
+    let tokens: Vec<RawToken> = []
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let text_start: u64 = 0
+    let pending_left_adj: u8 = 0u8
+
+    let in_raw = false
+    let in_doc = false
+    let comment_depth: u64 = 0
+    let raw_in_comment = false
+    let raw_start_line: u64 = 1
+    let raw_start_col: u64 = 1
+    let doc_start_line: u64 = 1
+    let doc_start_col: u64 = 1
+    let doc_body_start: u64 = 0
+    let doc_open_span = SourceSpan { offset: 0u64, length: 0u64, line: 1u64, col: 1u64 }
+    let comment_start_line: u64 = 1
+    let comment_start_col: u64 = 1
+    let comment_open_span = SourceSpan { offset: 0u64, length: 0u64, line: 1u64, col: 1u64 }
+
+    while i < n {
+        if i + 1 < n && raw[i] == '{' {
+            let next = raw[i + 1]
+            if next == '{' || next == '%' {
+                let is_tag = next == '%'
+                let open_line = line
+                let open_col = col
+                let close_first: u8 = if is_tag { '%' } else { '}' }
+
+                // Inside comment (not raw_in_comment), an unclosed `{{` is a syntax error per Liquid
+                if comment_depth > 0 && !raw_in_comment && !is_tag {
+                    let found_out = find_close_delim(raw, i + 2, '}', false, false)
+                    let .Some(out_close) = found_out else {
+                        fail parse_err("unclosed output delimiter inside comment", open_line, open_col)
+                    }
+                    let out_after = out_close + 2
+                    advance_lc(raw, i, out_after, mut line, mut col)
+                    i = out_after
+                    continue
+                }
+
+                // Inside raw or doc, `{{` is plain literal text
+                if (in_raw || in_doc || raw_in_comment) && !is_tag {
+                    col = col + 1
+                    i = i + 1
+                    continue
+                }
+
+                let j = i + 2
+                let has_left_dash = false
+                if j < n && raw[j] == '-' {
+                    has_left_dash = true
+                    j = j + 1
+                }
+                let body_start = j
+
+                // Inline comment tag `{% # ... %}` or `{%# ... %}` must ignore quotes when finding `%}`
+                let is_inline_comment = false
+                if is_tag && !in_raw && !in_doc && comment_depth == 0 {
+                    let scan = body_start
+                    while scan < n && is_ws_byte(raw[scan]) { scan = scan + 1 }
+                    if scan < n && raw[scan] == '#' {
+                        is_inline_comment = true
+                    }
+                }
+
+                let in_opaque = in_raw || in_doc || comment_depth > 0
+                let found_end = find_close_delim(raw, j, close_first, opts.allow_string_escape_sequences, !in_opaque && !is_inline_comment)
+                if found_end is .None {
+                    if in_opaque {
+                        col = col + 1
+                        i = i + 1
+                        continue
+                    }
+                    fail parse_err("unclosed Liquid delimiter", open_line, open_col)
+                }
+                let .Some(close_pos) = found_end else {
+                    fail parse_err("unclosed Liquid delimiter", open_line, open_col)
+                }
+
+                let body_end = close_pos
+                let has_right_dash = false
+                if body_end > body_start && raw[body_end - 1] == '-' {
+                    has_right_dash = true
+                    body_end = body_end - 1
+                }
+                let after = close_pos + 2
+
+                // Special handling when inside {% raw %}, {% doc %}, or {% comment %}
+                if in_raw {
+                    let (tname, _, _) = split_tag_span(src, raw, body_start, body_end)
+                    if tname == "endraw" {
+                        let end_r_adj: u8 = if has_left_dash { ADJ_RIGHT_FORCE } else { 0u8 }
+                        if i > text_start {
+                            tokens.push(.Text {
+                                start: text_start,
+                                end: i,
+                                is_blank: is_span_blank(raw, text_start, i),
+                                adj: pending_left_adj | end_r_adj,
+                            })
+                        }
+                        in_raw = false
+                        advance_lc(raw, i, after, mut line, mut col)
+                        i = after
+                        text_start = i
+                        pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                        continue
+                    }
+                    // Not endraw: advance past `{%` only so partial tags like `{% {% endraw %}` don't swallow endraw
+                    advance_lc(raw, i, i + 2, mut line, mut col)
+                    i = i + 2
+                    continue
+                }
+
+                if in_doc {
+                    let (tname, _, _) = split_tag_span(src, raw, body_start, body_end)
+                    if tname == "enddoc" {
+                        let doc_blank = is_span_blank(raw, doc_body_start, i)
+                        let full_span = SourceSpan {
+                            offset: doc_open_span.offset,
+                            length: after - doc_open_span.offset,
+                            line: doc_open_span.line,
+                            col: doc_open_span.col,
+                        }
+                        tokens.push(.Comment { span: full_span, is_blank: doc_blank })
+                        in_doc = false
+                        advance_lc(raw, i, after, mut line, mut col)
+                        i = after
+                        text_start = i
+                        pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                        continue
+                    }
+                    advance_lc(raw, i, i + 2, mut line, mut col)
+                    i = i + 2
+                    continue
+                }
+
+                if comment_depth > 0 {
+                    let (tname, _, _) = split_tag_span(src, raw, body_start, body_end)
+                    if raw_in_comment {
+                        if tname == "endraw" {
+                            raw_in_comment = false
+                            advance_lc(raw, i, after, mut line, mut col)
+                            i = after
+                            continue
+                        }
+                        advance_lc(raw, i, i + 2, mut line, mut col)
+                        i = i + 2
+                        continue
+                    }
+                    if tname == "raw" {
+                        raw_in_comment = true
+                        advance_lc(raw, i, after, mut line, mut col)
+                        i = after
+                        continue
+                    }
+                    if tname == "comment" {
+                        comment_depth = comment_depth + 1
+                        advance_lc(raw, i, after, mut line, mut col)
+                        i = after
+                        continue
+                    }
+                    if tname == "endcomment" {
+                        comment_depth = comment_depth - 1
+                        advance_lc(raw, i, after, mut line, mut col)
+                        i = after
+                        if comment_depth == 0 {
+                            let full_span = SourceSpan {
+                                offset: comment_open_span.offset,
+                                length: after - comment_open_span.offset,
+                                line: comment_open_span.line,
+                                col: comment_open_span.col,
+                            }
+                            tokens.push(.Comment { span: full_span, is_blank: true })
+                            text_start = i
+                            pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                        }
+                        continue
+                    }
+                    advance_lc(raw, i, after, mut line, mut col)
+                    i = after
+                    continue
+                }
+
+                // Normal mode: emit preceding literal text span with adjacency flags
+                let right_adj: u8 = (if is_tag { ADJ_RIGHT_TAG } else { ADJ_RIGHT_OUT })
+                    | (if has_left_dash { ADJ_RIGHT_FORCE } else { 0u8 })
+                if i > text_start {
+                    tokens.push(.Text {
+                        start: text_start,
+                        end: i,
+                        is_blank: is_span_blank(raw, text_start, i),
+                        adj: pending_left_adj | right_adj,
+                    })
+                }
+                pending_left_adj = 0u8
+
+                let span = SourceSpan { offset: i, length: after - i, line: open_line, col: open_col }
+                advance_lc(raw, i, after, mut line, mut col)
+                i = after
+
+                if !is_tag {
+                    // `{{ ... }}` output
+                    tokens.push(.Output { body_start, body_end, span })
+                    text_start = i
+                    pending_left_adj = ADJ_LEFT_OUT | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                    continue
+                }
+
+                // `{% ... %}` tag
+                let (tname, rest_start, rest_end) = split_tag_span(src, raw, body_start, body_end)
+                if tname == "raw" {
+                    in_raw = true
+                    raw_start_line = open_line
+                    raw_start_col = open_col
+                    text_start = i
+                    pending_left_adj = if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 }
+                } else if tname == "comment" {
+                    comment_depth = 1
+                    raw_in_comment = false
+                    comment_start_line = open_line
+                    comment_start_col = open_col
+                    comment_open_span = span
+                    text_start = i
+                } else if tname == "doc" {
+                    if rest_start < rest_end {
+                        fail parse_err("doc tag does not accept arguments", open_line, open_col)
+                    }
+                    in_doc = true
+                    doc_start_line = open_line
+                    doc_start_col = open_col
+                    doc_body_start = i
+                    doc_open_span = span
+                    text_start = i
+                } else if tname == "#" {
+                    tokens.push(.Comment { span, is_blank: true })
+                    text_start = i
+                    pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                } else if tname == "liquid" {
+                    if !opts.allow_liquid_tag {
+                        fail parse_err("liquid tag is disabled (set ParserOptions.allow_liquid_tag = true)", open_line, open_col)
+                    }
+                    tokens.push(.LiquidBlock { body_start: rest_start, body_end: rest_end, span })
+                    text_start = i
+                    pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                } else {
+                    tokens.push(.Tag { body_start, body_end, span, from_liquid: false })
+                    text_start = i
+                    pending_left_adj = ADJ_LEFT_TAG | (if has_right_dash { ADJ_LEFT_FORCE } else { 0u8 })
+                }
+                continue
+            }
+        }
+        if raw[i] == '\n' {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+        i = i + 1
+    }
+
+    if in_raw {
+        fail parse_err("unclosed {% raw %} block", raw_start_line, raw_start_col)
+    }
+    if in_doc {
+        fail parse_err("unclosed {% doc %} block", doc_start_line, doc_start_col)
+    }
+    if comment_depth > 0 {
+        fail parse_err("unclosed {% comment %} block", comment_start_line, comment_start_col)
+    }
+    if i > text_start {
+        tokens.push(.Text {
+            start: text_start,
+            end: i,
+            is_blank: is_span_blank(raw, text_start, i),
+            adj: pending_left_adj,
+        })
+    }
+    tokens
+}
+
+/// Tokenize lines inside a `{% liquid ... %}` block into self-contained `RawToken`s.
+priv fn tokenize_liquid_block(src: str, start: u64, end: u64, base_span: SourceSpan) -> Vec<RawToken> fails { Error } {
+    let raw: [u8] = src
+    let tokens: Vec<RawToken> = []
+    let i = start
+    let line = base_span.line
+    let comment_depth: u64 = 0
+    let in_doc = false
+    let doc_has_text = false
+    let doc_span = base_span
+
+    while i < end {
+        let line_start = i
+        while i < end && raw[i] != '\n' {
+            i = i + 1
+        }
+        let line_end = i
+        if line_end > line_start && raw[line_end - 1] == '\r' {
+            line_end = line_end - 1
+        }
+        if i < end && raw[i] == '\n' {
+            i = i + 1
+        }
+        let s = line_start
+        let e = line_end
+        while s < e && is_ws_byte(raw[s]) { s = s + 1 }
+        while e > s && is_ws_byte(raw[e - 1]) { e = e - 1 }
+
+        if s < e {
+            let cur_s = s
+            let (tname, rest_s, rest_e) = split_tag_span(src, raw, cur_s, e)
+            while !in_doc && comment_depth == 0 && tname == "liquid" && rest_s < rest_e {
+                cur_s = rest_s
+                let (next_name, next_rs, next_re) = split_tag_span(src, raw, cur_s, e)
+                tname = move next_name
+                rest_s = next_rs
+                rest_e = next_re
+            }
+            let span = SourceSpan { offset: cur_s, length: e - cur_s, line, col: 1u64 }
+            if in_doc {
+                if tname == "enddoc" {
+                    in_doc = false
+                    tokens.push(.Comment { span: doc_span, is_blank: !doc_has_text })
+                } else {
+                    doc_has_text = true
+                }
+            } else if comment_depth > 0 {
+                if tname == "comment" {
+                    comment_depth = comment_depth + 1
+                } else if tname == "endcomment" {
+                    comment_depth = comment_depth - 1
+                }
+            } else if tname == "#" {
+                tokens.push(.Comment { span, is_blank: true })
+            } else if tname == "comment" {
+                comment_depth = 1
+                tokens.push(.Comment { span, is_blank: true })
+            } else if tname == "doc" {
+                if rest_s < rest_e {
+                    fail parse_err("doc tag does not accept arguments", line, 1u64)
+                }
+                in_doc = true
+                doc_has_text = false
+                doc_span = span
+            } else if tname == "liquid" {
+                // Bare `liquid` line with nothing after it
+            } else {
+                tokens.push(.Tag { body_start: cur_s, body_end: e, span, from_liquid: true })
+            }
+        }
+        line = line + 1
+    }
+
+    if in_doc {
+        fail parse_err("unclosed doc block inside liquid tag", base_span.line, base_span.col)
+    }
+    if comment_depth > 0 {
+        fail parse_err("unclosed comment block inside liquid tag", base_span.line, base_span.col)
+    }
+    tokens
+}
+
+// ============================================================
+// Statement Block Parser
+// ============================================================
+
+priv fn check_depth(depth: u64, opts: ParserOptions, line: u64, col: u64) fails { Error } {
+    if opts.max_recursion_depth > 0u64 {
+        if depth > opts.max_recursion_depth {
+            fail parse_err("The maximum parser recursion depth of ${opts.max_recursion_depth} was exceeded", line, col)
+        }
+    } else if depth > 2000u64 {
+        fail parse_err("Template is nested too deeply to be parsed", line, col)
+    }
+}
+
+priv fn stmt_is_blank(s: Stmt) -> bool {
+    match s {
+        .TextSpan { is_blank, .. } => is_blank
+        .NoOp { is_blank } => is_blank
+        .Assign { .. } | .Capture { .. } | .Break | .Continue => true
+        .If { is_blank, .. } => is_blank
+        .Unless { is_blank, .. } => is_blank
+        .Case { is_blank, .. } => is_blank
+        .For { is_blank, .. } => is_blank
+        _ => false
+    }
+}
+
+priv fn stmts_are_blank(stmts: Vec<Stmt>) -> bool {
+    for s in stmts {
+        if !stmt_is_blank(s) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn parse_block(
+    src: str,
+    tokens: Vec<RawToken>,
+    mut pos: u64,
+    stops: Vec<str>,
+    opts: ParserOptions,
+    depth: u64,
+    mut cycle_counter: u64,
+    mut locations: Vec<SourceSpan>,
+) -> (Vec<Stmt>, str) fails { Error } {
+    check_depth(depth, opts, 1u64, 1u64)?
+    let raw: [u8] = src
+    let stmts: Vec<Stmt> = []
+
+    while pos < tokens.len() {
+        match tokens[pos] {
+            .Text { start, end, is_blank, adj } => {
+                if opts.track_statement_locations {
+                    locations.push(SourceSpan { offset: start, length: end - start, line: 0u64, col: 0u64 })
+                }
+                stmts.push(.TextSpan { start, end, is_blank, adj })
+                pos = pos + 1
+            }
+            .Comment { span, is_blank } => {
+                if opts.track_statement_locations {
+                    locations.push(span)
+                }
+                stmts.push(.NoOp { is_blank })
+                pos = pos + 1
+            }
+            .LiquidBlock { body_start, body_end, span } => {
+                pos = pos + 1
+                let inner_toks = tokenize_liquid_block(src, body_start, body_end, span)?
+                let ipos: u64 = 0
+                let (inner_stmts, istop) = parse_block(src, inner_toks, mut ipos, [], opts, depth + 1, mut cycle_counter, mut locations)?
+                if !istop.is_empty() {
+                    fail parse_err("unexpected tag '$istop' inside liquid tag", span.line, span.col)
+                }
+                for st in move inner_stmts {
+                    stmts.push(move st)
+                }
+            }
+            .Output { body_start, body_end, span } => {
+                pos = pos + 1
+                if opts.track_statement_locations {
+                    locations.push(span)
+                }
+                let bs = body_start
+                let be = body_end
+                while bs < be && is_ws_byte(raw[bs]) { bs = bs + 1 }
+                while be > bs && is_ws_byte(raw[be - 1]) { be = be - 1 }
+                if bs >= be {
+                    stmts.push(.Output(.LitNil))
+                } else {
+                    let expr = parse_output_expr(src[bs..be], span.line, span.col, opts, depth)?
+                    stmts.push(.Output(move expr))
+                }
+            }
+            .Tag { body_start, body_end, span, from_liquid } => {
+                let (tag, rest_s, rest_e) = split_tag_span(src, raw, body_start, body_end)
+                if contains_str(stops, tag) {
+                    return (stmts, tag)
+                }
+                pos = pos + 1
+                if opts.track_statement_locations {
+                    locations.push(span)
+                }
+                let rest = if rest_s < rest_e { src[rest_s..rest_e] } else { "" }
+                match tag {
+                    "assign" => {
+                        let st = parse_assign_stmt(rest, span.line, span.col, opts, depth + 1)?
+                        stmts.push(move st)
+                    }
+                    "echo" => {
+                        if rest.is_empty() {
+                            stmts.push(.Output(.LitNil))
+                        } else {
+                            let expr = parse_output_expr(rest, span.line, span.col, opts, depth + 1)?
+                            stmts.push(.Output(move expr))
+                        }
+                    }
+                    "capture" => {
+                        let var_name = parse_var_signature_only(rest, "capture", span.line, span.col)?
+                        let (body_stmts, stop) = parse_block(src, tokens, mut pos, ["endcapture"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        if stop != "endcapture" {
+                            fail parse_err("unclosed {% capture $var_name %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        stmts.push(.Capture { name: var_name, body: move body_stmts })
+                    }
+                    "if" => {
+                        let first_cond = parse_cond_expr(rest, span.line, span.col, opts, depth + 1)?
+                        let branches: Vec<IfBranch> = []
+                        let else_body: Vec<Stmt> = []
+                        let (b0, stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endif"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        branches.push(IfBranch { cond: move first_cond, body: move b0 })
+                        let cur_stop = move stop
+                        let seen_else = false
+                        while cur_stop == "elsif" || cur_stop == "else" {
+                            let (t_rest, t_span) = get_tag_rest_and_span(src, raw, tokens, pos)
+                            pos = pos + 1
+                            if cur_stop == "elsif" {
+                                if seen_else {
+                                    // Liquid allows trailing elsif after else (ignored, never reached, still parsed)
+                                    let _ = parse_cond_expr(t_rest, t_span.line, t_span.col, opts, depth + 1)?
+                                    let (_, next_stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endif"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                    cur_stop = move next_stop
+                                } else {
+                                    let c = parse_cond_expr(t_rest, t_span.line, t_span.col, opts, depth + 1)?
+                                    let (bi, next_stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endif"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                    branches.push(IfBranch { cond: move c, body: move bi })
+                                    cur_stop = move next_stop
+                                }
+                            } else {
+                                let (eb, next_stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endif"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                if !seen_else {
+                                    else_body = move eb
+                                    seen_else = true
+                                }
+                                cur_stop = move next_stop
+                            }
+                        }
+                        if cur_stop != "endif" {
+                            fail parse_err("unclosed {% if %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        let is_blank = stmts_are_blank(else_body)
+                        if is_blank {
+                            for br in branches {
+                                if !stmts_are_blank(br.body) {
+                                    is_blank = false
+                                    break
+                                }
+                            }
+                        }
+                        stmts.push(.If { branches: move branches, else_body: move else_body, is_blank })
+                    }
+                    "unless" => {
+                        let cond = parse_cond_expr(rest, span.line, span.col, opts, depth + 1)?
+                        let (b0, stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endunless"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        let elsif_branches: Vec<IfBranch> = []
+                        let else_body: Vec<Stmt> = []
+                        let cur_stop = move stop
+                        let seen_else = false
+                        while cur_stop == "elsif" || cur_stop == "else" {
+                            let (t_rest, t_span) = get_tag_rest_and_span(src, raw, tokens, pos)
+                            pos = pos + 1
+                            if cur_stop == "elsif" {
+                                let c = parse_cond_expr(t_rest, t_span.line, t_span.col, opts, depth + 1)?
+                                let (bi, next_stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endunless"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                if !seen_else {
+                                    elsif_branches.push(IfBranch { cond: move c, body: move bi })
+                                }
+                                cur_stop = move next_stop
+                            } else {
+                                let (eb, next_stop) = parse_block(src, tokens, mut pos, ["elsif", "else", "endunless"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                if !seen_else {
+                                    else_body = move eb
+                                    seen_else = true
+                                }
+                                cur_stop = move next_stop
+                            }
+                        }
+                        if cur_stop != "endunless" {
+                            fail parse_err("unclosed {% unless %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        let is_blank = stmts_are_blank(b0) && stmts_are_blank(else_body)
+                        if is_blank {
+                            for br in elsif_branches {
+                                if !stmts_are_blank(br.body) {
+                                    is_blank = false
+                                    break
+                                }
+                            }
+                        }
+                        stmts.push(.Unless {
+                            cond: move cond,
+                            elsif_branches: move elsif_branches,
+                            body: move b0,
+                            else_body: move else_body,
+                            is_blank,
+                        })
+                    }
+                    "for" => {
+                        let (var_name, collection, collection_name, limit, offset, reversed) =
+                            parse_for_header(rest, span.line, span.col, opts, depth + 1)?
+                        let (b0, stop) = parse_block(src, tokens, mut pos, ["else", "endfor"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        let else_body: Vec<Stmt> = []
+                        let cur_stop = move stop
+                        if cur_stop == "else" {
+                            pos = pos + 1
+                            let (eb, next_stop) = parse_block(src, tokens, mut pos, ["endfor"], opts, depth + 1, mut cycle_counter, mut locations)?
+                            else_body = move eb
+                            cur_stop = move next_stop
+                        }
+                        if cur_stop != "endfor" {
+                            fail parse_err("unclosed {% for %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        let is_blank = stmts_are_blank(b0) && stmts_are_blank(else_body)
+                        stmts.push(.For {
+                            var_name,
+                            collection: move collection,
+                            collection_name,
+                            limit: move limit,
+                            offset: move offset,
+                            reversed,
+                            body: move b0,
+                            else_body: move else_body,
+                            is_blank,
+                        })
+                    }
+                    "tablerow" => {
+                        let (var_name, collection, cols, limit, offset) =
+                            parse_tablerow_header(rest, span.line, span.col, opts, depth + 1)?
+                        let (b0, stop) = parse_block(src, tokens, mut pos, ["endtablerow"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        if stop != "endtablerow" {
+                            fail parse_err("unclosed {% tablerow %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        stmts.push(.TableRow {
+                            var_name,
+                            collection: move collection,
+                            cols: move cols,
+                            limit: move limit,
+                            offset: move offset,
+                            body: move b0,
+                        })
+                    }
+                    "case" => {
+                        let target = parse_term_only(rest, "case", span.line, span.col, opts, depth + 1)?
+                        let blocks: Vec<CaseBlock> = []
+                        let (lead_stmts, first_stop) = parse_block(src, tokens, mut pos, ["when", "else", "endcase"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        for ls in lead_stmts {
+                            if !(ls is .TextSpan { .. } | .NoOp { .. }) {
+                                fail parse_err("unexpected tag between {% case %} and {% when %}", span.line, span.col)
+                            }
+                        }
+                        let leading_blank = stmts_are_blank(lead_stmts)
+                        let cur_stop = move first_stop
+                        while cur_stop == "when" || cur_stop == "else" {
+                            let (t_rest, t_span) = get_tag_rest_and_span(src, raw, tokens, pos)
+                            pos = pos + 1
+                            if cur_stop == "when" {
+                                let vals = parse_when_values(t_rest, t_span.line, t_span.col, opts, depth + 1)?
+                                let (wb, next_stop) = parse_block(src, tokens, mut pos, ["when", "else", "endcase"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                blocks.push(.When { values: move vals, body: move wb })
+                                cur_stop = move next_stop
+                            } else {
+                                let (eb, next_stop) = parse_block(src, tokens, mut pos, ["when", "else", "endcase"], opts, depth + 1, mut cycle_counter, mut locations)?
+                                blocks.push(.Else { body: move eb })
+                                cur_stop = move next_stop
+                            }
+                        }
+                        if cur_stop != "endcase" {
+                            fail parse_err("unclosed {% case %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        let is_blank = leading_blank
+                        if is_blank {
+                            for blk in blocks {
+                                let b = match blk {
+                                    .When { body, .. } => stmts_are_blank(body)
+                                    .Else { body } => stmts_are_blank(body)
+                                }
+                                if !b {
+                                    is_blank = false
+                                    break
+                                }
+                            }
+                        }
+                        stmts.push(.Case { target: move target, blocks: move blocks, is_blank })
+                    }
+                    "ifchanged" => {
+                        let (b0, stop) = parse_block(src, tokens, mut pos, ["endifchanged"], opts, depth + 1, mut cycle_counter, mut locations)?
+                        if stop != "endifchanged" {
+                            fail parse_err("unclosed {% ifchanged %}", span.line, span.col)
+                        }
+                        pos = pos + 1
+                        stmts.push(.IfChanged { body: move b0 })
+                    }
+                    "include" => {
+                        let st = parse_include_stmt(rest, span.line, span.col, opts, depth + 1)?
+                        stmts.push(move st)
+                    }
+                    "render" => {
+                        let st = parse_render_stmt(rest, span.line, span.col, opts, depth + 1)?
+                        stmts.push(move st)
+                    }
+                    "break" => stmts.push(.Break)
+                    "continue" => stmts.push(.Continue)
+                    "increment" => {
+                        let vname = parse_var_name_only(rest, "increment", span.line, span.col, opts)?
+                        stmts.push(.Increment(vname))
+                    }
+                    "decrement" => {
+                        let vname = parse_var_name_only(rest, "decrement", span.line, span.col, opts)?
+                        stmts.push(.Decrement(vname))
+                    }
+                    "cycle" => {
+                        cycle_counter = cycle_counter + 1
+                        let st = parse_cycle_stmt(rest, span.line, span.col, opts, depth + 1, cycle_counter)?
+                        stmts.push(move st)
+                    }
+                    "" => {
+                        // Empty tag `{% %}` — ignore (or in strict mode error? Check Golden Liquid!)
+                        if !from_liquid {
+                            fail parse_err("empty tag '{% %}'", span.line, span.col)
+                        }
+                    }
+                    other => {
+                        fail parse_err("unknown Liquid tag '$other'", span.line, span.col)
+                    }
+                }
+            }
+        }
+    }
+    (stmts, "")
+}
+
+priv fn get_tag_rest_and_span(src: str, raw: [u8], tokens: Vec<RawToken>, pos: u64) -> (str, SourceSpan) {
+    if pos < tokens.len() {
+        if tokens[pos] is .Tag { body_start, body_end, span, .. } {
+            let (_, rs, re) = split_tag_span(src, raw, body_start, body_end)
+            let rest = if rs < re { src[rs..re].clone() } else { "" }
+            return (rest, span)
+        }
+    }
+    ("", SourceSpan { offset: 0u64, length: 0u64, line: 1u64, col: 1u64 })
+}
+
+// ============================================================
+// Expression Lexer & Recursive Descent Parser
+// ============================================================
+
+priv enum ExprTok {
+    Ident(str),
+    StrLit(str),
+    IntLit(i64),
+    BigIntLit(std.bigint.BigInt),
+    FloatLit(f64),
+    Dot,
+    DotDot,
+    Comma,
+    Colon,
+    Pipe,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+priv struct LexedTok {
+    pub tok: ExprTok,
+    pub start: u64,
+    pub end: u64,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn lex_expr(s: str, line: u64, col: u64, opts: ParserOptions) -> Vec<LexedTok> fails { Error } {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out: Vec<LexedTok> = []
+    let i: u64 = 0
+
+    while i < n {
+        let b = raw[i]
+        if is_ws_byte(b) {
+            i = i + 1
+            continue
+        }
+        let start = i
+        if b == '\'' || b == '"' {
+            let quote = b
+            i = i + 1
+            let str_start = i
+            let closed = false
+            if !opts.allow_string_escape_sequences {
+                while i < n {
+                    if raw[i] == quote {
+                        let lit = s[str_start..i].clone()
+                        i = i + 1
+                        out.push(LexedTok { tok: .StrLit(move lit), start, end: i })
+                        closed = true
+                        break
+                    }
+                    i = i + 1
+                }
+            } else {
+                let buf = std.bytes.Bytes.new()
+                while i < n {
+                    let c = raw[i]
+                    if c == quote {
+                        i = i + 1
+                        out.push(LexedTok { tok: .StrLit(buf.to_str() ?? ""), start, end: i })
+                        closed = true
+                        break
+                    }
+                    if c == '\\' && i + 1 < n {
+                        let esc = raw[i + 1]
+                        match esc {
+                            '\\' => { buf.push_byte('\\'); i = i + 2; continue }
+                            '\'' => { buf.push_byte('\''); i = i + 2; continue }
+                            '"' => { buf.push_byte('"'); i = i + 2; continue }
+                            'n' => { buf.push_byte('\n'); i = i + 2; continue }
+                            'r' => { buf.push_byte('\r'); i = i + 2; continue }
+                            't' => { buf.push_byte('\t'); i = i + 2; continue }
+                            'b' => { buf.push_byte(8u8); i = i + 2; continue }
+                            'f' => { buf.push_byte(12u8); i = i + 2; continue }
+                            _ => {}
+                        }
+                    }
+                    buf.push_byte(c)
+                    i = i + 1
+                }
+            }
+            if !closed {
+                fail parse_err("unclosed string literal", line, col)
+            }
+            continue
+        }
+
+        // Numbers: digits or `-` immediately followed by digits
+        if (b >= '0' && b <= '9') || (b == '-' && i + 1 < n && raw[i + 1] >= '0' && raw[i + 1] <= '9') {
+            if b == '-' { i = i + 1 }
+            while i < n && raw[i] >= '0' && raw[i] <= '9' { i = i + 1 }
+            let is_float = false
+            // Don't confuse `1..5` with float! Check `raw[i] == '.'` and `raw[i+1]` is a digit (not '.')
+            if i + 1 < n && raw[i] == '.' && raw[i + 1] >= '0' && raw[i + 1] <= '9' {
+                is_float = true
+                i = i + 1
+                while i < n && raw[i] >= '0' && raw[i] <= '9' { i = i + 1 }
+            }
+            // Reject scientific notation? Wait: in Liquid `1e5` is NOT a valid float literal (or is it?)
+            // Wait: in Golden Liquid check `1.5` vs `1e2` — let's keep standard digits + optional `.digits`
+            let num_s = s[start..i]
+            if is_float {
+                let f = match try { std.num.parse_f64(num_s)? } {
+                    .Ok(v) => v
+                    .Err(_) => if num_s.starts_with("-") { -std.f64.INFINITY } else { std.f64.INFINITY }
+                }
+                out.push(LexedTok { tok: .FloatLit(f), start, end: i })
+            } else {
+                let iv_opt: Option<i64> = try { std.num.parse_i64(num_s)? }
+                if iv_opt is .Some(v) {
+                    out.push(LexedTok { tok: .IntLit(v), start, end: i })
+                } else if (try { std.bigint.BigInt.parse(num_s)? }) is .Ok(bi) {
+                    out.push(LexedTok { tok: .BigIntLit(move bi), start, end: i })
+                } else {
+                    fail parse_err("invalid integer literal '$num_s'", line, col)
+                }
+            }
+            continue
+        }
+
+        if is_ident_start(b) {
+            i = i + 1
+            while i < n && is_ident_cont(raw[i]) {
+                i = i + 1
+            }
+            let ident_end = i
+            if i < n && raw[i] == '?' {
+                if opts.allow_trailing_question_mark {
+                    // Fluid strips trailing `?` during parsing; `?` must terminate the identifier
+                    i = i + 1
+                    if i < n && (is_ident_cont(raw[i]) || raw[i] == '?') {
+                        fail parse_err("unexpected character after '?' in identifier", line, col)
+                    }
+                } else {
+                    fail parse_err("unexpected '?' in identifier", line, col)
+                }
+            }
+            out.push(LexedTok { tok: .Ident(s[start..ident_end].clone()), start, end: i })
+            continue
+        }
+
+        if b == '.' {
+            if i + 1 < n && raw[i + 1] == '.' {
+                i = i + 2
+                out.push(LexedTok { tok: .DotDot, start, end: i })
+            } else {
+                i = i + 1
+                out.push(LexedTok { tok: .Dot, start, end: i })
+            }
+        } else if b == ',' { i = i + 1; out.push(LexedTok { tok: .Comma, start, end: i }) }
+        else if b == ':' { i = i + 1; out.push(LexedTok { tok: .Colon, start, end: i }) }
+        else if b == '|' { i = i + 1; out.push(LexedTok { tok: .Pipe, start, end: i }) }
+        else if b == '(' { i = i + 1; out.push(LexedTok { tok: .LParen, start, end: i }) }
+        else if b == ')' { i = i + 1; out.push(LexedTok { tok: .RParen, start, end: i }) }
+        else if b == '[' { i = i + 1; out.push(LexedTok { tok: .LBracket, start, end: i }) }
+        else if b == ']' { i = i + 1; out.push(LexedTok { tok: .RBracket, start, end: i }) }
+        else if b == '=' && i + 1 < n && raw[i + 1] == '=' { i = i + 2; out.push(LexedTok { tok: .EqEq, start, end: i }) }
+        else if b == '=' { i = i + 1; out.push(LexedTok { tok: .Eq, start, end: i }) }
+        else if b == '!' && i + 1 < n && raw[i + 1] == '=' { i = i + 2; out.push(LexedTok { tok: .Ne, start, end: i }) }
+        else if b == '<' && i + 1 < n && raw[i + 1] == '>' { i = i + 2; out.push(LexedTok { tok: .Ne, start, end: i }) }
+        else if b == '<' && i + 1 < n && raw[i + 1] == '=' { i = i + 2; out.push(LexedTok { tok: .Le, start, end: i }) }
+        else if b == '<' { i = i + 1; out.push(LexedTok { tok: .Lt, start, end: i }) }
+        else if b == '>' && i + 1 < n && raw[i + 1] == '=' { i = i + 2; out.push(LexedTok { tok: .Ge, start, end: i }) }
+        else if b == '>' { i = i + 1; out.push(LexedTok { tok: .Gt, start, end: i }) }
+        else {
+            fail parse_err("unexpected character in Liquid expression: '$s'", line, col)
+        }
+    }
+    out.push(LexedTok { tok: .Eof, start: n, end: n })
+    out
+}
+
+priv fn parse_output_expr(s: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Expr fails { Error } {
+    let toks = lex_expr(s, line, col, opts)?
+    let p: u64 = 0
+    let expr = parse_filtered_expr(toks, mut p, line, col, opts, depth)?
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected trailing token in expression: '$s'", line, col)
+    }
+    expr
+}
+
+priv fn parse_cond_expr(s: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Expr fails { Error } {
+    if s.is_empty() {
+        fail parse_err("expected condition expression", line, col)
+    }
+    let toks = lex_expr(s, line, col, opts)?
+    let p: u64 = 0
+    let expr = parse_logical_expr(toks, mut p, line, col, opts, depth)?
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected trailing token in condition: '$s'", line, col)
+    }
+    expr
+}
+
+/// Liquid logical expressions: `and` and `or` have EQUAL precedence and are RIGHT-ASSOCIATIVE!
+/// E.g., `false and false or true` parses as `false and (false or true)` => `false`.
+priv fn parse_logical_expr(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    check_depth(depth, opts, line, col)?
+    let left = parse_cmp_expr(toks, mut p, line, col, opts, depth)?
+    if toks[p].tok is .Ident(kw) {
+        if kw == "and" || kw == "or" {
+            let op: BinOp = if kw == "and" { .And } else { .Or }
+            p = p + 1
+            let right = parse_logical_expr(toks, mut p, line, col, opts, depth + 1)?
+            return .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+        }
+    }
+    left
+}
+
+priv fn parse_cmp_expr(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    let left = parse_primary(toks, mut p, line, col, opts, depth, true)?
+    let op_opt: Option<BinOp> = match toks[p].tok {
+        .EqEq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        .Ident(kw) if kw == "contains" => .Some(.Contains)
+        .Ident(kw) if kw == "startswith" => .Some(.StartsWith)
+        .Ident(kw) if kw == "endswith" => .Some(.EndsWith)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        p = p + 1
+        let right = parse_primary(toks, mut p, line, col, opts, depth, true)?
+        return .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_filtered_expr(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    let base = parse_primary(toks, mut p, line, col, opts, depth, false)?
+    if !(toks[p].tok is .Pipe) {
+        return base
+    }
+    let calls: Vec<FilterCall> = []
+    let cur_depth = depth
+    while toks[p].tok is .Pipe {
+        cur_depth = cur_depth + 1
+        check_depth(cur_depth, opts, line, col)?
+        p = p + 1
+        let .Ident(fname) = toks[p].tok else {
+            fail parse_err("expected filter name after '|'", line, col)
+        }
+        let filter_name = fname.clone()
+        let builtin = resolve_builtin_filter(filter_name)
+        p = p + 1
+        let args: Vec<FilterArg> = []
+        if toks[p].tok is .Colon {
+            p = p + 1
+            loop {
+                if toks[p].tok is .Eof | .Pipe {
+                    break
+                }
+                let arg_name = ""
+                if toks[p].tok is .Ident(aname) && p + 1 < toks.len() && toks[p + 1].tok is .Colon {
+                    arg_name = aname.clone()
+                    p = p + 2
+                }
+                let val = parse_primary(toks, mut p, line, col, opts, depth + 1, false)?
+                args.push(FilterArg { name: move arg_name, value: move val })
+                if toks[p].tok is .Comma {
+                    p = p + 1
+                    // Allow trailing comma before `|` or EOF? Wait: check Golden Liquid!
+                    if toks[p].tok is .Eof | .Pipe {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+        calls.push(FilterCall { name: move filter_name, builtin, args: move args })
+    }
+    .Filter { input: Box.new(move base), calls: move calls }
+}
+
+priv fn parse_primary(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+    in_cond: bool,
+) -> Expr fails { Error } {
+    check_depth(depth, opts, line, col)?
+    match toks[p].tok {
+        .StrLit(s) => { p = p + 1; .LitStr(s.clone()) }
+        .IntLit(v) => { p = p + 1; .LitInt(v) }
+        .BigIntLit(bi) => { p = p + 1; .LitBigInt(bi.clone()) }
+        .FloatLit(f) => { p = p + 1; .LitFloat(f) }
+        .LParen => {
+            p = p + 1
+            let start_expr = if opts.allow_parentheses && in_cond {
+                parse_logical_expr(toks, mut p, line, col, opts, depth + 1)?
+            } else if opts.allow_parentheses {
+                parse_filtered_expr(toks, mut p, line, col, opts, depth + 1)?
+            } else {
+                parse_primary(toks, mut p, line, col, opts, depth + 1, false)?
+            }
+            if toks[p].tok is .DotDot {
+                p = p + 1
+                let end_expr = parse_primary(toks, mut p, line, col, opts, depth + 1, false)?
+                if !(toks[p].tok is .RParen) {
+                    fail parse_err("expected ')' after range expression", line, col)
+                }
+                p = p + 1
+                let s_expr = match move start_expr {
+                    .LitFloat(f) => trunc_float_range_bound(f)
+                    other => move other
+                }
+                let e_expr = match move end_expr {
+                    .LitFloat(f) => trunc_float_range_bound(f)
+                    other => move other
+                }
+                .Range { start: Box.new(move s_expr), end: Box.new(move e_expr) }
+            } else if opts.allow_parentheses {
+                if !(toks[p].tok is .RParen) {
+                    fail parse_err("expected ')'", line, col)
+                }
+                p = p + 1
+                start_expr
+            } else {
+                fail parse_err("Parentheses are not allowed (expected '..' for range)", line, col)
+            }
+        }
+        .LBracket => {
+            // Bracketed root lookup: `{{ [something] }}` or `{{ ['a'].b }}`
+            let steps: Vec<IndexStep> = []
+            parse_member_steps(toks, mut p, line, col, opts, depth + 1, mut steps)?
+            .Var { root: "", steps: move steps, all_static_props: false }
+        }
+        .Ident(name) => {
+            let id = name.clone()
+            p = p + 1
+            // Check if followed by `.` or `[`!
+            // In Liquid, `blank.a`, `blank['a']`, `empty.b` are variable lookups, NOT keywords!
+            let has_suffix = toks[p].tok is .Dot | .LBracket
+            if !has_suffix {
+                if id == "true" { return .LitBool(true) }
+                if id == "false" { return .LitBool(false) }
+                if id == "nil" || id == "null" { return .LitNil }
+                if id == "empty" { return .LitEmpty }
+                if id == "blank" { return .LitBlank }
+            }
+            let steps: Vec<IndexStep> = []
+            let all_static = parse_member_steps(toks, mut p, line, col, opts, depth + 1, mut steps)?
+            .Var { root: move id, steps: move steps, all_static_props: all_static }
+        }
+        _ => fail parse_err("unexpected token in Liquid expression", line, col)
+    }
+}
+
+priv fn trunc_float_range_bound(f: f64) -> Expr {
+    let t = f.trunc()
+    if !std.f64.is_nan(t) && !std.f64.is_infinite(t) && t >= -9223372036854775808.0 && t < 9223372036854775808.0 {
+        .LitInt(t.to_i64())
+    } else if !std.f64.is_nan(t) && !std.f64.is_infinite(t) {
+        .LitBigInt(f64_int_to_bigint(t))
+    } else {
+        .LitFloat(f)
+    }
+}
+
+priv fn parse_member_steps(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+    mut steps: Vec<IndexStep>,
+) -> bool fails { Error } {
+    let all_static = true
+    loop {
+        if toks[p].tok is .Dot {
+            p = p + 1
+            match toks[p].tok {
+                .Ident(prop) => {
+                    steps.push(.Prop(prop.clone()))
+                    p = p + 1
+                }
+                _ => fail parse_err("expected property name after '.'", line, col)
+            }
+        } else if toks[p].tok is .LBracket {
+            all_static = false
+            p = p + 1
+            let idx_expr = parse_primary(toks, mut p, line, col, opts, depth + 1, false)?
+            if !(toks[p].tok is .RBracket) {
+                fail parse_err("expected ']'", line, col)
+            }
+            p = p + 1
+            steps.push(.ExprIndex(Box.new(move idx_expr)))
+        } else {
+            break
+        }
+    }
+    all_static
+}
+
+priv fn is_var_sig_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == '[' || b == ']' || b == '(' || b == ')'
+}
+
+/// Parse a Liquid `VariableSignature` (used by `assign` and `capture`: `[a-zA-Z0-9_\-.\[\]()]+`, no `?`).
+priv fn scan_var_signature(s: str, line: u64, col: u64, tag: str) -> (str, u64) fails { Error } {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n && is_ws_byte(raw[i]) { i = i + 1 }
+    let start = i
+    while i < n && is_var_sig_char(raw[i]) { i = i + 1 }
+    if i == start {
+        fail parse_err("$tag expects a variable name", line, col)
+    }
+    if i < n && raw[i] == '?' {
+        fail parse_err("$tag variable name cannot end with '?'", line, col)
+    }
+    (s[start..i].clone(), i)
+}
+
+priv fn parse_var_signature_only(rest: str, tag: str, line: u64, col: u64) -> str fails { Error } {
+    let (vname, end_pos) = scan_var_signature(rest, line, col, tag)?
+    let raw: [u8] = rest
+    let i = end_pos
+    while i < raw.len() && is_ws_byte(raw[i]) { i = i + 1 }
+    if i != raw.len() {
+        fail parse_err("unexpected extra arguments in $tag", line, col)
+    }
+    vname
+}
+
+priv fn parse_var_name_only(rest: str, tag: str, line: u64, col: u64, opts: ParserOptions) -> str fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let .Ident(vname) = toks[0].tok else {
+        fail parse_err("$tag expects a variable name", line, col)
+    }
+    if rest.len() > 0 && toks[0].end > toks[0].start && rest.byte(toks[0].end - 1) == '?' {
+        fail parse_err("$tag variable name cannot end with '?'", line, col)
+    }
+    if !(toks[1].tok is .Eof) {
+        fail parse_err("unexpected extra arguments in $tag", line, col)
+    }
+    vname.clone()
+}
+
+priv fn parse_assign_stmt(rest: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Stmt fails { Error } {
+    let (name, end_pos) = scan_var_signature(rest, line, col, "assign")?
+    let raw: [u8] = rest
+    let i = end_pos
+    while i < raw.len() && is_ws_byte(raw[i]) { i = i + 1 }
+    if i >= raw.len() || raw[i] != '=' {
+        fail parse_err("assign expects '=' after '$name'", line, col)
+    }
+    i = i + 1
+    let rhs = rest[i..raw.len()]
+    let toks = lex_expr(rhs, line, col, opts)?
+    let p: u64 = 0
+    let val = parse_filtered_expr(toks, mut p, line, col, opts, depth)?
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected trailing token in assign statement", line, col)
+    }
+    .Assign { name, value: move val }
+}
+
+priv fn parse_term_only(rest: str, tag: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Expr fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let expr = parse_primary(toks, mut p, line, col, opts, depth, false)?
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected trailing token in $tag", line, col)
+    }
+    expr
+}
+
+priv fn parse_for_header(
+    rest: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> (str, Expr, str, Option<Expr>, OffsetSpec, bool) fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let .Ident(vn) = toks[p].tok else {
+        fail parse_err("for expects a loop variable", line, col)
+    }
+    let var_name = vn.clone()
+    p = p + 1
+    let .Ident(in_kw) = toks[p].tok else {
+        fail parse_err("for expects 'in'", line, col)
+    }
+    if in_kw != "in" {
+        fail parse_err("for expects 'in', got '$in_kw'", line, col)
+    }
+    p = p + 1
+    let coll_tok_start = toks[p].start
+    let collection = parse_primary(toks, mut p, line, col, opts, depth, false)?
+    let coll_tok_end = if p > 0 { toks[p - 1].end } else { coll_tok_start }
+    let collection_name = if coll_tok_end > coll_tok_start { rest[coll_tok_start..coll_tok_end].clone() } else { "" }
+
+    let limit: Option<Expr> = .None
+    let offset: OffsetSpec = .None
+    let reversed = false
+
+    while !(toks[p].tok is .Eof) {
+        if toks[p].tok is .Comma {
+            p = p + 1
+            continue
+        }
+        let .Ident(opt) = toks[p].tok else {
+            fail parse_err("unexpected token in for loop parameters", line, col)
+        }
+        if opt == "reversed" {
+            reversed = true
+            p = p + 1
+        } else if opt == "limit" && toks[p + 1].tok is .Colon {
+            p = p + 2
+            limit = .Some(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        } else if opt == "offset" && toks[p + 1].tok is .Colon {
+            p = p + 2
+            if toks[p].tok is .Ident(ckw) && ckw == "continue" {
+                offset = .Continue
+                p = p + 1
+            } else {
+                offset = .Expr(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+            }
+        } else {
+            fail parse_err("unknown for loop parameter '$opt'", line, col)
+        }
+    }
+    (var_name, collection, collection_name, limit, offset, reversed)
+}
+
+priv fn parse_tablerow_header(
+    rest: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> (str, Expr, Option<Expr>, Option<Expr>, Option<Expr>) fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let .Ident(vn) = toks[p].tok else {
+        fail parse_err("tablerow expects a loop variable", line, col)
+    }
+    let var_name = vn.clone()
+    p = p + 1
+    let .Ident(in_kw) = toks[p].tok else {
+        fail parse_err("tablerow expects 'in'", line, col)
+    }
+    if in_kw != "in" {
+        fail parse_err("tablerow expects 'in', got '$in_kw'", line, col)
+    }
+    p = p + 1
+    let collection = parse_primary(toks, mut p, line, col, opts, depth, false)?
+
+    let cols: Option<Expr> = .None
+    let limit: Option<Expr> = .None
+    let offset: Option<Expr> = .None
+
+    while !(toks[p].tok is .Eof) {
+        if toks[p].tok is .Comma {
+            p = p + 1
+            continue
+        }
+        let .Ident(opt) = toks[p].tok else {
+            fail parse_err("unexpected token in tablerow parameters", line, col)
+        }
+        if opt == "cols" && toks[p + 1].tok is .Colon {
+            p = p + 2
+            cols = .Some(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        } else if opt == "limit" && toks[p + 1].tok is .Colon {
+            p = p + 2
+            limit = .Some(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        } else if opt == "offset" && toks[p + 1].tok is .Colon {
+            p = p + 2
+            offset = .Some(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        } else {
+            fail parse_err("unknown tablerow parameter '$opt'", line, col)
+        }
+    }
+    (var_name, collection, cols, limit, offset)
+}
+
+priv fn parse_when_values(rest: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Vec<Expr> fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let vals: Vec<Expr> = []
+    if toks[p].tok is .Eof {
+        fail parse_err("when expects at least one value", line, col)
+    }
+    loop {
+        vals.push(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        if toks[p].tok is .Comma {
+            p = p + 1
+        } else if toks[p].tok is .Ident(kw) && kw == "or" {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    // Lax Liquid behavior: stop at unexpected trailing tokens in `when` clause (matching Fluid)
+    vals
+}
+
+priv fn parse_include_stmt(rest: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Stmt fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let tmpl_expr = parse_primary(toks, mut p, line, col, opts, depth, false)?
+    let (with_expr, for_expr, alias, args) = parse_partial_params(toks, mut p, line, col, opts, depth)?
+    .Include {
+        template_expr: move tmpl_expr,
+        with_expr: move with_expr,
+        for_expr: move for_expr,
+        alias,
+        args: move args,
+    }
+}
+
+priv fn parse_render_stmt(rest: str, line: u64, col: u64, opts: ParserOptions, depth: u64) -> Stmt fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    let .StrLit(tname) = toks[p].tok else {
+        fail parse_err("render tag requires a string literal template name", line, col)
+    }
+    let template_name = tname.clone()
+    p = p + 1
+    let (with_expr, for_expr, alias, args) = parse_partial_params(toks, mut p, line, col, opts, depth)?
+    .Render {
+        template_name,
+        with_expr: move with_expr,
+        for_expr: move for_expr,
+        alias,
+        args: move args,
+    }
+}
+
+priv fn parse_partial_params(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> (Option<Expr>, Option<Expr>, str, Vec<NamedArg>) fails { Error } {
+    let with_expr: Option<Expr> = .None
+    let for_expr: Option<Expr> = .None
+    let alias = ""
+    let args: Vec<NamedArg> = []
+
+    if toks[p].tok is .Ident(kw) && (kw == "with" || kw == "for") && !(toks[p + 1].tok is .Colon) {
+        let is_with = kw == "with"
+        p = p + 1
+        let val = parse_primary(toks, mut p, line, col, opts, depth, false)?
+        if is_with {
+            with_expr = .Some(move val)
+        } else {
+            for_expr = .Some(move val)
+        }
+        if toks[p].tok is .Ident(askw) && askw == "as" && !(toks[p + 1].tok is .Colon) {
+            p = p + 1
+            let .Ident(aname) = toks[p].tok else {
+                fail parse_err("expected alias identifier after 'as'", line, col)
+            }
+            alias = aname.clone()
+            p = p + 1
+        }
+    }
+
+    while !(toks[p].tok is .Eof) {
+        if toks[p].tok is .Comma {
+            p = p + 1
+            if toks[p].tok is .Eof { break }
+        }
+        let .Ident(kname) = toks[p].tok else {
+            fail parse_err("expected keyword argument in include/render", line, col)
+        }
+        let key = kname.clone()
+        p = p + 1
+        if !(toks[p].tok is .Colon) {
+            fail parse_err("expected ':' after argument '$key'", line, col)
+        }
+        p = p + 1
+        let val = parse_primary(toks, mut p, line, col, opts, depth, false)?
+        args.push(NamedArg { name: move key, value: move val })
+    }
+    (with_expr, for_expr, alias, args)
+}
+
+priv fn parse_cycle_stmt(
+    rest: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+    site_id: u64,
+) -> Stmt fails { Error } {
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    if toks[p].tok is .Eof {
+        fail parse_err("cycle expects at least one value", line, col)
+    }
+
+    // Detect optional `group: item1, item2, ...`
+    // Save position to check if first primary is followed by `:`
+    let save = p
+    let first = parse_primary(toks, mut p, line, col, opts, depth, false)?
+    let group: Option<Expr> = .None
+    let items: Vec<Expr> = []
+
+    if toks[p].tok is .Colon {
+        group = .Some(move first)
+        p = p + 1
+    } else {
+        items.push(move first)
+        if toks[p].tok is .Comma {
+            p = p + 1
+        }
+    }
+
+    let _ = save
+    while !(toks[p].tok is .Eof) {
+        items.push(parse_primary(toks, mut p, line, col, opts, depth, false)?)
+        if toks[p].tok is .Comma {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected token in cycle tag", line, col)
+    }
+    if items.is_empty() {
+        fail parse_err("cycle expects at least one item", line, col)
+    }
+
+    // Build Shopify Liquid unnamed cycle key: shared if all items are literals, per-call-site otherwise
+    let unnamed_key = ""
+    if group is .None {
+        let all_lit = true
+        for it in items {
+            match it {
+                .LitStr(_) | .LitInt(_) | .LitBigInt(_) | .LitFloat(_) | .LitBool(_) | .LitNil | .LitEmpty | .LitBlank => {}
+                _ => { all_lit = false; break }
+            }
+        }
+        if all_lit {
+            let kb = std.text.Builder.new()
+            kb.push_str("cycle_")
+            for i in 0..items.len() {
+                if i > 0 { kb.push_byte(',') }
+                match items[i] {
+                    .LitStr(s) => {
+                        kb.push_byte('\'')
+                        kb.push_str(s.replace("'", "''"))
+                        kb.push_byte('\'')
+                    }
+                    .LitInt(v) => kb.push_i64(v)
+                    .LitBigInt(bi) => kb.push_str(bi.to_str())
+                    .LitFloat(f) => kb.push_str(format_ruby_f64(f))
+                    .LitBool(b) => kb.push_str(if b { "true" } else { "false" })
+                    _ => {}
+                }
+            }
+            unnamed_key = kb.finish()
+        } else {
+            unnamed_key = "cycle_site_$site_id"
+        }
+    }
+    .Cycle { group: move group, items: move items, unnamed_key }
+}

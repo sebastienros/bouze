@@ -1,0 +1,744 @@
+namespace liquid
+
+// Comprehensive compatibility test suite ported from `sebastienros/fluid/Fluid.Tests/`
+// (covering all non-.NET / non-Fluid-internal Liquid language, filter, tag, option,
+// whitespace, strict mode, large number, timezone, resource limit, and host hook behaviors).
+
+priv fn render_default(src: str) -> str fails { Error } {
+    let tmpl = parse(src)?
+    let ctx = TemplateContext.new()
+    render(tmpl, mut ctx)?
+}
+
+priv fn render_with_opts(src: str, p_opts: ParserOptions, move t_opts: TemplateOptions) -> str fails { Error } {
+    let tmpl = parse_with(src, p_opts)?
+    let ctx = TemplateContext.with_options(move t_opts)
+    render(tmpl, mut ctx)?
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let b = std.text.Builder.new()
+    b.reserve(s.len() * count)
+    for _ in 0..count {
+        b.push_str(s)
+    }
+    b.finish()
+}
+
+// ============================================================
+// 1. WhiteSpaceTests (TrimmingFlags, greedy, Ruby \s & strip, doc/raw blankness)
+// ============================================================
+
+priv fn run_fluid_test_1() fails { Error } {
+    // Preserve & strip
+    let src_preserve = "# With whitespace control\n{% assign name = 'John G. Chalmers-Smith' %}\n{% if name and name.size > 10 %}\n    Wow, {{ name }}, you have a long name!\n{% else %}\n    Hello there!\n{% endif %}"
+    let exp_preserve = "# With whitespace control\n\n\n    Wow, John G. Chalmers-Smith, you have a long name!\n"
+    assert render_default(src_preserve)? == exp_preserve
+
+    let src_strip = "# With whitespace control\n{% assign name = 'John G. Chalmers-Smith' -%}\n{%- if name and name.size > 10 -%}\n    Wow, {{ name }}, you have a long name!\n{%- else -%}\n    Hello there!\n{%- endif -%}"
+    let exp_strip = "# With whitespace control\nWow, John G. Chalmers-Smith, you have a long name!"
+    assert render_default(src_strip)? == exp_strip
+
+    // Render-time TrimmingFlags on a single parsed Template
+    let tmpl = parse(" {{ 1 }} ")?
+    let opts_r = TemplateOptions.default()
+    opts_r.trimming = TrimmingFlags.output_right()
+    let ctx_r = TemplateContext.with_options(move opts_r)
+    assert render(tmpl, mut ctx_r)? == " 1"
+
+    let opts_l = TemplateOptions.default()
+    opts_l.trimming = TrimmingFlags.output_left()
+    let ctx_l = TemplateContext.with_options(move opts_l)
+    assert render(tmpl, mut ctx_l)? == "1 "
+
+    // Non-greedy trims horizontal spaces and at most one newline on right, never newline on left
+    let ng_cases: Vec<(str, str)> = [
+        ("  {{- 1 }}  ", "1  "),
+        ("  {{ 1 -}}  ", "  1"),
+        ("  {%- assign a = 1 %}  ", "  "),
+        ("  {% assign a = 1 -%}  ", "  "),
+        ("  {{- 1 }}  \r\n", "1  \r\n"),
+        ("  {{- 1 }}  \n", "1  \n"),
+        ("\r\n  {{- 1 }}  ", "\r\n1  "),
+        ("\n  {{- 1 }}  ", "\n1  "),
+        ("\r\n\r\n  {{- 1 }}  ", "\r\n\r\n1  "),
+        ("\n\n  {{- 1 }}  ", "\n\n1  "),
+        ("\r\n  {{ 1 -}}  ", "\r\n  1"),
+        ("\n  {{ 1 -}}  ", "\n  1"),
+        ("  {{ 1 -}}  \r\n", "  1"),
+        ("  {{ 1 -}}  \n", "  1"),
+        ("  {{ 1 -}}  \r\n\r\n", "  1\r\n"),
+        ("  {{ 1 -}}  \n\n", "  1\n"),
+    ]
+    for (src, expected) in ng_cases {
+        let t = parse(src)?
+        let o = TemplateOptions.default()
+        o.greedy = false
+        let c = TemplateContext.with_options(move o)
+        let got = render(t, mut c)?
+        assert got == expected
+    }
+
+    // Non-breaking space (\u{00A0}) is NOT whitespace in outputs or tags
+    let nbsp = "\u{00A0}"
+    assert (try { parse("{{$nbsp'a'$nbsp}}")? }) is .Err(_)
+    assert render_default("{{ 'a' }}$nbsp")? == "a$nbsp"
+
+    // Trimming trims Ruby strip chars (" \t\n\v\f\r\0"), NOT Unicode spaces (\u00A0, \u2003, \u3000)
+    let nul_s = (std.text.from_utf8_slice([0u8]) ?? "")
+    assert render_default("[$nul_s{{- 'x' -}}$nul_s]")? == "[x]"
+    assert render_default("[$nbsp{{- 'x' -}}$nbsp]")? == "[${nbsp}x${nbsp}]"
+
+    // Block blankness: ASCII \s is blank, \0 and Unicode spaces are NOT blank
+    assert render_default("[{% if true %} \t\n\r {% endif %}]")? == "[]"
+    assert render_default("[{% if true %}$nul_s$nul_s{% endif %}]")? == "[$nul_s$nul_s]"
+    assert render_default("[{% if true %}$nbsp$nbsp{% endif %}]")? == "[$nbsp$nbsp]"
+
+    // doc and raw are only blank when empty
+    assert render_default("[{% for i in (1..2) %} {% doc %}x{% enddoc %} {% endfor %}]")? == "[    ]"
+    assert render_default("[{% for i in (1..2) %} {% doc %}{% enddoc %} {% endfor %}]")? == "[]"
+    assert render_default("[{% if true %} {% raw %}x{% endraw %} {% endif %}]")? == "[ x ]"
+}
+test "fluid: whitespace control preserve, strip, trimming flags, and non-greedy" {
+    let r = try { run_fluid_test_1()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 2. ParenthesesTests, TrailingQuestionTests, EscapeSequences, AllowLiquidTag
+// ============================================================
+
+priv fn run_fluid_test_2() fails { Error } {
+    // AllowParentheses = true
+    let p_paren = ParserOptions.default()
+    p_paren.allow_parentheses = true
+    assert render_with_opts("{{ 1 | plus : (2 | times: 3) }}", p_paren, TemplateOptions.default())? == "7"
+    assert render_with_opts("{% if (false or true) and true %}yes{% endif %}", p_paren, TemplateOptions.default())? == "yes"
+    assert render_with_opts("{{ (1..3) | join: ',' }}", p_paren, TemplateOptions.default())? == "1,2,3"
+
+    // AllowParentheses = false
+    let r_no_paren = try { parse_with("{{ 1 | plus : (2 | times: 3) }}", ParserOptions.default())? }
+    assert r_no_paren is .Err(_)
+    if r_no_paren is .Err(e) {
+        assert e.message.contains("Parentheses are not allowed")
+    }
+
+    // AllowTrailingQuestionMark = true vs false
+    let p_q = ParserOptions.default()
+    p_q.allow_trailing_question_mark = true
+    let ctx_q = TemplateContext.new()
+    ctx_q.set_value("items", .Array([.Str("x"), .Str("y")]))
+    ctx_q.set_value("obj", .Object([Entry { key: "nested", value: .Object([Entry { key: "value", value: .Str("test") }]) }]))
+    ctx_q.set_value("product", .Object([Entry { key: "empty", value: .Bool(false) }]))
+    assert render(parse_with("{{ items?[1] }} {{ items.size?-}} !", p_q)?, mut ctx_q)? == "y 2!"
+    assert render(parse_with("{{ obj?.nested.value }}", p_q)?, mut ctx_q)? == "test"
+    assert render(parse_with("{% assign x = product.empty? %}{{ x }}", p_q)?, mut ctx_q)? == "false"
+    assert (try { parse_with("{{ a?.b?.c? }}", p_q)? }) is .Ok(_)
+    assert (try { parse_with("{{ a?-}}", p_q)? }) is .Ok(_)
+    assert (try { parse_with("{{ a-?}}", p_q)? }) is .Ok(_)
+    // Must reject multiple `?` or identifier chars after `?`
+    let bad_q: Vec<str> = [
+        "{{ product.empty?? }}",
+        "{{ a?b }}",
+        "{{ a?_b }}",
+        "{{ a?1 }}",
+        "{{ a?-b }}",
+        "{{ a.b?c }}",
+        "{{ a?b.c }}",
+        "{% if a?b %}{% endif %}",
+    ]
+    for s in bad_q {
+        assert (try { parse_with(s, p_q)? }) is .Err(_)
+        assert (try { parse_with(s, ParserOptions.default())? }) is .Err(_)
+    }
+    assert (try { parse_with("{{ a? }}", ParserOptions.default())? }) is .Err(_)
+
+    // AllowStringEscapeSequences = true vs false
+    let p_esc = ParserOptions.default()
+    p_esc.allow_string_escape_sequences = true
+    assert render_with_opts("{{ 'a\\nb\\t\\'c' }}", p_esc, TemplateOptions.default())? == "a\nb\t'c"
+    assert render_with_opts("{{ 'a\\nb' }}", ParserOptions.default(), TemplateOptions.default())? == "a\\nb"
+
+    // AllowLiquidTag = false vs true
+    assert (try { parse_with("{% liquid echo 'hi' %}", ParserOptions.fluid_default())? }) is .Err(_)
+    assert render_default("{% liquid echo 'hi' %}")? == "hi"
+}
+test "fluid: parser options (parentheses, trailing ?, string escapes, allow_liquid_tag)" {
+    let r = try { run_fluid_test_2()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 3. RecursionDepthTests
+// ============================================================
+
+priv fn run_fluid_test_3() fails { Error } {
+    let p_opts = ParserOptions.default()
+    p_opts.allow_parentheses = true
+    p_opts.allow_liquid_tag = true
+
+    // Depth 50 parses and renders cleanly
+    let ok_if = "${repeat_str("{% if true %}", 50)}x${repeat_str("{% endif %}", 50)}"
+    assert render(parse_with(ok_if, p_opts)?, mut TemplateContext.new())? == "x"
+
+    let ok_filters = "{{ 'x'${repeat_str(" | downcase", 50)} }}"
+    assert render(parse_with(ok_filters, p_opts)?, mut TemplateContext.new())? == "x"
+
+    // Exceeding default 200 fails cleanly with Fluid error message
+    let deep_templates: Vec<str> = [
+        "${repeat_str("{% if true %}", 250)}x${repeat_str("{% endif %}", 250)}",
+        "${repeat_str("{% for i in (1..1) %}", 250)}x${repeat_str("{% endfor %}", 250)}",
+        "${repeat_str("{% capture c %}", 250)}x${repeat_str("{% endcapture %}", 250)}",
+        "${repeat_str("{% case 1 %}{% when 1 %}", 250)}x${repeat_str("{% endcase %}", 250)}",
+        "{% liquid\n${repeat_str("if true\n", 250)}echo 'x'\n${repeat_str("endif\n", 250)}%}",
+        "{{ ${repeat_str("(", 250)}'x'${repeat_str(")", 250)} }}",
+        "{{ a${repeat_str("[a", 250)}${repeat_str("]", 250)} }}",
+        "{{ 'x'${repeat_str(" | downcase", 250)} }}",
+        "{% if true${repeat_str(" and true", 250)} %}x{% endif %}",
+    ]
+    for src in deep_templates {
+        let r = try { parse_with(src, p_opts)? }
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert e.message.contains("The maximum parser recursion depth of 200 was exceeded")
+        }
+    }
+
+    // Disallowed parentheses nested deeply still hit max_recursion_depth
+    let deep_disallowed = "{{ ${repeat_str("(", 250)}1${repeat_str(")", 250)} }}"
+    let r_dd = try { parse_with(deep_disallowed, ParserOptions.default())? }
+    assert r_dd is .Err(_)
+    if r_dd is .Err(e) {
+        assert e.message.contains("The maximum parser recursion depth of 200 was exceeded")
+    }
+
+    // Custom max_recursion_depth = 10
+    let p10 = ParserOptions.default()
+    p10.max_recursion_depth = 10u64
+    assert (try { parse_with("{{ 'x'${repeat_str(" | downcase", 10)} }}", p10)? }) is .Ok(_)
+    assert (try { parse_with("{{ 'x'${repeat_str(" | downcase", 11)} }}", p10)? }) is .Err(_)
+}
+test "fluid: parser max_recursion_depth limits" {
+    let r = try { run_fluid_test_3()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 4. ResourceLimitTests
+// ============================================================
+
+priv fn run_fluid_test_4() fails { Error } {
+    // MaxOutputSize on plain text
+    let o1 = TemplateOptions.default()
+    o1.max_output_size = 4u64
+    let r1 = try { render(parse("12345")?, mut TemplateContext.with_options(move o1))? }
+    assert r1 is .Err(_)
+    if r1 is .Err(e) {
+        assert e.message.contains("maximum template output size")
+    }
+
+    // MaxOutputSize on capture
+    let o2 = TemplateOptions.default()
+    o2.max_output_size = 4u64
+    assert (try { render(parse("{% capture v %}12345{% endcapture %}")?, mut TemplateContext.with_options(move o2))? }) is .Err(_)
+
+    // MaxOutputSize on append
+    let o3 = TemplateOptions.default()
+    o3.max_output_size = 7u64
+    assert (try { render(parse("{% assign v = '1234' %}{% assign v = v | append: v %}")?, mut TemplateContext.with_options(move o3))? }) is .Err(_)
+
+    // MaxOutputSize on replace empty pattern
+    let o4 = TemplateOptions.default()
+    o4.max_output_size = 4u64
+    assert (try { render(parse("{{ '' | replace: '', '12345' }}")?, mut TemplateContext.with_options(move o4))? }) is .Err(_)
+
+    // MaxOutputSize on base64_encode
+    let o5 = TemplateOptions.default()
+    o5.max_output_size = 7u64
+    assert (try { render(parse("{{ '1234' | base64_encode }}")?, mut TemplateContext.with_options(move o5))? }) is .Err(_)
+
+    // Exact output within limit is allowed (newline_to_br, encoded, shrinking replace, split, base64_url_safe)
+    let o6 = TemplateOptions.default()
+    o6.max_output_size = 6u64
+    assert render(parse("{{ 'abcdef' | newline_to_br }}")?, mut TemplateContext.with_options(move o6))? == "abcdef"
+
+    let o7 = TemplateOptions.default()
+    o7.max_output_size = 5u64
+    o7.encoder = .Html
+    let ctx7 = TemplateContext.with_options(move o7)
+    ctx7.set_value("value", .Str("&"))
+    assert render(parse("{{ value }}")?, mut ctx7)? == "&amp;"
+
+    let o8 = TemplateOptions.default()
+    o8.max_output_size = 1u64
+    assert render(parse("{{ 'aaaa' | replace: 'aa', '' }}")?, mut TemplateContext.with_options(move o8))? == ""
+
+    let o9 = TemplateOptions.default()
+    o9.max_output_size = 1u64
+    o9.max_collection_size = 4u64
+    assert render(parse("{{ 'aaaa' | split: '' | size }}")?, mut TemplateContext.with_options(move o9))? == "4"
+
+    let o10 = TemplateOptions.default()
+    o10.max_output_size = 2u64
+    assert render(parse("{{ '1' | base64_url_safe_encode }}")?, mut TemplateContext.with_options(move o10))? == "MQ"
+
+    // MaxCollectionSize on ranges, split, array slice, while allowing scalar `first`
+    let oc1 = TemplateOptions.default()
+    oc1.max_collection_size = 4u64
+    assert (try { render(parse("{{ (1..5) | size }}")?, mut TemplateContext.with_options(move oc1))? }) is .Err(_)
+
+    let oc2 = TemplateOptions.default()
+    oc2.max_collection_size = 2u64
+    assert (try { render(parse("{{ 'a,b,c' | split: ',' | size }}")?, mut TemplateContext.with_options(move oc2))? }) is .Err(_)
+
+    let oc3 = TemplateOptions.default()
+    oc3.max_collection_size = 2u64
+    let ctx_c3 = TemplateContext.with_options(move oc3)
+    ctx_c3.set_value("values", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)]))
+    assert (try { render(parse("{{ values | slice: 0, 3 | size }}")?, mut ctx_c3)? }) is .Err(_)
+    assert render(parse("{{ values | first }}")?, mut ctx_c3)? == "1"
+
+    // MaxSteps applies to array filter enumeration
+    let os1 = TemplateOptions.default()
+    os1.max_steps = 2u64
+    let ctx_s1 = TemplateContext.with_options(move os1)
+    ctx_s1.set_value("values", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)]))
+    assert (try { render(parse("{{ values | join: ',' }}")?, mut ctx_s1)? }) is .Err(_)
+
+    // MaxRecursion on recursive include & render
+    let or1 = TemplateOptions.default()
+    or1.max_recursion = 5u64
+    let ctx_r1 = TemplateContext.with_options(move or1)
+    ctx_r1.add_partial("loop.liquid", "{% include 'loop' %}")
+    assert (try { render(parse("{% include 'loop' %}")?, mut ctx_r1)? }) is .Err(_)
+    ctx_r1.add_partial("rloop.liquid", "{% render 'rloop' %}")
+    assert (try { render(parse("{% render 'rloop' %}")?, mut ctx_r1)? }) is .Err(_)
+}
+test "fluid: resource limits (max_output_size, max_collection_size, max_steps, max_recursion)" {
+    let r = try { run_fluid_test_4()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 5. StrictVariableTests & StrictFiltersTests
+// ============================================================
+
+priv fn run_fluid_test_5() fails { Error } {
+    // Missing root variable throws with name
+    let o1 = TemplateOptions.default()
+    o1.strict_variables = true
+    let r1 = try { render(parse("{{ missing }}")?, mut TemplateContext.with_options(move o1))? }
+    assert r1 is .Err(_)
+    if r1 is .Err(e) {
+        assert e.message.contains("missing")
+    }
+
+    // Missing property on existing object throws with property name
+    let o2 = TemplateOptions.default()
+    o2.strict_variables = true
+    let c2 = TemplateContext.with_options(move o2)
+    c2.set_value("event", .Object([Entry { key: "email", value: .Str("test@example.com") }]))
+    let r2 = try { render(parse("{{ event.userId }}")?, mut c2)? }
+    assert r2 is .Err(_)
+    if r2 is .Err(e) {
+        assert e.message.contains("userId")
+    }
+
+    // Nested missing property throws with leaf property name
+    let o3 = TemplateOptions.default()
+    o3.strict_variables = true
+    let c3 = TemplateContext.with_options(move o3)
+    c3.set_value("user", .Object([Entry { key: "profile", value: .Object([Entry { key: "name", value: .Str("John") }]) }]))
+    let r3 = try { render(parse("{{ user.profile.avatar }}")?, mut c3)? }
+    assert r3 is .Err(_)
+    if r3 is .Err(e) {
+        assert e.message.contains("avatar")
+    }
+
+    // Present property with explicit nil value does NOT fail strict_variables
+    let o4 = TemplateOptions.default()
+    o4.strict_variables = true
+    let c4 = TemplateContext.with_options(move o4)
+    c4.set_value("user", .Object([
+        Entry { key: "first", value: .Nil },
+        Entry { key: "last", value: .Str("Doe") },
+    ]))
+    assert render(parse("{{ user.first }} {{ user.last }}")?, mut c4)? == " Doe"
+
+    // Strict filters
+    assert render_default("{{ 'hello' | unknown }}")? == "hello"
+    let of1 = TemplateOptions.default()
+    of1.strict_filters = true
+    assert (try { render(parse("{{ 'hello' | unknown }}")?, mut TemplateContext.with_options(move of1))? }) is .Err(_)
+    let of2 = TemplateOptions.default()
+    of2.strict_filters = true
+    assert render(parse("{{ 'hello' | upcase }}")?, mut TemplateContext.with_options(move of2))? == "HELLO"
+}
+test "fluid: strict variables and strict filters" {
+    let r = try { run_fluid_test_5()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 6. DateDirectiveTests & StrftimeZoneNameTests
+// ============================================================
+
+priv fn format_date_at(year: i32, month: u8, day: u8, hour: u8, min: u8, sec: u8, ms: u32, fmt: str) -> str {
+    let unix_sec = days_from_civil(year, month, day) * 86400i64
+        + (hour.to_u64() * 3600u64 + min.to_u64() * 60u64 + sec.to_u64()).to_i64()
+    let dt = DateTime { unix_sec, nanos: ms * 1000000u32, offset_sec: 0i32, is_utc: true, tz_name: "" }
+    dt.format_strftime(fmt, TimeZone.utc())
+}
+
+priv fn render_tz(src: str, tz_id: str, val: str) -> str fails { Error } {
+    let opts = TemplateOptions.default()
+    opts.time_zone = TimeZone.from_id(tz_id) ?? TimeZone.utc()
+    let ctx = TemplateContext.with_options(move opts)
+    ctx.set_value("x", .Str(val.clone()))
+    render(parse(src)?, mut ctx)?
+}
+
+priv fn run_fluid_test_6() fails { Error } {
+    // Hours, minutes, seconds, flags
+    assert format_date_at(2024, 1, 1, 9, 0, 0, 0, "%-M|%-S|%-H|%-d") == "0|0|9|1"
+    assert format_date_at(2024, 1, 1, 9, 0, 0, 0, "%H|%_H|%-H|%4H") == "09| 9|9|0009"
+    assert format_date_at(2024, 1, 1, 9, 0, 0, 0, "%k|%-k|%_k") == " 9|9| 9"
+    assert format_date_at(2024, 1, 1, 14, 5, 7, 0, "%H|%k|%-H|%-k") == "14|14|14|14"
+
+    // Fractional seconds preserve leading zeros
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%N") == "005000000"
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%3N") == "005"
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%6N") == "005000"
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%9N") == "005000000"
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%12N") == "005000000000"
+    assert format_date_at(2024, 1, 1, 0, 0, 0, 5, "%L") == "005"
+
+    // ISO week and year
+    assert format_date_at(2024, 1, 7, 0, 0, 0, 0, "%V|%G|%g") == "01|2024|24"
+    assert format_date_at(2024, 12, 30, 0, 0, 0, 0, "%V|%G|%g") == "01|2025|25"
+    assert format_date_at(2021, 1, 1, 0, 0, 0, 0, "%V|%G|%g") == "53|2020|20"
+    assert format_date_at(2026, 12, 31, 0, 0, 0, 0, "%V|%G|%g") == "53|2026|26"
+    assert format_date_at(2005, 1, 10, 0, 0, 0, 0, "%V|%G|%g") == "02|2005|05"
+    assert format_date_at(2024, 6, 15, 0, 0, 0, 0, "%V|%G|%g") == "24|2024|24"
+
+    // StrftimeZoneNameTests: local times
+    assert render_tz("{{ x | date: '%Z' }}", "America/New_York", "2026-01-15 12:00:00")? == "EST"
+    assert render_tz("{{ x | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00")? == "EDT"
+    assert render_tz("{{ x | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00 -0400")? == "EDT"
+    assert render_tz("{{ x | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00 EDT")? == "EDT"
+    assert render_tz("{{ x | date: '%Z' }}", "America/New_York", "1784116800")? == "EDT"
+    assert render_tz("{{ x | date: '%Z' }}", "Europe/London", "2026-01-15 12:00:00")? == "GMT"
+    assert render_tz("{{ x | date: '%Z' }}", "Europe/London", "2026-07-15 12:00:00")? == "BST"
+    assert render_tz("{{ x | date: '%Z' }}", "Europe/Dublin", "2026-01-15 12:00:00")? == "GMT"
+    assert render_tz("{{ x | date: '%Z' }}", "Europe/Dublin", "2026-07-15 12:00:00")? == "IST"
+    assert render_tz("{{ x | date: '%Z' }}", "Europe/Paris", "2026-07-15 12:00:00")? == "CEST"
+    assert render_tz("{{ x | date: '%Z' }}", "Asia/Dubai", "2026-07-15 12:00:00")? == "+04"
+    assert render_tz("{{ x | date: '%Z' }}", "Pacific/Chatham", "2026-07-15 12:00:00")? == "+1245"
+    assert render_tz("{{ x | date: '%Z' }}", "Australia/Lord_Howe", "2026-07-15 12:00:00")? == "+1030"
+    assert render_tz("{{ x | date: '%Z' }}", "UTC", "2026-07-15 12:00:00")? == "UTC"
+
+    // Times with another offset have empty %Z
+    assert render_tz("[{{ x | date: '%Z' }}]", "America/New_York", "2026-07-15 12:00:00 +0400")? == "[]"
+    assert render_tz("[{{ x | date: '%Z' }}]", "America/New_York", "2026-07-15 12:00:00 +00:00")? == "[]"
+    assert render_tz("[{{ x | date: '%Z' }}]", "America/New_York", "2026-07-15 12:00:00 GMT")? == "[]"
+    assert render_tz("[{{ x | date: '%Z' }}]", "America/New_York", "2026-01-15 12:00:00 EDT")? == "[]"
+    assert render_tz("[{{ x | date: '%Z' }}]", "Europe/London", "2026-07-15 12:00:00 +0000")? == "[]"
+    assert render_tz("[{{ x | date: '%Z' }}]", "UTC", "2026-07-15 12:00:00 -0400")? == "[]"
+
+    // UTC inputs always named UTC +0000
+    let utc_inputs: Vec<str> = [
+        "2026-07-15T12:00:00Z",
+        "2026-07-15 12:00:00 UTC",
+        "2026-07-15 12:00:00 UT",
+        "2026-07-15 12:00:00 -00:00",
+        "July 15, 2026 12:00 UTC",
+        "Wed, 15 Jul 2026 12:00:00 -0000",
+    ]
+    for u in utc_inputs {
+        assert render_tz("{{ x | date: '%Z %z' }}", "America/New_York", u)? == "UTC +0000"
+    }
+
+    // Flags on %Z
+    assert render_tz("[{{ x | date: '%Z|%^Z|%#Z|%6Z|%-6Z' }}]", "America/New_York", "2026-07-15 12:00:00")? == "[EDT|EDT|edt|   EDT|EDT]"
+
+    // time_zone filter names its timezone
+    assert render_tz("{{ x | time_zone: 'Asia/Tokyo' | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00 UTC")? == "JST"
+    assert render_tz("{{ x | time_zone: 'Europe/Paris' | date: '%Z' }}", "UTC", "2026-07-15 12:00:00")? == "CEST"
+    assert render_tz("{{ x | time_zone: 'UTC' | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00")? == "UTC"
+
+    // Custom fixed timezone shows its offset
+    let oc = TemplateOptions.default()
+    oc.time_zone = TimeZone.fixed(7200i32, "")
+    assert render(parse("{{ '2026-07-15 12:00:00' | date: '%Z' }}")?, mut TemplateContext.with_options(move oc))? == "+02:00"
+}
+test "fluid: date directives, fractional seconds, ISO weeks, and %Z zone names" {
+    let r = try { run_fluid_test_6()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 7. LargeNumberTests
+// ============================================================
+
+priv fn run_fluid_test_7() fails { Error } {
+    // Large integer literals & whitespace control
+    assert render_default("{{ 123456789012345678901234567890 }}|{{ -123456789012345678901234567890 }}")? == "123456789012345678901234567890|-123456789012345678901234567890"
+    assert render_default("[{{99999999999999999999999999999-}} ]|{%- assign x = -99999999999999999999999999999-%} {{ x }}")? == "[99999999999999999999999999999]|-99999999999999999999999999999"
+
+    // Large float scientific notation & json
+    assert render_default("{{ 99999999999999999999999999999.0 }}|{{ -99999999999999999999999999999.0 }}|{% assign x = 79228162514264337593543950336.0 %}{{ x }}")? == "1.0e+29|-1.0e+29|7.922816251426434e+28"
+    assert render_default("{{ 123456789012345678901234567890.123456789 }}|{{ 100000000000000000000000000000000000000000000000000000000000000.0 }}|{{ 0099999999999999999999999999999 }}")? == "1.2345678901234568e+29|1.0e+62|99999999999999999999999999999"
+    assert render_default("{{ 99999999999999999999999999999 | json }}|{{ 99999999999999999999999999999.0 | json }}")? == "\"99999999999999999999999999999\"|1e+29"
+    assert render_default("{{ 9223372036854775807 | json }}|{{ 9223372036854775808 | json }}|{{ -9223372036854775808 | json }}|{{ -9223372036854775809 | json }}")? == "9223372036854775807|\"9223372036854775808\"|-9223372036854775808|\"-9223372036854775809\""
+
+    // Exact BigInt math
+    assert render_default("{{ 99999999999999999999999999999 | times: 1 }}|{{ -99999999999999999999999999999 | abs }}|{{ 99999999999999999999999999999 | minus: 1 }}|{{ 99999999999999999999999999999 | plus: 1 }}")? == "99999999999999999999999999999|99999999999999999999999999999|99999999999999999999999999998|100000000000000000000000000000"
+    assert render_default("{{ 99999999999999999999999999999 | ceil }}|{{ -99999999999999999999999999999 | floor }}|{{ 99999999999999999999999999999 | round }}|{{ 99999999999999999999999999999 | round: 2 }}|{{ 99999999999999999999999999999 | round: -2 }}|{{ -99999999999999999999999999949 | round: -2 }}|{{ 99999999999999999999999999999 | round: -40 }}")? == "99999999999999999999999999999|-99999999999999999999999999999|99999999999999999999999999999|99999999999999999999999999999|100000000000000000000000000000|-99999999999999999999999999900|0"
+    assert render_default("{{ 99999999999999999999999999999 | divided_by: 7 }}|{{ -99999999999999999999999999999 | divided_by: 7 }}|{{ 7 | divided_by: 99999999999999999999999999999 }}|{{ 99999999999999999999999999999 | modulo: 7 }}|{{ -7 | modulo: 99999999999999999999999999999 }}")? == "14285714285714285714285714285|-14285714285714285714285714286|0|4|99999999999999999999999999992"
+    assert render_default("{{ 100000000000000000000000000000.0 | ceil }}|{{ 100000000000000000000000000000.0 | round }}|{{ 100000000000000000000000000000.0 | round: 1 }}|{{ 100000000000000000000000000000.0 | round: -29 }}")? == "99999999999999991433150857216|99999999999999991433150857216|1.0e+29|100000000000000000000000000000"
+    assert render_default("{{ 99999999999999999999999999999 | size }}|{{ -99999999999999999999999999999 | size }}|{{ 18446744073709551615 | size }}|{{ 18446744073709551616 | size }}|{{ 79228162514264337593543950335 | size }}|{{ 100000000000000000000000000000.0 | size }}")? == "13|13|8|9|12|0"
+
+    // Infinity and NaN reporting
+    let inf = "${repeat_str("9", 400)}.0"
+    assert render_default("{{ $inf }}|{{ $inf | times: -1 }}|{{ $inf | plus: 1 }}")? == "Infinity|-Infinity|Infinity"
+    assert (try { render_default("{{ $inf | ceil }}")? }) is .Err(_)
+    assert (try { render_default("{{ $inf | minus: $inf }}")? }) is .Err(_)
+
+    // Exact BigInt vs Float comparisons and string comparison errors
+    assert render_default("{% if 99999999999999999999999999999 > 1 %}a{% endif %}{% if 1 < 99999999999999999999999999999 %}b{% endif %}{% if -99999999999999999999999999999 < 1 %}c{% endif %}{% if 1.5 <= 99999999999999999999999999999.0 %}d{% endif %}")? == "abcd"
+    assert render_default("{% if 99999999999999999999999999999 == 99999999999999999999999999999 %}a{% endif %}{% if 99999999999999999999999999999 == 99999999999999999999999999999.0 %}b{% endif %}")? == "a"
+    assert (try { render_default("{% if 99999999999999999999999999999 > '1' %}{% endif %}")? }) is .Err(_)
+    assert (try { render_default("{% if '1' < 99999999999999999999999999999.0 %}{% endif %}")? }) is .Err(_)
+
+    // Truncate huge negative lengths & saturated integer strings
+    assert render_default("[{{ 'abcdef' | truncate: -2147483648 }}]|[{{ 'abcdef' | truncate: -9223372036854775808 }}]|[{{ 'abcdef' | truncate: -5 }}]")? == "[...]|[...]|[...]"
+    assert render_default("[{{ 'abcdef' | truncate: -2147483648, '' }}]|[{{ 'abcdef' | truncate: '-99999999999999999999999999999' }}]|[{{ 'abcdef' | truncate: 2, '' }}]")? == "[]|[...]|[ab]"
+
+    let ctx_s = TemplateContext.new()
+    ctx_s.set_value("s", .Str("Hello World"))
+    ctx_s.set_value("items", .Array([.Int(1), .Int(2), .Int(3)]))
+    assert render(parse("[{{ s | slice: '2147483648' }}]|[{{ s | slice: 1, '2147483648' }}]|[{{ items | slice: 0, '2147483648' | join }}]|[{{ s | slice: '-99999999999999999999999999999999' }}]")?, mut ctx_s)? == "[]|[ello World]|[1 2 3]|[]"
+    assert render(parse("[{{ s | slice: 99999999999999999999999999999 }}]|[{{ s | slice: 0, 99999999999999999999999999999 }}]|[{{ s | truncate: '99999999999999999999999999999' }}]")?, mut ctx_s)? == "[]|[Hello World]|[Hello World]"
+
+    // Long range bounds & range errors
+    assert render_default("{{ (2147483648..2147483650) | join: ',' }}|{% for i in (2147483647..2147483648) %}{{ i }},{% endfor %}|{{ (2147483648..2) }}")? == "2147483648,2147483649,2147483650|2147483647,2147483648,|2147483648..2"
+    assert render_default("{% assign b = 3000000000 %}{% for i in (b..b) %}{{ i }}{{ forloop.name }}{% endfor %}|{% assign r = (b..3000000001) %}{{ r.first }}-{{ r.last }}-{{ r.size }}|{{ (-2147483649..-2147483648) | join: ',' }}")? == "3000000000i-(b..b)|3000000000-3000000001-2|-2147483649,-2147483648"
+    assert render_default("{{ (9223372036854775806..9223372036854775807) | join: ',' }}|{% if (3000000000..3000000001) contains 3000000001 %}T{% endif %}")? == "9223372036854775806,9223372036854775807|T"
+    assert (try { render_default("{% for i in (1..99999999999999999999) %}{% endfor %}")? }) is .Err(_)
+    assert (try { render_default("{% assign r = (1 .. -99999999999999999999999999999.5) %}")? }) is .Err(_)
+    assert (try { render_default("{% assign r = (-99999999999..1) %}")? }) is .Err(_)
+    assert (try { render_default("{% for i in (-2000000000..2000000000) %}{% endfor %}")? }) is .Err(_)
+}
+test "fluid: large numbers, BigInt math, comparisons, json, ranges, saturation" {
+    let r = try { run_fluid_test_7()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 8. Round, Modulo, Escape, Split, TruncateWords, NegativeLoopOffset, TableRow, IfChanged, OptionalComments
+// ============================================================
+
+priv fn run_fluid_test_8() fails { Error } {
+    // RoundFilterTests
+    assert render_default("{{ 0.5 | round }}|{{ 2.5 | round }}|{{ -2.5 | round }}|{{ 1.125 | round: 2 }}|{{ 25 | round: -1 }}|{{ -25 | round: -1 }}")? == "1|3|-3|1.13|30|-30"
+    assert render_default("{{ 2 | round: 30 }}|{{ 2.5 | round: '29' }}|{{ 1.5 | round: 2147483648 }}|{{ 25 | round: -30 }}|{{ 25 | round: -2147483649 }}")? == "2|2.5|1.5|0|0"
+
+    // ModuloFilterTests
+    assert render_default("{{ -7 | modulo: 3 }}|{{ 7 | modulo: -3 }}|{{ -7.5 | modulo: 2 }}|{{ 7.5 | modulo: -2 }}|{{ -10.1 | modulo: 7.0 }}|{{ -1 | modulo: 2.0 }}|{{ -4 | modulo: 2.0 }}")? == "2|-2|0.5|-0.5|3.9|1.0|0.0"
+
+    // EscapeFilterTests
+    assert render_default("{{ 'café' | escape }}")? == "café"
+    assert render_default("{{ '😀 <' | escape }}")? == "😀 &lt;"
+    assert render_default("{{ \"<b>it's & co</b>\" | escape }}")? == "&lt;b&gt;it&#39;s &amp; co&lt;/b&gt;"
+    assert render_default("{{ '&copy; &nbsp; &hellip; &#233;' | escape_once }}")? == "&copy; &nbsp; &hellip; &#233;"
+    assert render_default("{{ '&#x27; &foo; & &1; &#;' | escape_once }}")? == "&amp;#x27; &foo; &amp; &amp;1; &amp;#;"
+    assert render_default("{{ '&amp' | escape_once }}")? == "&amp;amp"
+
+    // SplitFilterTests
+    assert render_default("{{ 'a,b,' | split: ',' | size }}|{{ 'a,b,,,' | split: ',' | join: '|' }}|{{ ',,' | split: ',' | size }}|{{ ',a' | split: ',' | join: '|' }}|{{ 'a,,b' | split: ',' | join: '|' }}")? == "2|a|b|0||a|a||b"
+
+    // TruncateWordsFilterTests
+    assert render_default("{{ 'one two three' | truncatewords: 3 }}")? == "one two three"
+    assert render_default("{{ 'one two three ' | truncatewords: 3 }}")? == "one two three..."
+    assert render_default("{{ 'one' | truncatewords: 0 }}")? == "one"
+    assert render_default("[{{ '  one   two ' | truncatewords: 5 }}]")? == "[  one   two ]"
+    assert render_default("{{ 'one two' | truncatewords: 0 }}")? == "one..."
+
+    // NegativeLoopOffsetTests
+    let ctx_n = TemplateContext.new()
+    ctx_n.set_value("items", .Array([.Int(1), .Int(2), .Int(3)]))
+    assert render(parse("{% for i in items offset: -1 %}{{ i }}{% endfor %}")?, mut ctx_n)? == "123"
+    assert render(parse("{% for i in items offset: -1 limit: 2 %}{{ i }}{% endfor %}")?, mut ctx_n)? == "1"
+    assert render(parse("{% for i in items offset: -2 limit: 2 %}{{ i }}{% else %}none{% endfor %}")?, mut ctx_n)? == "none"
+    assert render(parse("{% for i in items offset: -1 limit: 2 %}{{ i }}{% endfor %}|{% for i in items offset: continue %}{{ i }}{% endfor %}")?, mut ctx_n)? == "1|123"
+    assert render(parse("{% for i in items offset: -1 %}{{ i }}{% endfor %}|{% for i in items offset: continue %}{{ i }}{% endfor %}")?, mut ctx_n)? == "123|3"
+    assert render(parse("{% tablerow i in items offset: -1 limit: 2 %}{{ i }}{% endtablerow %}")?, mut ctx_n)? == "<tr class=\"row1\">\n<td class=\"col1\">1</td></tr>\n"
+    assert render(parse("{% tablerow i in items offset: -2 limit: 2 %}{{ i }}{% endtablerow %}")?, mut ctx_n)? == "<tr class=\"row1\">\n</tr>\n"
+
+    // TableRowStatementTests
+    assert render_default("{% tablerow i in (1..4) cols:2 %}{{ tablerowloop.row }}:{{ tablerowloop.col_first }}:{{ tablerowloop.col_last }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">1:true:false</td><td class=\"col2\">1:false:true</td></tr>\n<tr class=\"row2\"><td class=\"col1\">2:true:false</td><td class=\"col2\">2:false:true</td></tr>\n"
+    assert render_default("{% tablerow t in (1..3) cols: '2abc' %}{{ t }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">1</td><td class=\"col2\">2</td></tr>\n<tr class=\"row2\"><td class=\"col1\">3</td></tr>\n"
+    assert render_default("{% tablerow t in (1..3) offset: 'x' limit: ' 1_0' %}{{ t }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">1</td><td class=\"col2\">2</td><td class=\"col3\">3</td></tr>\n"
+    assert render_default("{% tablerow i in \"c\" limit: 0 %}[{{ i }}]{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">[c]</td></tr>\n"
+    assert render_default("[{% tablerow t in nil %}{{ t }}{% endtablerow %}][{% tablerow t in false %}{{ t }}{% endtablerow %}][{% tablerow t in blank %}{{ t }}{% endtablerow %}]")? == "[][][<tr class=\"row1\">\n</tr>\n]"
+    assert render_default("{% tablerow i in (1..2) cols: 0 %}{{ tablerowloop.col_last }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">false</td><td class=\"col2\">false</td></tr>\n"
+    assert render_default("{% tablerow t in (1..2) %}{{ tablerowloop['col'] }}{% assign k = 'col_last' %}{{ tablerowloop[k] }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">1false</td><td class=\"col2\">2true</td></tr>\n"
+    assert (try { render_default("{% tablerow t in (1..3) cols: true %}{{ t }}{% endtablerow %}")? }) is .Err(_)
+
+    // IfChangedStatementTests
+    assert render_default("{% assign list = '1,3,2,1,3,1,2' | split: ',' | sort %}{% for item in list -%}{%- ifchanged %} {{ item }}{% endifchanged -%}{%- endfor %}")? == " 1 2 3"
+    assert render_default("X{%- ifchanged -%}Y{%- endifchanged -%}Z")? == "XYZ"
+
+    // OptionalCommentsTests
+    assert render_default("{%- case 'a' -%}{%- comment -%}between{%- endcomment -%}{%- when 'a' -%}Matched A{%- endcase -%}")? == "Matched A"
+    assert render_default("{%- case 'b' -%}{%- when 'a' -%}A{%- comment -%}mid{%- endcomment -%}{%- when 'b' -%}B{%- endcase -%}")? == "B"
+    assert (try { parse("{%- case 'a' -%}{%- assign x = 5 -%}{%- when 'a' -%}A{%- endcase -%}")? }) is .Err(_)
+}
+test "fluid: filters and tags parity (round, modulo, escape, split, truncatewords, negative offsets, tablerow, ifchanged, case comments)" {
+    let r = try { run_fluid_test_8()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 9. StatementLocationTests, TemplateOptions, Custom Filters, and Host Service Layer
+// ============================================================
+
+priv fn custom_shout_filter(input: Value, args: [FilterArgValue]) -> Result<Value, Error> {
+    let suffix = if !args.is_empty() { args[0].value.to_liquid_str() } else { "!" }
+    .Ok(.Str("${std.text.upper(input.to_liquid_str())}$suffix"))
+}
+
+priv layer TestHost: Host {
+    fn has_resolver() -> bool { true }
+    fn has_custom_filters() -> bool { true }
+    fn has_hooks() -> bool { true }
+    fn has_encoder() -> bool { false }
+
+    fn resolve_var(root: str, props: [str]) -> Option<Value> {
+        if root == "host_site" && props.len() == 1 && props[0] == "title" {
+            return .Some(.Str("Douze Site"))
+        }
+        .None
+    }
+
+    fn apply_var_filter(name: str, root: str, props: [str], _args: [FilterArgValue]) -> Option<Value> fails { Error } {
+        if name == "fast_count" && root == "host_site" && props.is_empty() {
+            return .Some(.Int(42i64))
+        }
+        .None
+    }
+
+    fn apply_filter(name: str, input: Value, _args: [FilterArgValue]) -> Option<Value> fails { Error } {
+        if name == "wrap_brackets" {
+            return .Some(.Str("[${input.to_liquid_str()}]"))
+        }
+        .None
+    }
+
+    fn load_template(name: str) -> Option<LoadedPartial> fails { Error } {
+        if name == "banner" {
+            return .Some(.PlainText("STATIC BANNER"))
+        }
+        if name == "greet" {
+            return .Some(.Source("Hi {{ who }}!"))
+        }
+        .None
+    }
+
+    fn on_assign(_name: str, move value: Value) -> Value fails { Error } {
+        move value
+    }
+
+    fn on_capture(_name: str, move value: str) -> str fails { Error } {
+        move value
+    }
+
+    fn on_undefined(name: str) -> Option<Value> fails { Error } {
+        .Some(.Str("[$name not found]"))
+    }
+
+    fn encode_output(_text: str, mut _out: std.text.Builder) -> bool { false }
+    fn now_unix_sec() -> Option<i64> { .Some(1704067200i64) } // 2024-01-01 00:00:00 UTC
+    fn resolve_time_zone(_id: str) -> Option<TimeZone> { .None }
+}
+
+priv fn run_fluid_test_9() fails { Error } {
+    // TrackStatementLocations preserves original text spans even with whitespace trimming
+    let p_loc = ParserOptions.default()
+    p_loc.track_statement_locations = true
+    let src_loc = " \n {{- 2 -}} \n "
+    let tmpl_loc = parse_with(src_loc, p_loc)?
+    assert render(tmpl_loc, mut TemplateContext.new())? == "2"
+    assert tmpl_loc.locations.len() == 3
+    assert tmpl_loc.locations[0].offset == 0 && tmpl_loc.locations[0].length == 3
+    assert tmpl_loc.locations[1].offset == 3 && tmpl_loc.locations[1].length == 9
+    assert tmpl_loc.locations[2].offset == 12 && tmpl_loc.locations[2].length == 3
+    // Re-rendering stays identical
+    assert render(tmpl_loc, mut TemplateContext.new())? == "2"
+
+    // Global values visible across isolated {% render %}
+    let og = TemplateOptions.default()
+    og.set_global("site_name", .Str("LiquidBlood"))
+    let ctx_g = TemplateContext.with_options(move og)
+    ctx_g.set_value("local_only", .Str("secret"))
+    ctx_g.add_partial("card.liquid", "{{ site_name }}:{{ local_only }}")
+    assert render(parse("{% render 'card' %}")?, mut ctx_g)? == "LiquidBlood:"
+
+    // Case-insensitive keys
+    let oci = TemplateOptions.default()
+    oci.case_insensitive_keys = true
+    let ctx_ci = TemplateContext.with_options(move oci)
+    ctx_ci.set_value("User", .Object([Entry { key: "FirstName", value: .Str("Ada") }]))
+    assert render(parse("{{ user.firstname }}")?, mut ctx_ci)? == "Ada"
+
+    // Encoders + | raw bypass
+    let oh = TemplateOptions.default()
+    oh.encoder = .Html
+    let ctx_h = TemplateContext.with_options(move oh)
+    ctx_h.set_value("html", .Str("<b>hi & 'yo'</b>"))
+    assert render(parse("{{ html }}|{{ html | raw }}")?, mut ctx_h)? == "&lt;b&gt;hi &amp; &#x27;yo&#x27;&lt;/b&gt;|<b>hi & 'yo'</b>"
+
+    // Context custom filter
+    let ctx_cf = TemplateContext.new()
+    ctx_cf.add_filter("shout", custom_shout_filter)
+    assert render(parse("{{ 'hello' | shout: '!!!' }}")?, mut ctx_cf)? == "HELLO!!!"
+
+    // Host service layer integration (resolver, var_filter, custom filter, loader, on_undefined, now_unix_sec)
+    provide { TestHost } {
+        let ctx_host = TemplateContext.new()
+        let tmpl_host = parse("{{ host_site.title }}|{{ host_site | fast_count }}|{{ 'ok' | wrap_brackets }}|{% include 'banner' %}|{% render 'greet', who: 'World' %}|{{ missing_var }}|{{ 'now' | date: '%Y-%m-%d' }}")?
+        let got = render_with_host(tmpl_host, mut ctx_host)?
+        assert got == "Douze Site|42|[ok]|STATIC BANNER|Hi World!|[missing_var not found]|2024-01-01"
+    }
+}
+test "fluid: statement locations, TemplateOptions, custom filters, and Host layer" {
+    let r = try { run_fluid_test_9()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}

@@ -1,0 +1,34 @@
+namespace liquid
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Render a parsed `Template` with a `TemplateContext` using the default zero-overhead `Host` layer.
+pub fn render(tmpl: Template, mut ctx: TemplateContext) -> str fails { Error } {
+    provide { Host.Default } {
+        render_with_host(tmpl, mut ctx)?
+    }
+}
+
+/// Render a parsed `Template` directly into an existing `std.text.Builder` using the default `Host` layer.
+pub fn render_into(tmpl: Template, mut ctx: TemplateContext, mut out: std.text.Builder) fails { Error } {
+    provide { Host.Default } {
+        render_into_with_host(tmpl, mut ctx, mut out)?
+    }
+}
+
+/// Convenience helper: parse and render a Liquid template string with a `Value.Object` data model.
+pub fn render_str(src: str, move data: Value) -> str fails { Error } {
+    let tmpl = parse(src)?
+    let ctx = TemplateContext.new()
+    ctx.set_data_object(move data)
+    render(tmpl, mut ctx)?
+}
+
+/// Convenience helper: parse and render a Liquid template string with `ParserOptions` and `TemplateContext`.
+pub fn parse_and_render(src: str, parser_opts: ParserOptions, mut ctx: TemplateContext) -> str fails { Error } {
+    let tmpl = parse_with(src, parser_opts)?
+    render(tmpl, mut ctx)?
+}

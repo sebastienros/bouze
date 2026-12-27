@@ -1,0 +1,329 @@
+namespace liquid
+
+/// Whitespace trimming flags matching Fluid's `TrimmingFlags`.
+@derive(Copy, Eq, Show)
+pub struct TrimmingFlags {
+    pub bits: u8,
+}
+
+pub const TRIM_NONE: u8 = 0u8
+pub const TRIM_TAG_LEFT: u8 = 1u8
+pub const TRIM_TAG_RIGHT: u8 = 2u8
+pub const TRIM_OUTPUT_LEFT: u8 = 4u8
+pub const TRIM_OUTPUT_RIGHT: u8 = 8u8
+
+pub fn TrimmingFlags.none() -> TrimmingFlags { TrimmingFlags { bits: 0u8 } }
+pub fn TrimmingFlags.tag_left() -> TrimmingFlags { TrimmingFlags { bits: TRIM_TAG_LEFT } }
+pub fn TrimmingFlags.tag_right() -> TrimmingFlags { TrimmingFlags { bits: TRIM_TAG_RIGHT } }
+pub fn TrimmingFlags.output_left() -> TrimmingFlags { TrimmingFlags { bits: TRIM_OUTPUT_LEFT } }
+pub fn TrimmingFlags.output_right() -> TrimmingFlags { TrimmingFlags { bits: TRIM_OUTPUT_RIGHT } }
+pub fn TrimmingFlags.all() -> TrimmingFlags { TrimmingFlags { bits: 15u8 } }
+
+pub fn TrimmingFlags.with(f: TrimmingFlags, mask: u8) -> TrimmingFlags {
+    TrimmingFlags { bits: f.bits | mask }
+}
+
+pub fn TrimmingFlags.has(f: TrimmingFlags, mask: u8) -> bool {
+    (f.bits & mask) != 0u8
+}
+
+/// Parser options matching Fluid's `FluidParserOptions`.
+@derive(Copy, Eq, Show)
+pub struct ParserOptions {
+    pub allow_liquid_tag: bool = true,
+    pub allow_parentheses: bool = false,
+    pub allow_trailing_question_mark: bool = false,
+    pub allow_string_escape_sequences: bool = false,
+    pub allow_functions: bool = false,
+    /// Maximum nesting depth for blocks, expressions, filters, and boolean chains (default 200; 0 = unlimited).
+    pub max_recursion_depth: u64 = 200u64,
+    /// Record source byte offsets and lengths on AST statements.
+    pub track_statement_locations: bool = false,
+    /// Default trimming flags applied to tags/outputs without `-`.
+    pub trimming: TrimmingFlags = TrimmingFlags { bits: 0u8 },
+    /// Whether whitespace trimming is greedy (true = trim across newlines, false = trim on same line).
+    pub greedy: bool = true,
+}
+
+pub fn ParserOptions.default() -> ParserOptions {
+    ParserOptions {
+        allow_liquid_tag: true,
+        allow_parentheses: false,
+        allow_trailing_question_mark: false,
+        allow_string_escape_sequences: false,
+        allow_functions: false,
+        max_recursion_depth: 200u64,
+        track_statement_locations: false,
+        trimming: TrimmingFlags.none(),
+        greedy: true,
+    }
+}
+
+/// Fluid's default parser options (`AllowLiquidTag = false` unless opted in).
+pub fn ParserOptions.fluid_default() -> ParserOptions {
+    ParserOptions {
+        allow_liquid_tag: false,
+        allow_parentheses: false,
+        allow_trailing_question_mark: false,
+        allow_string_escape_sequences: false,
+        allow_functions: false,
+        max_recursion_depth: 200u64,
+        track_statement_locations: false,
+        trimming: TrimmingFlags.none(),
+        greedy: true,
+    }
+}
+
+/// Options matching Fluid's `GoldenLiquidTests.CreateParser()`.
+pub fn ParserOptions.golden() -> ParserOptions {
+    ParserOptions {
+        allow_liquid_tag: true,
+        allow_parentheses: false,
+        allow_trailing_question_mark: true,
+        allow_string_escape_sequences: false,
+        allow_functions: false,
+        max_recursion_depth: 200u64,
+        track_statement_locations: false,
+        trimming: TrimmingFlags.none(),
+        greedy: true,
+    }
+}
+
+/// Runtime template options matching Fluid's `TemplateOptions`.
+pub struct TemplateOptions {
+    pub strict_variables: bool = false,
+    pub strict_filters: bool = false,
+    /// Maximum number of evaluation steps (0 = unlimited).
+    pub max_steps: u64 = 0u64,
+    /// Maximum output byte/char length (0 = unlimited).
+    pub max_output_size: u64 = 0u64,
+    /// Maximum collection size materialized by filters/ranges (0 = unlimited).
+    pub max_collection_size: u64 = 0u64,
+    /// Maximum include/render recursion depth (default 100; 0 = unlimited).
+    pub max_recursion: u64 = 100u64,
+    /// Default file extension appended when loading partials (default `".liquid"`).
+    pub default_file_extension: str = ".liquid",
+    /// Trimming flags used when parsing partials via `include`/`render`.
+    pub trimming: TrimmingFlags = TrimmingFlags { bits: 0u8 },
+    /// Whether whitespace trimming is greedy.
+    pub greedy: bool = true,
+    /// Initial output buffer capacity hint (bytes, default 16KB).
+    pub output_buffer_size: u64 = 16384u64,
+    /// Default output encoder (`.None` for standard Liquid; `.Html`/`.Xml`/`.Json` for encoded output).
+    pub encoder: EncoderKind = .None,
+    /// Timezone used for `date` filter parsing & formatting.
+    pub time_zone: TimeZone = TimeZone { name: "UTC", kind: .Utc, fixed_offset_sec: 0i32, std_abbrev: "UTC", dst_abbrev: "UTC" },
+    /// Fixed Unix epoch seconds for `"now"` / `"today"` (defaults to 0 when unset unless `Host.now_unix_sec()` overrides).
+    pub now_unix_sec: i64 = 0i64,
+    /// When true, object key lookups compare ASCII case-insensitively (like Fluid's `OrdinalIgnoreCase`).
+    pub case_insensitive_keys: bool = false,
+    /// Global variables available across all templates, including isolated `{% render %}` partials.
+    pub global_values: Vec<Entry> = [],
+    /// Parser options used when parsing included/rendered partial templates.
+    pub parser_options: ParserOptions = ParserOptions {
+        allow_liquid_tag: true,
+        allow_parentheses: false,
+        allow_trailing_question_mark: false,
+        allow_string_escape_sequences: false,
+        allow_functions: false,
+        max_recursion_depth: 200u64,
+        track_statement_locations: false,
+        trimming: TrimmingFlags { bits: 0u8 },
+        greedy: true,
+    },
+}
+
+pub fn TemplateOptions.default() -> TemplateOptions {
+    TemplateOptions {
+        strict_variables: false,
+        strict_filters: false,
+        max_steps: 0u64,
+        max_output_size: 0u64,
+        max_collection_size: 0u64,
+        max_recursion: 100u64,
+        default_file_extension: ".liquid",
+        trimming: TrimmingFlags.none(),
+        greedy: true,
+        output_buffer_size: 16384u64,
+        encoder: .None,
+        time_zone: TimeZone.utc(),
+        now_unix_sec: 0i64,
+        case_insensitive_keys: false,
+        global_values: [],
+        parser_options: ParserOptions.default(),
+    }
+}
+
+pub fn TemplateOptions.set_global(mut options: TemplateOptions, name: str, move value: Value) {
+    for i in 0..options.global_values.len() {
+        if options.global_values[i].key == name {
+            options.global_values[i].value = move value
+            return
+        }
+    }
+    options.global_values.push(Entry { key: name.clone(), value: move value })
+}
+
+/// Evaluated filter argument (positional when `name` is empty, named otherwise).
+pub struct FilterArgValue {
+    pub name: str,
+    pub value: Value,
+}
+
+/// Result returned by `Host.load_template` for `{% include %}` and `{% render %}`.
+pub enum LoadedPartial {
+    /// Plain text with no Liquid syntax — written straight to output with zero parsing!
+    PlainText(str),
+    /// Raw Liquid source to be parsed (and cached in `TemplateContext`).
+    Source(str),
+    /// Already-parsed immutable `Template` AST.
+    Parsed(Template),
+}
+
+/// Zero-overhead extension service for embedding `liquid` in hosts like `bouze`.
+/// Default layer `Host.Default` compiles away via `@inline(always)` with zero runtime cost.
+/// Marked `shareable` so hosts can render templates concurrently across `std.tasks.par_for_chunks_mut` / `fork`.
+pub shareable service Host default Host.Default {
+    fn has_resolver() -> bool;
+    fn has_custom_filters() -> bool;
+    fn has_hooks() -> bool;
+    fn has_encoder() -> bool;
+    /// Zero-copy borrowed variable/property-path lookup from host scopes (e.g. `bouze`'s `ScopeSet`).
+    fn resolve_var(root: str, props: [str]) -> Option<Value> from {};
+    /// Optional host fast-path for a filter applied directly to a variable path (e.g. `collections.post | previous_item`).
+    fn apply_var_filter(name: str, root: str, props: [str], args: [FilterArgValue]) -> Option<Value> from {} fails { Error };
+    /// Host custom filter dispatch (also allows overriding built-in filters).
+    fn apply_filter(name: str, input: Value, args: [FilterArgValue]) -> Option<Value> from {} fails { Error };
+    /// Host partial template loader (supports pre-parsed AST caches & plain-text fast path).
+    fn load_template(name: str) -> Option<LoadedPartial> from {} fails { Error };
+    /// Hook called on `{% assign %}` (matching Fluid's `Assigned` delegate).
+    fn on_assign(name: str, move value: Value) -> Value from {} fails { Error };
+    /// Hook called on `{% capture %}` (matching Fluid's `Captured` delegate).
+    fn on_capture(name: str, move value: str) -> str from {} fails { Error };
+    /// Hook called when an undefined variable is accessed in non-strict mode (matching Fluid's `Undefined` delegate).
+    fn on_undefined(name: str) -> Option<Value> from {} fails { Error };
+    /// Custom output encoder hook; return `true` if handled, `false` to fall back to `options.encoder`.
+    fn encode_output(text: str, mut out: std.text.Builder) -> bool;
+    /// Custom `now` provider returning Unix epoch seconds.
+    fn now_unix_sec() -> Option<i64>;
+    /// Custom timezone resolver for `time_zone` filter.
+    fn resolve_time_zone(id: str) -> Option<TimeZone> from {};
+}
+
+/// Zero-cost default `Host` layer.
+pub layer Host.Default: Host {
+    @inline(always) fn has_resolver() -> bool { false }
+    @inline(always) fn has_custom_filters() -> bool { false }
+    @inline(always) fn has_hooks() -> bool { false }
+    @inline(always) fn has_encoder() -> bool { false }
+    @inline(always) fn resolve_var(_root: str, _props: [str]) -> Option<Value> { .None }
+    @inline(always) fn apply_var_filter(_name: str, _root: str, _props: [str], _args: [FilterArgValue]) -> Option<Value> fails { Error } { .None }
+    @inline(always) fn apply_filter(_name: str, _input: Value, _args: [FilterArgValue]) -> Option<Value> fails { Error } { .None }
+    @inline(always) fn load_template(_name: str) -> Option<LoadedPartial> fails { Error } { .None }
+    @inline(always) fn on_assign(_name: str, move value: Value) -> Value fails { Error } { move value }
+    @inline(always) fn on_capture(_name: str, move value: str) -> str fails { Error } { move value }
+    @inline(always) fn on_undefined(_name: str) -> Option<Value> fails { Error } { .None }
+    @inline(always) fn encode_output(_text: str, mut _out: std.text.Builder) -> bool { false }
+    @inline(always) fn now_unix_sec() -> Option<i64> { .None }
+    @inline(always) fn resolve_time_zone(_id: str) -> Option<TimeZone> { .None }
+}
+
+/// Function-pointer custom filter entry registered on `TemplateContext`.
+pub struct CustomFilterEntry {
+    pub name: str,
+    pub func: fn(Value, [FilterArgValue]) -> Result<Value, Error>,
+}
+
+/// Per-render context holding template variables, in-memory partials + parsed partial cache,
+/// options, and captured values.
+pub struct TemplateContext {
+    pub options: TemplateOptions,
+    /// Root template variables (model/data).
+    pub data: Vec<Entry>,
+    /// In-memory partial templates (e.g. `"snippet.liquid" -> "..."`).
+    pub partials: Map<str, str>,
+    /// Cache of parsed partial templates (keyed by resolved partial path).
+    pub parsed_partials: Map<str, Template>,
+    /// Values captured by `{% capture %}` tags during rendering (convenient for hosts like `bouze`).
+    pub captured: Vec<Entry>,
+    /// Optional function-pointer custom filters registered directly on the context.
+    pub custom_filters: Vec<CustomFilterEntry>,
+}
+
+pub fn TemplateContext.new() -> TemplateContext {
+    TemplateContext {
+        options: TemplateOptions.default(),
+        data: [],
+        partials: Map.new(),
+        parsed_partials: Map.new(),
+        captured: [],
+        custom_filters: [],
+    }
+}
+
+pub fn TemplateContext.with_options(move options: TemplateOptions) -> TemplateContext {
+    TemplateContext {
+        options: move options,
+        data: [],
+        partials: Map.new(),
+        parsed_partials: Map.new(),
+        captured: [],
+        custom_filters: [],
+    }
+}
+
+pub fn TemplateContext.set_value(mut ctx: TemplateContext, name: str, move value: Value) {
+    for i in 0..ctx.data.len() {
+        if ctx.data[i].key == name {
+            ctx.data[i].value = move value
+            return
+        }
+    }
+    ctx.data.push(Entry { key: name.clone(), value: move value })
+}
+
+pub fn TemplateContext.set_data_object(mut ctx: TemplateContext, move obj: Value) {
+    match move obj {
+        .Object(entries) => {
+            for e in move entries {
+                ctx.set_value(e.key, move e.value)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn TemplateContext.get_value(ctx: TemplateContext, name: str) -> Option<Value> {
+    if !ctx.options.case_insensitive_keys {
+        for e in ctx.data {
+            if e.key == name {
+                return .Some(e.value.clone())
+            }
+        }
+    } else {
+        for e in ctx.data {
+            if std.text.eq_ignore_ascii_case(e.key, name) {
+                return .Some(e.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn TemplateContext.add_partial(mut ctx: TemplateContext, name: str, source: str) {
+    ctx.partials.insert(name.clone(), source.clone())
+}
+
+pub fn TemplateContext.add_filter(
+    mut ctx: TemplateContext,
+    name: str,
+    f: fn(Value, [FilterArgValue]) -> Result<Value, Error>,
+) {
+    for i in 0..ctx.custom_filters.len() {
+        if ctx.custom_filters[i].name == name {
+            ctx.custom_filters[i].func = f
+            return
+        }
+    }
+    ctx.custom_filters.push(CustomFilterEntry { name: name.clone(), func: f })
+}

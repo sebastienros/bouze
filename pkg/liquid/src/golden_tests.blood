@@ -1,0 +1,222 @@
+namespace liquid
+
+priv fn to_golden_id(name: str) -> str {
+    let out = std.text.Builder.new()
+    out.reserve(name.len())
+    let raw: [u8] = name
+    let prev_sep = true
+    let prev_lower = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_sep = false
+            prev_lower = b >= 'a' && b <= 'z'
+        } else if b >= 'A' && b <= 'Z' {
+            if !prev_sep && prev_lower {
+                out.push_byte('_')
+            }
+            out.push_byte(b + 32u8)
+            prev_sep = false
+            prev_lower = false
+        } else {
+            if !prev_sep {
+                out.push_byte('_')
+                prev_sep = true
+            }
+            prev_lower = false
+        }
+    }
+    let res = out.finish()
+    if res.ends_with("_") {
+        res[0..res.len() - 1].clone()
+    } else {
+        move res
+    }
+}
+
+/// Skip policy matching `sebastienros/fluid`'s `Fluid.Tests/GoldendLiquidTests.cs` exactly.
+priv fn golden_skip_reason(id: str, tags: Vec<str>) -> Option<str> {
+    for tag in tags {
+        if tag == "strict2" {
+            return .Some("Fluid uses lenient parsing mode; strict2 mode not implemented")
+        }
+    }
+    match id {
+        "filters_base64_url_safe_encode_from_string" => .Some("Shopify PR #1921 / Fluid omits '=' padding")
+        "filters_base64_url_safe_encode_not_a_string" => .Some("Shopify PR #1921 / Fluid omits '=' padding")
+        "filters_date_missing_argument" => .Some("Shopify / Fluid renders date with default format")
+        "tags_inline_comment_enforce_leading_hash" => .Some("Shopify lax parsing / Fluid accepts multi-line inline comments")
+        "tags_if_endswith_is_not_a_valid_operator" => .Some("Fluid keeps endswith operator for backward compatibility")
+        "tags_if_startswith_is_not_a_valid_operator" => .Some("Fluid keeps startswith operator for backward compatibility")
+        "identifiers_trailing_question_mark_output" => .Some("Fluid strips trailing '?' when AllowTrailingQuestionMark is set")
+        "identifiers_trailing_question_mark_in_for_loop_target" => .Some("Fluid strips trailing '?' when AllowTrailingQuestionMark is set")
+        _ => .None
+    }
+}
+
+priv fn load_golden_fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("pkg/liquid/testdata/golden_liquid.json")? {
+        std.sys.Fs.read_text("pkg/liquid/testdata/golden_liquid.json")?
+    } else {
+        std.sys.Fs.read_text("testdata/golden_liquid.json")?
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_field_bool(obj: std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+test "golden liquid compatibility suite" {
+    provide { std.sys.Host } {
+        let json_text = load_golden_fixture()?
+        let root = std.json.Value.parse(json_text)?
+        let .Some(tests_val) = root.get_view("tests") else {
+            assert false
+            return
+        }
+        let total = tests_val.len()
+        assert total == 1134u64
+
+        let parser_opts = ParserOptions.golden()
+        let passed: u64 = 0
+        let skipped: u64 = 0
+        let failed: u64 = 0
+        let failures: Vec<str> = []
+
+        for ti in 0..total {
+            let .Some(tc) = tests_val.at_view(ti) else { continue }
+            let name = json_field_str(tc, "name")
+            let id = to_golden_id(name)
+
+            let tags: Vec<str> = []
+            let is_utc = false
+            let is_absent = false
+            if tc.get_view("tags") is .Some(tv) {
+                for j in 0..tv.len() {
+                    if tv.at_view(j) is .Some(titem) {
+                        let ts = titem.as_str() ?? ""
+                        if ts == "utc" { is_utc = true }
+                        if ts == "absent" { is_absent = true }
+                        tags.push(move ts)
+                    }
+                }
+            }
+
+            if golden_skip_reason(id, tags) is .Some(_) {
+                skipped = skipped + 1
+                continue
+            }
+
+            let tmpl_src = json_field_str(tc, "template")
+            let invalid = json_field_bool(tc, "invalid") || is_absent
+
+            let expected_one = json_field_str(tc, "result")
+            let expected_any: Vec<str> = []
+            if tc.get_view("results") is .Some(rv) {
+                for j in 0..rv.len() {
+                    if rv.at_view(j) is .Some(ritem) {
+                        expected_any.push(ritem.as_str() ?? "")
+                    }
+                }
+            }
+
+            let parsed_res = try { parse_with(tmpl_src, parser_opts)? }
+            match move parsed_res {
+                .Err(pe) => {
+                    if invalid {
+                        passed = passed + 1
+                    } else {
+                        failed = failed + 1
+                        if failures.len() < 60 {
+                            failures.push("[$id] PARSE FAIL: ${pe.format()} | tmpl=$tmpl_src")
+                        }
+                    }
+                    continue
+                }
+                .Ok(tmpl) => {
+                    let opts = TemplateOptions.default()
+                    opts.parser_options = parser_opts
+                    opts.time_zone = if is_utc { TimeZone.utc() } else { TimeZone.pacific() }
+                    let ctx = TemplateContext.with_options(move opts)
+
+                    if tc.get_view("templates") is .Some(pv) {
+                        match pv {
+                            .Object { keys, values } => {
+                                for k in 0..keys.len() {
+                                    let pkey = "${keys[k]}.liquid"
+                                    let pval = values[k].as_str() ?? ""
+                                    ctx.add_partial(pkey, pval)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if tc.get_view("data") is .Some(dv) {
+                        let data_val = Value.from_json(dv)
+                        ctx.set_data_object(move data_val)
+                    }
+
+                    let render_res = try { render(tmpl, mut ctx)? }
+                    match move render_res {
+                        .Err(re) => {
+                            if invalid {
+                                passed = passed + 1
+                            } else {
+                                failed = failed + 1
+                                if failures.len() < 60 {
+                                    failures.push("[$id] RENDER ERR: ${re.format()} | tmpl=$tmpl_src")
+                                }
+                            }
+                        }
+                        .Ok(actual) => {
+                            if invalid {
+                                failed = failed + 1
+                                if failures.len() < 60 {
+                                    failures.push("[$id] EXPECTED ERROR, GOT: '$actual' | tmpl=$tmpl_src")
+                                }
+                            } else {
+                                let ok = if !expected_any.is_empty() {
+                                    let found = false
+                                    for cand in expected_any {
+                                        if actual == cand { found = true; break }
+                                    }
+                                    found
+                                } else {
+                                    actual == expected_one
+                                }
+                                if ok {
+                                    passed = passed + 1
+                                } else {
+                                    failed = failed + 1
+                                    if failures.len() < 60 {
+                                        failures.push("[$id] MISMATCH: expected='$expected_one' actual='$actual' | tmpl=$tmpl_src")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std.sys.Stdio.eprintln("Golden Liquid: total=$total passed=$passed skipped=$skipped failed=$failed")
+        for line in failures {
+            std.sys.Stdio.eprintln("  FAIL: $line")
+        }
+        assert failed == 0u64
+        assert skipped == 10u64
+        assert passed == 1124u64
+    }
+}

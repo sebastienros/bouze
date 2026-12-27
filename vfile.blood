@@ -92,7 +92,7 @@ pub fn BuildOptions.default() -> BuildOptions {
 pub struct ParsedInclude {
     pub body: str,
     pub has_liquid: bool,
-    pub stmts: Vec<Stmt>,
+    pub template: liquid.Template,
 }
 
 /// Build-wide context shared across all steps.

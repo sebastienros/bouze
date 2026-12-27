@@ -1,0 +1,48 @@
+namespace liquid
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Parse,
+    Render,
+    UndefinedVariable,
+    UnknownFilter,
+    InvalidArguments,
+    ResourceLimit,
+    DivideByZero,
+    TemplateNotFound,
+    IncludeNotAllowed,
+    InvalidOperation,
+    BadBase64,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub fn Error.format(e: Error) -> str {
+    if e.line > 0 {
+        "line ${e.line}, col ${e.col}: ${e.message}"
+    } else {
+        e.message.clone()
+    }
+}
+
+pub fn Error.new(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone(), line: 0, col: 0 }
+}
+
+pub fn Error.at(kind: ErrorKind, message: str, line: u64, col: u64) -> Error {
+    Error { kind, message: message.clone(), line, col }
+}
+
+pub fn parse_err(message: str, line: u64, col: u64) -> Error {
+    Error { kind: .Parse, message: message.clone(), line, col }
+}
+
+pub fn render_err(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone(), line: 0, col: 0 }
+}

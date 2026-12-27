@@ -5,7 +5,7 @@ priv struct ParsedLayoutLayer {
     pub body_len: u64,
     pub has_liquid: bool,
     pub body: str,
-    pub stmts: Vec<Stmt>,
+    pub template: liquid.Template,
     pub fallback: Node,
 }
 
@@ -108,7 +108,7 @@ priv fn render_file_with_chain(
         let cap = layer.body_len + cur_content.len() + 64
         let locals: Vec<(str, LiquidVal)> = [("content", LiquidVal { node: .Str(move cur_content), raw: true })]
         let rendered = try {
-            render_parsed_liquid(layer.stmts, cap, scopes, f.metadata, .Some(layer.fallback.clone()), ctx, .Html, move locals)?
+            render_parsed_liquid(layer.template, cap, scopes, f.metadata, .Some(layer.fallback.clone()), ctx, .Html, move locals)?
         } catch {
             e => fail err("layout '${layer.name}' for '${f.path}': ${e.msg}")
         }
@@ -136,11 +136,10 @@ priv fn resolve_layout_chain(initial: str, file_path: str, ctx: BuildContext) ->
         let layered = node_obj_overlay(fm.data, cur_fallback)
         cur_fallback = layered.clone()
         let has_liq = has_liquid_syntax(fm.body)
-        let stmts: Vec<Stmt> = if has_liq {
-            let parsed = parse_liquid(fm.body)?
-            parsed.stmts
+        let template = if has_liq {
+            parse_douze_liquid(fm.body)?
         } else {
-            []
+            liquid.Template.plain_text("")
         }
         let body_len = fm.body.len()
         chain.push(ParsedLayoutLayer {
@@ -148,7 +147,7 @@ priv fn resolve_layout_chain(initial: str, file_path: str, ctx: BuildContext) ->
             body_len,
             has_liquid: has_liq,
             body: fm.body,
-            stmts: move stmts,
+            template: move template,
             fallback: move layered,
         })
         let next_name = match fm.data.obj_get("layout") {
