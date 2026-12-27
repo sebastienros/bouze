@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct SearchDoc {
     pub id: u64,
@@ -17,7 +17,7 @@ pub fn run_minisearch_step(
     files: Vec<VirtualFile>,
     scopes: ScopeSet,
     parallelism: u64,
-) -> StepResult needs { std.tasks.Tasks } fails { DouzeError } {
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
     let out_dir_raw = if def.with_opts.obj_get("output") is .Some(.Str(s)) && !s.is_empty() { s } else { "search" }

@@ -1,0 +1,853 @@
+namespace bouze
+
+/// Font-style bitmask matching VS Code / TextMate (`1=italic`, `2=bold`, `4=underline`, `8=strikethrough`).
+pub const TM_FONT_NOT_SET: i32 = -1i32
+pub const TM_FONT_NONE: u8 = 0u8
+pub const TM_FONT_ITALIC: u8 = 1u8
+pub const TM_FONT_BOLD: u8 = 2u8
+pub const TM_FONT_UNDERLINE: u8 = 4u8
+pub const TM_FONT_STRIKETHROUGH: u8 = 8u8
+
+/// Style of a token in one theme: lowercase hex color (`#rrggbb` or `#rrggbbaa`) and font-style bitmask.
+@derive(std.Eq)
+pub struct TmTokenStyle {
+    pub color: str,
+    pub font_style: u8,
+}
+
+priv struct ThemeParsedRule {
+    scope: str,
+    parents: Vec<str>,
+    index: i64,
+    font_style: i32,
+    foreground: str,
+}
+
+priv struct ThemeTrieRule {
+    scope_depth: u64,
+    parents: Vec<str>,
+    font_style: i32,
+    foreground: str,
+}
+
+priv struct ThemeTrieNode {
+    main: ThemeTrieRule,
+    with_parents: Vec<ThemeTrieRule>,
+    children: Map<str, u64>,
+    // Sorted candidate rules (with_parents + main) computed once after trie build for fast read-only lookup
+    sorted_rules: Vec<ThemeTrieRule>,
+}
+
+/// Normalized VS Code / TextMate color theme with arena-indexed scope trie (100% Shareable across workers).
+pub struct TmCodeTheme {
+    pub name: str,
+    pub theme_type: str,
+    pub foreground: str,
+    pub background: str,
+    pub colors: Map<str, str>,
+    priv nodes: Vec<ThemeTrieNode>,
+    priv default_foreground: str,
+    priv default_font_style: u8,
+}
+
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC theme files.
+pub fn strip_jsonc(src: [u8]) -> Vec<u8> {
+    let n = src.len
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = src[i]
+        if in_str {
+            cleaned.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i = i + 1
+        } else if b == '"' {
+            in_str = true
+            cleaned.push_byte(b)
+            i = i + 1
+        } else if b == '/' && i + 1 < n && src[i + 1] == '/' {
+            i = i + 2
+            while i < n && src[i] != '\n' {
+                i = i + 1
+            }
+        } else if b == '/' && i + 1 < n && src[i + 1] == '*' {
+            i = i + 2
+            while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') {
+                i = i + 1
+            }
+            if i + 1 < n {
+                i = i + 2
+            } else {
+                i = n
+            }
+        } else {
+            cleaned.push_byte(b)
+            i = i + 1
+        }
+    }
+    // Second pass: remove trailing commas before `}` or `]` outside strings.
+    let v = cleaned.view_of()
+    let m = v.len
+    let out = std.bytes.Bytes.with_capacity(m)
+    let j: u64 = 0
+    let s2 = false
+    let e2 = false
+    while j < m {
+        let b = v[j]
+        if s2 {
+            out.push_byte(b)
+            if e2 {
+                e2 = false
+            } else if b == '\\' {
+                e2 = true
+            } else if b == '"' {
+                s2 = false
+            }
+            j = j + 1
+        } else if b == '"' {
+            s2 = true
+            out.push_byte(b)
+            j = j + 1
+        } else if b == ',' {
+            let k = j + 1
+            while k < m && (v[k] == ' ' || v[k] == '\t' || v[k] == '\r' || v[k] == '\n') {
+                k = k + 1
+            }
+            if k < m && (v[k] == '}' || v[k] == ']') {
+                // Skip trailing comma
+                j = j + 1
+            } else {
+                out.push_byte(b)
+                j = j + 1
+            }
+        } else {
+            out.push_byte(b)
+            j = j + 1
+        }
+    }
+    out.into_vec()
+}
+
+priv fn lower_color(s: str) -> str {
+    if s.starts_with("#") { to_ascii_lower(s) } else { s.clone() }
+}
+
+priv fn trim_commas(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && s.byte(start) == ',' {
+        start = start + 1
+    }
+    while end > start && s.byte(end - 1) == ',' {
+        end = end - 1
+    }
+    s[start..end].clone()
+}
+
+priv fn split_by_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn cmp_str_ord(a: str, b: str) -> std.Ordering {
+    std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+priv fn cmp_parents_ord(a: Vec<str>, b: Vec<str>) -> std.Ordering {
+    let al = a.len()
+    let bl = b.len()
+    if al == 0u64 && bl == 0u64 { return .Equal }
+    if al == 0u64 { return .Less }
+    if bl == 0u64 { return .Greater }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    for i in 0..al {
+        let r = cmp_str_ord(a[i], b[i])
+        if !(r is .Equal) { return r }
+    }
+    .Equal
+}
+
+priv fn cmp_specificity(a: ThemeTrieRule, b: ThemeTrieRule) -> std.Ordering {
+    if a.scope_depth != b.scope_depth {
+        return if b.scope_depth > a.scope_depth { .Greater } else { .Less }
+    }
+    let al = a.parents.len()
+    let bl = b.parents.len()
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while true {
+        if ai < al && a.parents[ai] == ">" { ai = ai + 1 }
+        if bi < bl && b.parents[bi] == ">" { bi = bi + 1 }
+        if ai >= al || bi >= bl { break }
+        let alen = a.parents[ai].len()
+        let blen = b.parents[bi].len()
+        if blen != alen {
+            return if blen > alen { .Greater } else { .Less }
+        }
+        ai = ai + 1
+        bi = bi + 1
+    }
+    if bl != al {
+        return if bl > al { .Greater } else { .Less }
+    }
+    .Equal
+}
+
+priv fn trie_rule_overwrite(mut r: ThemeTrieRule, scope_depth: u64, font_style: i32, foreground: str) {
+    if scope_depth > r.scope_depth {
+        r.scope_depth = scope_depth
+    }
+    if font_style != TM_FONT_NOT_SET {
+        r.font_style = font_style
+    }
+    if !foreground.is_empty() {
+        r.foreground = foreground.clone()
+    }
+}
+
+priv fn trie_insert(mut nodes: Vec<ThemeTrieNode>, node_idx: u64, scope_depth: u64, scope: str, parents: Vec<str>, font_style: i32, foreground: str) {
+    let cur = node_idx
+    let depth = scope_depth
+    let rem = scope.clone()
+    while !rem.is_empty() {
+        let dot_opt: Option<u64> = try { rem.find(".")? }
+        let head = match dot_opt {
+            .Some(d) => rem[0..d].clone()
+            .None => rem.clone()
+        }
+        let tail = match dot_opt {
+            .Some(d) => rem[d + 1..rem.len()].clone()
+            .None => ""
+        }
+        let next_idx: u64 = if nodes[cur].children.lookup(head) is .Some(ci) {
+            ci
+        } else {
+            let cloned_main = nodes[cur].main.clone()
+            let cloned_parents = nodes[cur].with_parents.clone()
+            let new_idx = nodes.len()
+            nodes.push(ThemeTrieNode {
+                main: move cloned_main,
+                with_parents: move cloned_parents,
+                children: Map.new(),
+                sorted_rules: [],
+            })
+            nodes[cur].children.insert(head.clone(), new_idx)
+            new_idx
+        }
+        cur = next_idx
+        depth = depth + 1
+        rem = move tail
+    }
+    if parents.is_empty() {
+        trie_rule_overwrite(mut nodes[cur].main, depth, font_style, foreground)
+        return
+    }
+    for i in 0..nodes[cur].with_parents.len() {
+        if cmp_parents_ord(nodes[cur].with_parents[i].parents, parents) is .Equal {
+            trie_rule_overwrite(mut nodes[cur].with_parents[i], depth, font_style, foreground)
+            return
+        }
+    }
+    let fs = if font_style == TM_FONT_NOT_SET { nodes[cur].main.font_style } else { font_style }
+    let fg = if foreground.is_empty() { nodes[cur].main.foreground.clone() } else { foreground.clone() }
+    nodes[cur].with_parents.push(ThemeTrieRule {
+        scope_depth: depth,
+        parents: parents.clone(),
+        font_style: fs,
+        foreground: move fg,
+    })
+}
+
+priv fn finalize_trie_nodes(mut nodes: Vec<ThemeTrieNode>) {
+    for i in 0..nodes.len() {
+        let rules: Vec<ThemeTrieRule> = Vec.with_capacity(nodes[i].with_parents.len() + 1)
+        for p in nodes[i].with_parents {
+            rules.push(p.clone())
+        }
+        rules.push(nodes[i].main.clone())
+        // Stable insertion sort by cmp_specificity (matches LINQ Order stability)
+        let n = rules.len()
+        let j: u64 = 1
+        while j < n {
+            let k = j
+            while k > 0u64 {
+                if cmp_specificity(rules[k - 1], rules[k]) is .Greater {
+                    let tmp = rules[k - 1].clone()
+                    rules[k - 1] = rules[k].clone()
+                    rules[k] = move tmp
+                    k = k - 1
+                } else {
+                    break
+                }
+            }
+            j = j + 1
+        }
+        nodes[i].sorted_rules = move rules
+    }
+}
+
+priv fn matches_scope(scope: str, selector: str) -> bool {
+    let sl = scope.len()
+    let sel_len = selector.len()
+    if sl == sel_len {
+        return scope == selector
+    }
+    if sl > sel_len && scope.byte(sel_len) == '.' {
+        return scope.starts_with(selector)
+    }
+    false
+}
+
+priv fn matches_parents(scopes: [str], index: u64, parents: [str]) -> bool {
+    if parents.len == 0u64 { return true }
+    if index == 0u64 { return false }
+    let pos: i64 = index.to_i64() - 1i64
+    let p: u64 = 0
+    while p < parents.len {
+        let pat = parents[p]
+        let must_match = false
+        if pat == ">" {
+            if p + 1 >= parents.len { return false }
+            p = p + 1
+            pat = parents[p]
+            must_match = true
+        }
+        while pos >= 0i64 && !matches_scope(scopes[pos.to_u64()], pat) {
+            if must_match { return false }
+            pos = pos - 1i64
+        }
+        if pos < 0i64 { return false }
+        pos = pos - 1i64
+        p = p + 1
+    }
+    true
+}
+
+/// Decode a `std.json.Field.key_raw` slice into an owned UTF-8 `str` (handling JSON escapes if present).
+pub fn json_field_key(raw: [u8]) -> str {
+    let has_esc = false
+    for i in 0..raw.len {
+        if raw[i] == '\\' {
+            has_esc = true
+            break
+        }
+    }
+    if !has_esc {
+        return std.text.from_utf8_lossy(raw)
+    }
+    // Wrap in quotes and let std.json.get_str unescape
+    let buf = std.bytes.Bytes.with_capacity(raw.len + 2)
+    buf.push_byte('"')
+    buf.push_bytes(raw)
+    buf.push_byte('"')
+    let at: u64 = 0
+    let v = buf.view_of()
+    try { std.json.get_str(v, mut at)? } catch { _ => std.text.from_utf8_lossy(raw) }
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor) -> Option<str> {
+    try { c.as_str()? }
+}
+
+/// Load a VS Code / TextMate JSON(C) theme, applying `min_contrast` contrast adjustment when > 0.
+pub fn tm_theme_load(fallback_name: str, json_bytes: [u8], min_contrast: f64) -> TmCodeTheme fails { BouzeError } {
+    let stripped = strip_jsonc(json_bytes)
+    let root = std.json.Cursor.new(stripped)
+    let root_kind = try { root.kind()? } catch { _ => fail err("theme '$fallback_name' is not valid JSON") }
+    if !(root_kind is .Object) {
+        fail err("theme '$fallback_name' is not a JSON object")
+    }
+
+    let colors: Map<str, str> = Map.new()
+    let theme_name = fallback_name.clone()
+    let raw_type = ""
+    let raw_fg = ""
+    let raw_bg = ""
+    let has_settings = false
+    let first_has_scope = false
+    let rules: Vec<ThemeParsedRule> = []
+
+    let rc = root
+    while true {
+        let fld_opt = try { rc.next_field()? } catch { _ => fail err("theme '$fallback_name' has malformed JSON") }
+        let .Some(fld) = fld_opt else { break }
+        let fkey = json_field_key(fld.key_raw)
+        if fkey == "name" {
+            if cursor_opt_str(fld.value) is .Some(s) && !s.is_empty() {
+                theme_name = move s
+            }
+        } else if fkey == "type" {
+            if cursor_opt_str(fld.value) is .Some(s) {
+                if s == "dark" || s == "light" {
+                    raw_type = move s
+                }
+            }
+        } else if fkey == "fg" {
+            if cursor_opt_str(fld.value) is .Some(s) { raw_fg = move s }
+        } else if fkey == "bg" {
+            if cursor_opt_str(fld.value) is .Some(s) { raw_bg = move s }
+        } else if fkey == "colors" {
+            let ck: Option<std.json.Kind> = try { fld.value.kind()? }
+            if ck is .Some(.Object) {
+                let cc = fld.value
+                while true {
+                    let cf = try { cc.next_field()? } catch { _ => .None }
+                    let .Some(f2) = cf else { break }
+                    if cursor_opt_str(f2.value) is .Some(sv) {
+                        if !sv.trim().is_empty() {
+                            colors.insert(json_field_key(f2.key_raw), move sv)
+                        }
+                    }
+                }
+            }
+        } else if fkey == "settings" || (fkey == "tokenColors" && !has_settings) {
+            let sk: Option<std.json.Kind> = try { fld.value.kind()? }
+            if sk is .Some(.Array) {
+                has_settings = true
+                rules.clear()
+                first_has_scope = false
+                let sc = fld.value
+                let idx: i64 = 0
+                while true {
+                    let el_opt = try { sc.next_elem()? } catch { _ => .None }
+                    let .Some(el) = el_opt else { break }
+                    let ek: Option<std.json.Kind> = try { el.kind()? }
+                    if ek is .Some(.Object) {
+                        let scope_list: Vec<str> = []
+                        let has_scope_field = false
+                        let has_style = false
+                        let font_style: i32 = TM_FONT_NOT_SET
+                        let rule_fg = ""
+
+                        let ec = el
+                        while true {
+                            let ef_opt = try { ec.next_field()? } catch { _ => .None }
+                            let .Some(ef) = ef_opt else { break }
+                            let ef_key = json_field_key(ef.key_raw)
+                            if ef_key == "scope" {
+                                let fk: Option<std.json.Kind> = try { ef.value.kind()? }
+                                match fk {
+                                    .Some(.Str) => {
+                                        has_scope_field = true
+                                        if cursor_opt_str(ef.value) is .Some(ts) {
+                                            let trimmed = trim_commas(ts)
+                                            for sp in split_by_byte(trimmed, ',') {
+                                                scope_list.push(sp.clone())
+                                            }
+                                        }
+                                    }
+                                    .Some(.Array) => {
+                                        has_scope_field = true
+                                        let ac = ef.value
+                                        while true {
+                                            let ae = try { ac.next_elem()? } catch { _ => .None }
+                                            let .Some(item) = ae else { break }
+                                            scope_list.push(cursor_opt_str(item) ?? "")
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else if ef_key == "settings" {
+                                let stk: Option<std.json.Kind> = try { ef.value.kind()? }
+                                if stk is .Some(.Object) {
+                                    has_style = true
+                                    let stc = ef.value
+                                    while true {
+                                        let stf_opt = try { stc.next_field()? } catch { _ => .None }
+                                        let .Some(stf) = stf_opt else { break }
+                                        let stf_key = json_field_key(stf.key_raw)
+                                        if stf_key == "fontStyle" {
+                                            if cursor_opt_str(stf.value) is .Some(fst) {
+                                                let bits: i32 = 0i32
+                                                for seg in split_by_byte(fst, ' ') {
+                                                    if seg == "italic" { bits = bits | 1i32 }
+                                                    else if seg == "bold" { bits = bits | 2i32 }
+                                                    else if seg == "underline" { bits = bits | 4i32 }
+                                                    else if seg == "strikethrough" { bits = bits | 8i32 }
+                                                }
+                                                font_style = bits
+                                            }
+                                        } else if stf_key == "foreground" {
+                                            if cursor_opt_str(stf.value) is .Some(fgs) {
+                                                if is_valid_hex_color(fgs) {
+                                                    rule_fg = lower_color(fgs)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if idx == 0i64 && has_scope_field {
+                            first_has_scope = true
+                        }
+                        if has_style {
+                            if !has_scope_field {
+                                scope_list.push("")
+                            }
+                            for sel in scope_list {
+                                let trimmed_sel = sel.trim()
+                                let segs = split_by_byte(trimmed_sel, ' ')
+                                let last_seg = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+                                let parents: Vec<str> = []
+                                if segs.len() > 1u64 {
+                                    let rev_i = segs.len() - 1
+                                    while rev_i > 0u64 {
+                                        rev_i = rev_i - 1
+                                        parents.push(segs[rev_i].clone())
+                                    }
+                                }
+                                rules.push(ThemeParsedRule {
+                                    scope: move last_seg,
+                                    parents: move parents,
+                                    index: idx,
+                                    font_style: font_style,
+                                    foreground: rule_fg.clone(),
+                                })
+                            }
+                        }
+                    }
+                    idx = idx + 1i64
+                }
+            }
+        }
+    }
+
+    let theme_type = if !raw_type.is_empty() {
+        raw_type
+    } else {
+        let bg_s = colors.lookup("editor.background") ?? "#1e1e1e"
+        let fg_s = colors.lookup("editor.foreground") ?? "#bbbbbb"
+        let bg_c = tm_color_try_parse(bg_s) ?? tm_color_black()
+        let fg_c = tm_color_try_parse(fg_s) ?? tm_color_white()
+        if bg_c.luminance() < fg_c.luminance() { "dark" } else { "light" }
+    }
+    let dark = theme_type == "dark"
+    let fg = lower_color(if !raw_fg.is_empty() {
+        raw_fg
+    } else if colors.lookup("editor.foreground") is .Some(efg) {
+        efg
+    } else if dark {
+        "#bbbbbb"
+    } else {
+        "#333333"
+    })
+    let bg = lower_color(if !raw_bg.is_empty() {
+        raw_bg
+    } else if colors.lookup("editor.background") is .Some(ebg) {
+        ebg
+    } else if dark {
+        "#1e1e1e"
+    } else {
+        "#ffffff"
+    })
+    colors.insert("editor.foreground", fg.clone())
+    colors.insert("editor.background", bg.clone())
+
+    if rules.is_empty() || first_has_scope {
+        let new_rules: Vec<ThemeParsedRule> = Vec.with_capacity(rules.len() + 1)
+        new_rules.push(ThemeParsedRule {
+            scope: "",
+            parents: [],
+            index: -1i64,
+            font_style: TM_FONT_NOT_SET,
+            foreground: fg.clone(),
+        })
+        for r in move rules {
+            new_rules.push(move r)
+        }
+        rules = move new_rules
+    }
+
+    if min_contrast > 0.0 {
+        if tm_color_try_parse(bg) is .Some(bg_col) {
+            let fixed_cache: Map<str, str> = Map.new()
+            fg = fix_contrast_cached(fg, bg_col, min_contrast, mut fixed_cache)
+            for i in 0..rules.len() {
+                if !rules[i].foreground.is_empty() {
+                    rules[i].foreground = fix_contrast_cached(rules[i].foreground, bg_col, min_contrast, mut fixed_cache)
+                }
+            }
+        }
+    }
+
+    // Sort rules by scope, parents, then original index
+    rules.sort_by(|a, b| {
+        let r = cmp_str_ord(a.scope, b.scope)
+        if !(r is .Equal) { return r }
+        let p = cmp_parents_ord(a.parents, b.parents)
+        if !(p is .Equal) { return p }
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    })
+
+    let default_fs: u8 = 0u8
+    let default_fg = "#000000"
+    let next: u64 = 0
+    while next < rules.len() && rules[next].scope.is_empty() {
+        if rules[next].font_style != TM_FONT_NOT_SET {
+            default_fs = rules[next].font_style.to_u8()
+        }
+        if !rules[next].foreground.is_empty() {
+            default_fg = rules[next].foreground.clone()
+        }
+        next = next + 1
+    }
+
+    let nodes: Vec<ThemeTrieNode> = [
+        ThemeTrieNode {
+            main: ThemeTrieRule {
+                scope_depth: 0u64,
+                parents: [],
+                font_style: TM_FONT_NOT_SET,
+                foreground: "",
+            },
+            with_parents: [],
+            children: Map.new(),
+            sorted_rules: [],
+        },
+    ]
+    for i in next..rules.len() {
+        trie_insert(mut nodes, 0u64, 0u64, rules[i].scope, rules[i].parents, rules[i].font_style, rules[i].foreground)
+    }
+    finalize_trie_nodes(mut nodes)
+
+    TmCodeTheme {
+        name: move theme_name,
+        theme_type: move theme_type,
+        foreground: move fg,
+        background: move bg,
+        colors: move colors,
+        nodes: move nodes,
+        default_foreground: move default_fg,
+        default_font_style: default_fs,
+    }
+}
+
+priv fn fix_contrast_cached(color: str, bg: TmColor, min_contrast: f64, mut cache: Map<str, str>) -> str {
+    if cache.lookup(color) is .Some(cached) {
+        return cached
+    }
+    let fixed = if tm_color_try_parse(color) is .Some(parsed) {
+        tm_color_ensure_contrast(parsed, bg, min_contrast, 22.0)
+    } else {
+        color.clone()
+    }
+    cache.insert(color.clone(), fixed.clone())
+    fixed
+}
+
+/// Resolve the style of a token whose scope stack (outermost first) is `scopes`.
+pub fn TmCodeTheme.resolve(theme: TmCodeTheme, scopes: [str]) -> TmTokenStyle {
+    let fg = theme.default_foreground.clone()
+    let fs = theme.default_font_style
+    for i in 0..scopes.len {
+        let node_idx = trie_find_node(theme.nodes, scopes[i])
+        let candidates = theme.nodes[node_idx].sorted_rules.view_of()
+        for c in candidates {
+            if !matches_parents(scopes, i, c.parents.view_of()) {
+                continue
+            }
+            if c.font_style != TM_FONT_NOT_SET {
+                fs = c.font_style.to_u8()
+            }
+            if !c.foreground.is_empty() {
+                fg = c.foreground.clone()
+            }
+            break
+        }
+    }
+    TmTokenStyle { color: move fg, font_style: fs }
+}
+
+priv fn trie_find_node(nodes: [ThemeTrieNode], scope: str) -> u64 {
+    let cur: u64 = 0
+    let start: u64 = 0
+    let n = scope.len()
+    while start < n {
+        let dot_opt: Option<u64> = try { scope.find_from(".", start)? }
+        let end = match dot_opt {
+            .Some(d) => d
+            .None => n
+        }
+        let head = scope[start..end]
+        if nodes[cur].children.lookup(head) is .Some(ci) {
+            cur = ci
+            if dot_opt is .Some(d) {
+                start = d + 1
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Format multi-theme styles as CSS custom properties (`--0:#...;--0fs:italic;--1:#...`), matching Douze.
+pub fn format_token_styles(styles: [TmTokenStyle]) -> str {
+    let out = std.bytes.Bytes.with_capacity(styles.len * 18)
+    for t in 0..styles.len {
+        if out.len() > 0 { out.push_byte(';') }
+        out.push_str("--")
+        out.push_u64(t)
+        out.push_byte(':')
+        out.push_str(to_ascii_upper(styles[t].color))
+        let fs = styles[t].font_style
+        if (fs & TM_FONT_ITALIC) != 0u8 {
+            out.push_str(";--")
+            out.push_u64(t)
+            out.push_str("fs:italic")
+        }
+        if (fs & TM_FONT_BOLD) != 0u8 {
+            out.push_str(";--")
+            out.push_u64(t)
+            out.push_str("fw:bold")
+        }
+        let u = (fs & TM_FONT_UNDERLINE) != 0u8
+        let st = (fs & TM_FONT_STRIKETHROUGH) != 0u8
+        if u || st {
+            out.push_str(";--")
+            out.push_u64(t)
+            out.push_str("td:")
+            if u && st {
+                out.push_str("underline line-through")
+            } else if u {
+                out.push_str("underline")
+            } else {
+                out.push_str("line-through")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Default marker backgrounds (`mark`, `ins`, `del`) computed via CIE LCH matching Douze.
+pub fn default_marker_backgrounds(themes: [TmCodeTheme]) -> Map<str, Vec<TmColor>> {
+    let out: Map<str, Vec<TmColor>> = Map.new()
+    let kinds = [("mark", "284"), ("ins", "136"), ("del", "33")]
+    for pair in kinds {
+        let (kind, hue) = pair
+        let cols: Vec<TmColor> = Vec.with_capacity(themes.len)
+        for th in themes {
+            let lum = if th.theme_type == "dark" { "32" } else { "75" }
+            let spec = "lch($lum% 40 $hue / 50%)"
+            cols.push(tm_color_try_parse(spec) ?? tm_color_black())
+        }
+        out.insert(kind.clone(), move cols)
+    }
+    out
+}
+
+/// Generate `code.css` matching Douze's `CodeStylesheet.Write`.
+pub fn generate_code_stylesheet(themes: [TmCodeTheme], marker_bgs: Map<str, Vec<TmColor>>) -> str {
+    let css = std.bytes.Bytes.with_capacity(3072)
+    css.push_str(".code { position: relative; margin: 1rem 0; border-radius: 0.5rem; overflow: hidden; }\n")
+    css.push_str(".code pre { margin: 0; padding: 0.75rem 1rem; overflow-x: auto; background: var(--code-background); color: var(--code-foreground); }\n")
+    css.push_str(".code pre.wrap { white-space: pre-wrap; }\n")
+    css.push_str(".code code { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n")
+    css.push_str(".code .line { display: inline-block; min-width: 100%; }\n")
+    css.push_str(".code .line.mark { background: var(--code-mark); }\n")
+    css.push_str(".code .line.ins { background: var(--code-ins); }\n")
+    css.push_str(".code .line.del { background: var(--code-del); }\n")
+    css.push_str(".code .line-number { display: inline-block; min-width: 2ch; margin-right: 1.5ch; text-align: right; opacity: 0.5; user-select: none; }\n")
+    css.push_str(".code mark { background: var(--code-mark); color: inherit; }\n")
+    css.push_str(".code ins { background: var(--code-ins); text-decoration: none; }\n")
+    css.push_str(".code del { background: var(--code-del); text-decoration: none; }\n")
+    css.push_str(".code-title { padding: 0.4rem 1rem; font-size: 0.85em; background: var(--code-title-background); color: var(--code-foreground); }\n")
+    css.push_str(".code-copy { position: absolute; top: 0.4rem; right: 0.4rem; font-size: 0.75em; opacity: 0.6; }\n")
+    css.push_str(".code:not(:hover) .code-copy { opacity: 0; }\n")
+    css.push_str(".code-section summary { cursor: pointer; opacity: 0.7; }\n")
+    css.push_str(".twoslash-hover { position: relative; border-bottom: 1px dotted currentColor; }\n")
+    css.push_str(".twoslash-popup { display: none; position: absolute; left: 0; top: 100%; z-index: 10; width: max-content; max-width: min(40rem, 100vw - 1rem); padding: 0.5rem; border-radius: 0.3rem; background: var(--code-background); box-shadow: 0 2px 8px rgb(0 0 0 / 30%); white-space: normal; overflow-wrap: anywhere; }\n")
+    css.push_str(".twoslash-popup .code { margin: 0; }\n")
+    css.push_str(".twoslash-popup pre { white-space: pre-wrap; }\n")
+    css.push_str("/* Fixed, under or over its symbol, and against the edge of the window when it has no room to its right: the code block, which scrolls, does not cut the popup off. */\n")
+    css.push_str("@supports (anchor-scope: all) {\n")
+    css.push_str("  .twoslash-hover { anchor-name: --twoslash-hover; anchor-scope: --twoslash-hover; }\n")
+    css.push_str("  .twoslash-popup { position: fixed; position-anchor: --twoslash-hover; inset: anchor(bottom) auto auto max(0px, anchor(left)); position-try-fallbacks: flip-block, --twoslash-edge, --twoslash-edge flip-block; }\n")
+    css.push_str("  @position-try --twoslash-edge { left: auto; right: 0; }\n")
+    css.push_str("}\n")
+    css.push_str(".twoslash-hover:hover > .twoslash-popup, .twoslash-hover:focus > .twoslash-popup { display: block; }\n")
+    css.push_str(".twoslash-error-underline { text-decoration: underline wavy red; }\n")
+    css.push_str(".twoslash-error, .twoslash-query { display: block; margin: 0.25rem 0; padding: 0.25rem 0.5rem; white-space: normal; }\n")
+
+    if themes.len == 0u64 {
+        return css.to_str() ?? ""
+    }
+    append_theme_css(mut css, ":root", themes[0], 0u64, marker_bgs)
+
+    let other_idx: Option<u64> = .None
+    for i in 1..themes.len {
+        if themes[i].theme_type != themes[0].theme_type {
+            other_idx = .Some(i)
+            break
+        }
+    }
+    if other_idx is .Some(oi) {
+        let ot = themes[oi].theme_type
+        css.push_str("@media (prefers-color-scheme: ")
+        css.push_str(ot)
+        css.push_str(") {\n")
+        append_theme_css(mut css, ":root:not([data-theme])", themes[oi], oi, marker_bgs)
+        css.push_str("}\n")
+        let sel = ":root[data-theme='$ot']"
+        append_theme_css(mut css, sel, themes[oi], oi, marker_bgs)
+    }
+    css.to_str() ?? ""
+}
+
+priv fn marker_hex(marker_bgs: Map<str, Vec<TmColor>>, kind: str, idx: u64) -> str {
+    if marker_bgs.get_view(kind) is .Some(vec) {
+        if idx < vec.len() {
+            return vec[idx].to_hex()
+        }
+    }
+    "#00000080"
+}
+
+priv fn append_theme_css(mut css: std.bytes.Bytes, root: str, theme: TmCodeTheme, index: u64, marker_bgs: Map<str, Vec<TmColor>>) {
+    let title_bg = theme.colors.lookup("editorGroupHeader.tabsBackground") ?? theme.background.clone()
+    css.push_str(root)
+    css.push_str(" .code { --code-background: ")
+    css.push_str(theme.background)
+    css.push_str("; --code-foreground: ")
+    css.push_str(theme.foreground)
+    css.push_str("; --code-title-background: ")
+    css.push_str(title_bg)
+    css.push_str("; --code-mark: ")
+    css.push_str(marker_hex(marker_bgs, "mark", index))
+    css.push_str("; --code-ins: ")
+    css.push_str(marker_hex(marker_bgs, "ins", index))
+    css.push_str("; --code-del: ")
+    css.push_str(marker_hex(marker_bgs, "del", index))
+    css.push_str("; }\n")
+
+    css.push_str(root)
+    css.push_str(" .code span[style^='--'] { color: var(--")
+    css.push_u64(index)
+    css.push_str(", inherit); font-style: var(--")
+    css.push_u64(index)
+    css.push_str("fs, inherit); font-weight: var(--")
+    css.push_u64(index)
+    css.push_str("fw, inherit); text-decoration: var(--")
+    css.push_u64(index)
+    css.push_str("td, inherit); }\n")
+}

@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// `uses: write`: writes all incoming virtual files to `ctx.output_dir`, creating parent directories and
 /// writing files in parallel across workers via `std.sys.Fs`.
@@ -6,7 +6,7 @@ pub fn run_write_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
     ctx: BuildContext,
-) -> (StepResult, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { DouzeError } {
+) -> (StepResult, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { BouzeError } {
     let custom_match = !def.match_globs.is_empty()
     let match_set = GlobSet.parse(def.match_globs)
 
@@ -154,7 +154,7 @@ pub fn run_write_step(
     (StepResult.files_only(move dedup), written)
 }
 
-priv fn write_file_bytes_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { DouzeError } {
+priv fn write_file_bytes_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { BouzeError } {
     let fd = try { std.sys.Fs.open(path, .Truncate)? } catch {
         e => fail err("write: cannot open '$path': $e")
     }

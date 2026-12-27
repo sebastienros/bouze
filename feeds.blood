@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 pub struct FeedAuthor {
     pub name: str,

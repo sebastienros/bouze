@@ -1,0 +1,8 @@
+- from: /bouze/install/
+  to: /bouze/guide/getting-started/
+- from: /bouze/benchmarks/
+  to: /bouze/guide/benchmarks/
+- from: /bouze/cli/
+  to: /bouze/reference/cli/
+- from: /bouze/steps/
+  to: /bouze/reference/steps/

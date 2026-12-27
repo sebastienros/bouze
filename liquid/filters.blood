@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Apply Douze-specific custom Liquid filters (standard Liquid filters are handled by `pkg/liquid`).
 /// Returns `.Some(val)` if handled by Douze, or `.None` to delegate to `pkg/liquid` built-ins.
@@ -10,7 +10,7 @@ pub fn apply_douze_filter(
     meta: Metadata,
     fallback: Option<Node>,
     ctx: BuildContext,
-) -> Option<liquid.Value> fails { DouzeError } {
+) -> Option<liquid.Value> fails { BouzeError } {
     match name {
         "slug" => {
             .Some(.Str(slugify(input.to_liquid_str())))
@@ -469,7 +469,7 @@ priv fn render_feed_filter(
     meta: Metadata,
     fallback: Option<Node>,
     ctx: BuildContext,
-) -> str fails { DouzeError } {
+) -> str fails { BouzeError } {
     let format = farg_str(args, 0, "")
     if format != "rss" && format != "atom" && format != "json" {
         fail err("feed needs a format, 'rss', 'atom' or 'json', not '$format'")

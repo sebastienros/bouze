@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct SitemapRow {
     pub loc: str,
@@ -12,7 +12,7 @@ pub fn run_sitemap_step(
     files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult fails { DouzeError } {
+) -> StepResult fails { BouzeError } {
     let out_raw = if def.with_opts.obj_get("output") is .Some(.Str(s)) && !s.is_empty() { s } else { "sitemap.xml" }
     let out_path = vpath_file(out_raw)
     let folder = vpath_get_dir(out_path)

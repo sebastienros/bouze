@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct GitAuthorCount {
     pub name: str,
@@ -19,7 +19,7 @@ pub fn run_git_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
     ctx: BuildContext,
-) -> StepResult needs { std.sys.Process, std.sys.Fs } fails { DouzeError } {
+) -> StepResult needs { std.sys.Process, std.sys.Fs } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.{md,html,liquid}"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
 

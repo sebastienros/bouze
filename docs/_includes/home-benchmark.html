@@ -1,0 +1,11 @@
+<div class="bench-chart" role="img" aria-label="Build time of 16,000 docs-heavy pages in seconds, lower is better: Bouze 2.223, Douze C# AOT 6.954, Hugo 25.768">
+  <p class="bench-title">16,000 highlighted docs pages, clean build, seconds (lower is better)</p>
+  <div class="bench-row" data-generator="bouze"><span class="bench-label">Bouze (Blood)</span><span class="bench-bar" style="--value: 0.086"></span><span class="bench-value">2.223 s</span></div>
+  <div class="bench-row" data-generator="douze"><span class="bench-label">Douze (C# AOT)</span><span class="bench-bar" style="--value: 0.270"></span><span class="bench-value">6.954 s</span></div>
+  <div class="bench-row" data-generator="hugo"><span class="bench-label">Hugo 0.168</span><span class="bench-bar" style="--value: 1"></span><span class="bench-value">25.768 s</span></div>
+  <p class="bench-title">Binary size, stripped Linux x86-64 release executable (smaller is better)</p>
+  <div class="bench-row" data-generator="bouze"><span class="bench-label">Bouze (Blood)</span><span class="bench-bar" style="--value: 0.052"></span><span class="bench-value">4.54 MiB</span></div>
+  <div class="bench-row" data-generator="hugo"><span class="bench-label">Hugo 0.168</span><span class="bench-bar" style="--value: 0.682"></span><span class="bench-value">59.68 MiB</span></div>
+  <div class="bench-row" data-generator="douze"><span class="bench-label">Douze (C# AOT)</span><span class="bench-bar" style="--value: 1"></span><span class="bench-value">87.51 MiB</span></div>
+  <p class="bench-note">Linux x86-64, 4 vCPUs (Intel Xeon Platinum 8581C), 15 GiB RAM, clean builds, fastest of 3 runs. Douze C# uses full TextMate grammars while Bouze uses Blood's lighter built-in tokenizer.</p>
+</div>

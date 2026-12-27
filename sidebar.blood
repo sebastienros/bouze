@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Resolve a bare URL string in a sidebar to `{ label, link }` using `collections.urls`.
 priv fn resolve_bare_nav_item(raw_link: str, collections_urls: Option<Node>) -> Node {

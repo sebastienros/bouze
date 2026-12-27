@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// A virtual file flowing through the workflow steps.
 pub struct VirtualFile {

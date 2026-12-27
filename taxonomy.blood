@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// A grouped taxonomy term with its items.
 pub struct TermGroup {
@@ -127,7 +127,7 @@ pub fn taxonomy_group(
     names_per_item: Vec<Vec<str>>,
     is_terms: bool,
     tax_map: Option<Node>,
-) -> Vec<TermGroup> fails { DouzeError } {
+) -> Vec<TermGroup> fails { BouzeError } {
     let groups: Vec<TermGroup> = []
     let name_to_idx: Map<str, u64> = Map.new()
 

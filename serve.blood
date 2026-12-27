@@ -1,7 +1,7 @@
-namespace douze
+namespace bouze
 
-/// Built-in HTTP/1.1 static file server for `douze serve`.
-pub fn run_serve(output_dir: str, host: str, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { DouzeError } {
+/// Built-in HTTP/1.1 static file server for `bouze serve`.
+pub fn run_serve(output_dir: str, host: str, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { BouzeError } {
     let bind_ip = if host == "*" || host == "0.0.0.0" {
         std.sys.Ipv4Addr.UNSPECIFIED
     } else if host == "localhost" || host == "127.0.0.1" {
@@ -96,11 +96,13 @@ priv fn handle_http_conn(fd: std.os.Fd, root: str) needs { std.sys.Net, std.sys.
         }
     }
 
-    // Try custom 404.html at site root or /douze/404.html
+    // Try custom 404.html at site root, /bouze/404.html, or /douze/404.html
     let nf1 = std.path.join(root, "404.html")
     if serve_disk_file(fd, nf1, 404, "Not Found", is_head) { return }
-    let nf2 = std.path.join(root, "douze/404.html")
+    let nf2 = std.path.join(root, "bouze/404.html")
     if serve_disk_file(fd, nf2, 404, "Not Found", is_head) { return }
+    let nf3 = std.path.join(root, "douze/404.html")
+    if serve_disk_file(fd, nf3, 404, "Not Found", is_head) { return }
     send_text_response(fd, 404, "Not Found", "text/plain; charset=utf-8", "Not Found", is_head)
 }
 
@@ -127,24 +129,16 @@ priv fn send_text_response(fd: std.os.Fd, status: u32, reason: str, ct: str, bod
 }
 
 priv fn serve_content_type(path: str) -> str {
-    let ext = to_ascii_lower(vpath_ext(path))
-    match ext {
-        ".html" | ".htm" => "text/html; charset=utf-8"
-        ".css" => "text/css; charset=utf-8"
-        ".js" | ".mjs" => "text/javascript; charset=utf-8"
-        ".json" => "application/json; charset=utf-8"
-        ".xml" => "application/xml; charset=utf-8"
-        ".svg" => "image/svg+xml"
-        ".png" => "image/png"
-        ".jpg" | ".jpeg" => "image/jpeg"
-        ".webp" => "image/webp"
-        ".gif" => "image/gif"
-        ".ico" => "image/x-icon"
-        ".woff2" => "font/woff2"
-        ".woff" => "font/woff"
-        ".txt" => "text/plain; charset=utf-8"
-        ".md" => "text/markdown; charset=utf-8"
-        _ => "application/octet-stream"
+    let bare = std.mime.from_path(path) ?? "application/octet-stream"
+    let is_utf8_text = bare.starts_with("text/")
+        || bare == "application/json"
+        || bare == "application/xml"
+        || bare.ends_with("+json")
+        || (bare.ends_with("+xml") && bare != "image/svg+xml")
+    if is_utf8_text {
+        "$bare; charset=utf-8"
+    } else {
+        bare
     }
 }
 
@@ -196,7 +190,19 @@ priv fn url_percent_decode(s: str) -> str {
 }
 
 test "serve url sanitize and decode" {
-    assert sanitize_url_path("/douze/../douze/guide/") == "/douze/guide/"
+    assert sanitize_url_path("/bouze/../bouze/guide/") == "/bouze/guide/"
     assert sanitize_url_path("/../../etc/passwd") == "/etc/passwd"
-    assert url_percent_decode("/douze/hello%20world/") == "/douze/hello world/"
+    assert url_percent_decode("/bouze/hello%20world/") == "/bouze/hello world/"
+}
+
+test "serve content type" {
+    assert serve_content_type("/index.html") == "text/html; charset=utf-8"
+    assert serve_content_type("/app.mjs") == "text/javascript; charset=utf-8"
+    assert serve_content_type("/feed.xml") == "application/xml; charset=utf-8"
+    assert serve_content_type("/search.json") == "application/json; charset=utf-8"
+    assert serve_content_type("/logo.svg") == "image/svg+xml"
+    assert serve_content_type("/font.woff2") == "font/woff2"
+    assert serve_content_type("/photo.avif") == "image/avif"
+    assert serve_content_type("/mod.wasm") == "application/wasm"
+    assert serve_content_type("/unknown.binext") == "application/octet-stream"
 }

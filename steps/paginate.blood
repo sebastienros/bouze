@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// `uses: paginate`: expands files with `pagination:` metadata (supports `data`, `size`, `alias`,
 /// `resolve: values`, `reverse`, `by`, `format`, Liquid `title`/`description`/`permalink`, paged & grouped URLs).
@@ -7,7 +7,7 @@ pub fn run_paginate_step(
     move files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult fails { DouzeError } {
+) -> StepResult fails { BouzeError } {
     let default_pages = GlobSet.parse(["**/*.html", "**/*.md", "**/*.json", "**/*.liquid", "**/*.xml", "**/*.txt"])
     let match_set = if def.match_globs.is_empty() { default_pages } else { GlobSet.parse(def.match_globs) }
     let root = if def.with_opts.obj_get("root") is .Some(.Str(r)) && !r.is_empty() {
@@ -35,7 +35,7 @@ priv fn paginate_file(
     scopes: ScopeSet,
     ctx: BuildContext,
     root: str,
-) -> Vec<VirtualFile> fails { DouzeError } {
+) -> Vec<VirtualFile> fails { BouzeError } {
     let .Some(pag_node) = scopes.resolve(file.metadata, "pagination", .None) else {
         return [file.clone()]
     }
@@ -146,7 +146,7 @@ priv fn build_paginated_pages(
     root: str,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> Vec<VirtualFile> fails { DouzeError } {
+) -> Vec<VirtualFile> fails { BouzeError } {
     if items.is_empty() {
         return []
     }
@@ -264,7 +264,7 @@ priv fn render_paginated_text_key(
     key: str,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> Metadata fails { DouzeError } {
+) -> Metadata fails { BouzeError } {
     if meta.get_own(key) is .Some(.Str(text)) && text.contains("{{") {
         let r = render_liquid(text, scopes, meta, .None, ctx, .None, false, [])?
         meta.set(key, .Str(r.output))

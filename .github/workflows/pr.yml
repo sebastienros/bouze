@@ -1,0 +1,68 @@
+name: PR Checks
+
+on:
+  # Every pull request, documentation included: the checks build the documentation site with bouze.
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.os }}, ${{ matrix.rid }})
+    strategy:
+      matrix:
+        include:
+        - { os: ubuntu-latest, rid: linux-x64 }
+        - { os: macos-latest, rid: osx-arm64 }
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 0
+
+    - name: Install Blood
+      shell: bash
+      run: bash scripts/setup-blood.sh
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cache/blood
+          ~/Library/Caches/blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Fetch Blood packages
+      shell: bash
+      run: blood pkg fetch
+
+    - name: Check and test
+      shell: bash
+      run: |
+        blood check
+        blood test
+
+    - name: Build bouze release binary
+      shell: bash
+      run: |
+        blood build -o ./bouze
+        ls -lh ./bouze
+
+    # The documentation site (docs/) is built by this bouze on every platform, running
+    # check-markdown, check-code, check-links, highlight, minisearch, and sitemap.
+    - name: Build the documentation site
+      shell: bash
+      run: ./bouze -s docs --no-cache --plain
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      if: matrix.os == 'ubuntu-latest'
+      with:
+        name: docs-site
+        path: docs/_site/bouze
+        retention-days: 7

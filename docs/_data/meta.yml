@@ -1,0 +1,7 @@
+title: Bouze
+tagline: Pure-Blood, parallel static site generator compatible with Douze
+base: /bouze/
+repo: https://github.com/sebastienros/bouze
+douze_repo: https://github.com/sebastienros/douze
+edit: https://github.com/sebastienros/bouze/edit/main/docs/
+index_pages: [/bouze/guide/, /bouze/reference/]

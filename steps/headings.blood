@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct FoundHeading {
     pub depth: u8,
@@ -47,7 +47,7 @@ pub fn heading_slug(text: str) -> str {
 pub fn run_headings_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
-) -> StepResult needs { std.tasks.Tasks } fails { DouzeError } {
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     run_headings_step_par(def, move files, 0u64)?
 }
 
@@ -55,7 +55,7 @@ pub fn run_headings_step_par(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
     parallelism: u64,
-) -> StepResult needs { std.tasks.Tasks } fails { DouzeError } {
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
 

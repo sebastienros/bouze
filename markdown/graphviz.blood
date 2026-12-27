@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct DotNode {
     pub id: str,

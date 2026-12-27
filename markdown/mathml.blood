@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Render a LaTeX math expression to MathML using Blood's `math.tex` parser.
 pub fn render_latex_to_mathml(latex: str, display_block: bool) -> str {

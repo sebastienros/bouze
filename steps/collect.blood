@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct CollectItem {
     pub node: Node,
@@ -17,7 +17,7 @@ pub fn run_collect_step(
     files: Vec<VirtualFile>,
     scopes: ScopeSet,
     _ctx: BuildContext,
-) -> StepResult fails { DouzeError } {
+) -> StepResult fails { BouzeError } {
     let name = if def.with_opts.obj_get("name") is .Some(.Str(s)) && !s.is_empty() { s } else { "collections" }
     let include_content = def.with_opts.obj_get("content") == .Some(.Bool(true))
     let default_pages = GlobSet.parse(["**/*.html", "**/*.md"])

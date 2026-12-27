@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Convert an output path to its URL (`/post/index.md` -> `/post/index.html`).
 pub fn permalink_url_of(path: str) -> str {
@@ -75,7 +75,7 @@ pub fn resolve_permalink(
     scopes: ScopeSet,
     ctx: BuildContext,
     root_in: str,
-) -> Option<str> fails { DouzeError } {
+) -> Option<str> fails { BouzeError } {
     let root = root_in.clone()
     let is_resolved = false
     if meta.get_own("permalink:base") is .Some(.Str(saved_root)) {
@@ -126,7 +126,7 @@ pub fn run_permalink_step(
     move files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult needs { std.tasks.Tasks } fails { DouzeError } {
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let root = if def.with_opts.obj_get("root") is .Some(.Str(r)) && !r.is_empty() {
         vpath_dir(r)
     } else {
@@ -193,7 +193,7 @@ priv fn process_permalink_file(
     scopes: ScopeSet,
     ctx: BuildContext,
     mut dropped: bool,
-) fails { DouzeError } {
+) fails { BouzeError } {
     if has_match && !match_set.is_match(f.path) {
         return
     }

@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Pure-Blood declarative YAML `chart` fence renderer -> inline SVG (bar, line, pie).
 pub fn render_chart_svg(yaml_src: str, fallback_title: str) -> str {

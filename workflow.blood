@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 pub struct AsideOptions {
     pub tag: str,
@@ -177,7 +177,7 @@ pub fn is_valid_step_name(name: str) -> bool {
     true
 }
 
-priv fn read_str_or_list(n: Node, field: str, step: str) -> Vec<str> fails { DouzeError } {
+priv fn read_str_or_list(n: Node, field: str, step: str) -> Vec<str> fails { BouzeError } {
     match n {
         .Str(s) => [s.clone()]
         .List(items) => {
@@ -195,7 +195,7 @@ priv fn read_str_or_list(n: Node, field: str, step: str) -> Vec<str> fails { Dou
 }
 
 /// Load and validate a `douze.yml` workflow document.
-pub fn load_workflow_yaml(text: str, source_file: str) -> LoadedWorkflow fails { DouzeError } {
+pub fn load_workflow_yaml(text: str, source_file: str) -> LoadedWorkflow fails { BouzeError } {
     let root = parse_yaml(text)?
     let site = SiteOptions.default()
     let md_opts = MarkdownOptions.default()
@@ -232,7 +232,7 @@ pub fn load_workflow_yaml(text: str, source_file: str) -> LoadedWorkflow fails {
     LoadedWorkflow { site, markdown: md_opts, workflow: wf }
 }
 
-priv fn parse_site_section(val: Node, mut site: SiteOptions) fails { DouzeError } {
+priv fn parse_site_section(val: Node, mut site: SiteOptions) fails { BouzeError } {
     let .Obj(entries) = val else {
         fail err("'site' must be a mapping")
     }
@@ -276,7 +276,7 @@ priv fn parse_site_section(val: Node, mut site: SiteOptions) fails { DouzeError 
     }
 }
 
-priv fn parse_markdown_section(val: Node, mut md_opts: MarkdownOptions) fails { DouzeError } {
+priv fn parse_markdown_section(val: Node, mut md_opts: MarkdownOptions) fails { BouzeError } {
     let .Obj(entries) = val else {
         fail err("'markdown' must be a mapping")
     }
@@ -390,7 +390,7 @@ priv fn parse_markdown_section(val: Node, mut md_opts: MarkdownOptions) fails { 
     }
 }
 
-priv fn parse_steps_section(val: Node, mut steps: Vec<StepDefinition>) fails { DouzeError } {
+priv fn parse_steps_section(val: Node, mut steps: Vec<StepDefinition>) fails { BouzeError } {
     let .Obj(entries) = val else {
         fail err("'steps' must be a mapping")
     }
@@ -535,7 +535,7 @@ pub fn default_workflow(site: SiteOptions) -> WorkflowDefinition {
 }
 
 /// Topologically sort steps (Kahn's algorithm preserving definition order) and verify DAG validity.
-pub fn topo_sort_steps(wf: WorkflowDefinition) -> Vec<u64> fails { DouzeError } {
+pub fn topo_sort_steps(wf: WorkflowDefinition) -> Vec<u64> fails { BouzeError } {
     let n = wf.steps.len()
     let name_to_idx: Map<str, u64> = Map.new()
     for i in 0..n {

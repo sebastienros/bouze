@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// A single compiled glob rule (with optional leading `!` negation).
 pub struct GlobRule {

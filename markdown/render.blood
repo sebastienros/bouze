@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 pub struct MarkdownRenderOutput {
     pub html: str,
@@ -6,7 +6,7 @@ pub struct MarkdownRenderOutput {
     pub has_math: bool,
 }
 
-/// Full Douze Markdown renderer wrapping Blood's `md` package with Douze extensions:
+/// Full Bouze Markdown renderer wrapping Blood's `md` package with Douze-compatible extensions:
 /// - `::::tabs[Group]` / `:::tab[Label]`
 /// - `:::note[Title]` / `:::tip` / `:::caution` / `:::danger` custom containers
 /// - `> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]` GitHub alerts
@@ -41,17 +41,17 @@ priv fn needs_md_preprocess(src: str, math_enabled: bool) -> bool {
     false
 }
 
-pub fn render_douze_markdown(
+pub fn render_bouze_markdown(
     src: str,
     file_source_path: str,
     scopes: ScopeSet,
     opts: MarkdownOptions,
 ) -> MarkdownRenderOutput {
     let sources_map = build_sources_map(scopes)
-    render_douze_markdown_with_sources(src, file_source_path, sources_map, opts)
+    render_bouze_markdown_with_sources(src, file_source_path, sources_map, opts)
 }
 
-pub fn render_douze_markdown_with_sources(
+pub fn render_bouze_markdown_with_sources(
     src: str,
     file_source_path: str,
     sources_map: Map<str, str>,

@@ -1,0 +1,1008 @@
+namespace bouze
+
+@derive(Copy, std.Eq)
+pub enum CodeMetaKind {
+    Str,
+    Bool,
+    Range,
+    Regex,
+}
+
+pub struct CodeMetaOption {
+    pub index: u64,
+    pub key: str,
+    pub kind: CodeMetaKind,
+    pub value: str,
+    pub bool_val: bool,
+}
+
+pub struct CodeMeta {
+    pub raw: str,
+    pub options: Vec<CodeMetaOption>,
+}
+
+pub fn code_meta_parse(meta: str) -> CodeMeta {
+    if meta.trim().is_empty() {
+        return CodeMeta { raw: meta.clone(), options: [] }
+    }
+    let options: Vec<CodeMetaOption> = []
+    let n = meta.len()
+    let i: u64 = 0
+
+    while i < n {
+        // Skip whitespace
+        while i < n && is_ascii_ws(meta.byte(i)) { i = i + 1 }
+        if i >= n { break }
+
+        let opt_start = i
+        let b = meta.byte(i)
+
+        // Bare delimited option: "...", '...', /.../, {...}
+        if b == '"' || b == '\'' || b == '/' || b == '{' {
+            let close_ch = if b == '{' { '}' } else { b }
+            let (val, next_i) = read_delimited_meta(meta, i + 1, close_ch)
+            let kind: CodeMetaKind = if b == '/' { .Regex } else if b == '{' { .Range } else { .Str }
+            options.push(CodeMetaOption { index: opt_start, key: "", kind: kind, value: move val, bool_val: true })
+            i = next_i
+            continue
+        }
+
+        // Read key or bare word up to whitespace or `=`
+        let key_start = i
+        while i < n && !is_ascii_ws(meta.byte(i)) && meta.byte(i) != '=' {
+            i = i + 1
+        }
+        let key = meta[key_start..i].clone()
+
+        // Peek past optional whitespace for `=`
+        let j = i
+        while j < n && is_ascii_ws(meta.byte(j)) { j = j + 1 }
+        if j < n && meta.byte(j) == '=' {
+            i = j + 1
+            while i < n && is_ascii_ws(meta.byte(i)) { i = i + 1 }
+            if i >= n {
+                options.push(CodeMetaOption { index: opt_start, key: move key, kind: .Str, value: "", bool_val: true })
+                break
+            }
+            let vb = meta.byte(i)
+            if vb == '"' || vb == '\'' || vb == '/' || vb == '{' {
+                let close_ch = if vb == '{' { '}' } else { vb }
+                let (val, next_i) = read_delimited_meta(meta, i + 1, close_ch)
+                let kind: CodeMetaKind = if vb == '/' { .Regex } else if vb == '{' { .Range } else { .Str }
+                options.push(CodeMetaOption { index: opt_start, key: move key, kind: kind, value: move val, bool_val: true })
+                i = next_i
+            } else {
+                let v_start = i
+                while i < n && !is_ascii_ws(meta.byte(i)) { i = i + 1 }
+                let v = meta[v_start..i].clone()
+                if v == "true" || v == "false" {
+                    options.push(CodeMetaOption { index: opt_start, key: move key, kind: .Bool, value: "", bool_val: v == "true" })
+                } else {
+                    options.push(CodeMetaOption { index: opt_start, key: move key, kind: .Str, value: move v, bool_val: true })
+                }
+            }
+        } else {
+            options.push(CodeMetaOption { index: opt_start, key: move key, kind: .Bool, value: "", bool_val: true })
+        }
+    }
+
+    CodeMeta { raw: meta.clone(), options: move options }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn read_delimited_meta(s: str, start: u64, close_ch: u8) -> (str, u64) {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(32)
+    let i = start
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == '\\' || nxt == close_ch {
+                out.push_byte(nxt)
+            } else {
+                out.push_byte('\\')
+                out.push_byte(nxt)
+            }
+            i = i + 2
+            continue
+        }
+        if ch == close_ch {
+            return (out.to_str() ?? "", i + 1)
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+    (out.to_str() ?? "", n)
+}
+
+pub fn CodeMeta.get_str(m: CodeMeta, key: str) -> Option<str> {
+    let low_key = to_ascii_lower(key)
+    let i = m.options.len()
+    while i > 0u64 {
+        i = i - 1
+        let opt = m.options[i]
+        if (opt.kind is .Str) && to_ascii_lower(opt.key) == low_key {
+            return .Some(opt.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn CodeMeta.get_bool(m: CodeMeta, key: str) -> Option<bool> {
+    let low_key = to_ascii_lower(key)
+    let i = m.options.len()
+    while i > 0u64 {
+        i = i - 1
+        let opt = m.options[i]
+        if (opt.kind is .Bool) && to_ascii_lower(opt.key) == low_key {
+            return .Some(opt.bool_val)
+        }
+    }
+    .None
+}
+
+pub fn CodeMeta.get_int(m: CodeMeta, key: str) -> Option<i64> {
+    let low_key = to_ascii_lower(key)
+    let i = m.options.len()
+    while i > 0u64 {
+        i = i - 1
+        let opt = m.options[i]
+        if (opt.kind is .Str || opt.kind is .Range) && to_ascii_lower(opt.key) == low_key {
+            let trimmed = opt.value.trim()
+            let parsed: Option<i64> = try { std.num.parse_i64(trimmed)? }
+            if parsed is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+pub fn CodeMeta.get_ranges(m: CodeMeta, key: str) -> Vec<str> {
+    let low_key = to_ascii_lower(key)
+    let out: Vec<str> = []
+    for opt in m.options {
+        if (opt.kind is .Range) && to_ascii_lower(opt.key) == low_key {
+            out.push(opt.value.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Highlight settings & block rendering matching Douze
+// ---------------------------------------------------------------------------
+
+pub struct HighlightSettings {
+    pub marker_bgs: Map<str, Vec<TmColor>>,
+    pub theme_bgs: Vec<TmColor>,
+    pub min_contrast: f64,
+    pub title_from_comment: bool,
+    pub copy_terminal_without_comments: bool,
+    pub line_numbers: bool,
+    pub tab_width: u64,
+}
+
+pub fn is_terminal_language(lang_low: str) -> bool {
+    match lang_low {
+        "ansi" | "bash" | "bat" | "batch" | "cmd" | "console" | "fish"
+        | "nu" | "nushell" | "powershell" | "ps" | "ps1" | "psd1" | "psm1"
+        | "sh" | "shell" | "shellscript" | "shellsession" | "zsh" => true
+        _ => false
+    }
+}
+
+priv fn is_shell_language(lang_low: str) -> bool {
+    match lang_low {
+        "shellscript" | "shell" | "bash" | "sh" | "zsh" | "nu" | "nushell" => true
+        _ => false
+    }
+}
+
+priv fn canonical_marker_type(key: str) -> str {
+    let k = to_ascii_lower(key)
+    if k == "ins" || k == "add" { "ins" }
+    else if k == "del" || k == "rem" { "del" }
+    else { "mark" }
+}
+
+priv fn marker_rank(t: str) -> i32 {
+    if t == "ins" { 2i32 }
+    else if t == "del" { 1i32 }
+    else if t == "mark" { 0i32 }
+    else { -1i32 }
+}
+
+priv struct LineMarkerEntry {
+    mtype: str,
+    label: str,
+}
+
+priv struct InlineMarkerDef {
+    mtype: str,
+    text: str,
+    rx: Option<regex.PcreMatcher>,
+}
+
+priv struct InlineMarkerSpan {
+    start: u64,
+    end: u64,
+    mtype: str,
+}
+
+priv struct CodeLineState {
+    text: str,
+    markers: Vec<LineMarkerEntry>,
+    orig_id: u64,
+}
+
+priv struct CollapsedSection {
+    from_idx: u64, // 0-based inclusive
+    to_idx: u64,   // 0-based inclusive
+}
+
+priv fn trim_end_ascii(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn expand_tabs(s: str, tab_width: u64) -> str {
+    if tab_width == 0u64 || !s.contains("\t") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let col: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\t' {
+            let spaces = tab_width - (col % tab_width)
+            for _ in 0..spaces {
+                out.push_byte(' ')
+            }
+            col = col + spaces
+        } else {
+            out.push_byte(ch)
+            if ch == '\n' {
+                col = 0
+            } else {
+                col = col + 1
+            }
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_label_prefix(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 3u64 && (trimmed.byte(0) == '"' || trimmed.byte(0) == '\'') {
+        let q = trimmed.byte(0)
+        let close_opt: Option<u64> = try { trimmed.find_from(if q == '"' { "\"" } else { "'" }, 1u64)? }
+        if close_opt is .Some(cl) && cl + 1 < trimmed.len() && trimmed.byte(cl + 1) == ':' {
+            let label = trimmed[1..cl].clone()
+            let rest = trimmed[cl + 2..trimmed.len()].trim().clone()
+            return (move label, move rest)
+        }
+    }
+    ("", raw.clone())
+}
+
+/// Parse a line range string like `1,3-5,8` into 1-based line numbers.
+priv fn parse_line_ranges(spec: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in split_by_byte(spec, ',') {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let dash_opt: Option<u64> = try { t.find_from("-", 1u64)? }
+        if dash_opt is .Some(dp) {
+            let a_opt: Option<i64> = try { std.num.parse_i64(t[0..dp].trim())? }
+            let b_opt: Option<i64> = try { std.num.parse_i64(t[dp + 1..t.len()].trim())? }
+            if a_opt is .Some(a) && b_opt is .Some(b) {
+                if a <= b && b - a < 10000i64 {
+                    let v = a
+                    while v <= b {
+                        out.push(v)
+                        v = v + 1i64
+                    }
+                }
+            }
+        } else {
+            let n_opt: Option<i64> = try { std.num.parse_i64(t)? }
+            if n_opt is .Some(nv) {
+                out.push(nv)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_collapse_ranges(spec: str) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for part in split_by_byte(spec, ',') {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let dash_opt: Option<u64> = try { t.find_from("-", 1u64)? }
+        if dash_opt is .Some(dp) {
+            let a_opt: Option<i64> = try { std.num.parse_i64(t[0..dp].trim())? }
+            let b_opt: Option<i64> = try { std.num.parse_i64(t[dp + 1..t.len()].trim())? }
+            if a_opt is .Some(a) && b_opt is .Some(b) && a <= b {
+                out.push((a, b))
+            }
+        } else {
+            let n_opt: Option<i64> = try { std.num.parse_i64(t)? }
+            if n_opt is .Some(nv) {
+                out.push((nv, nv))
+            }
+        }
+    }
+    out
+}
+
+priv fn is_real_diff_line(line: str) -> bool {
+    if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("*** ") || line.starts_with("@@ ") {
+        return true
+    }
+    false
+}
+
+priv fn is_known_file_ext(ext: str) -> bool {
+    match ext {
+        "asm" | "astro" | "bat" | "blood" | "c" | "cc" | "cjs" | "clj" | "cmd" | "cpp" | "cs"
+        | "cshtml" | "css" | "csx" | "cts" | "cu" | "cxx" | "dart" | "elm" | "erl" | "ex" | "exs"
+        | "fs" | "fsi" | "fsx" | "glsl" | "go" | "graphql" | "groovy" | "h" | "hh" | "hlsl" | "hpp"
+        | "hs" | "htm" | "html" | "java" | "jl" | "js" | "jsx" | "kt" | "kts" | "less" | "liquid"
+        | "lua" | "m" | "mjs" | "ml" | "mm" | "mts" | "nim" | "pas" | "php" | "pl" | "proto" | "ps1"
+        | "psd1" | "psm1" | "py" | "pyi" | "pyx" | "r" | "R" | "razor" | "rb" | "rs" | "sass"
+        | "scala" | "scss" | "sh" | "sol" | "sql" | "svelte" | "swift" | "ts" | "tsx" | "vb" | "vue"
+        | "wgsl" | "xaml" | "zig" | "bicep" | "cfg" | "cmake" | "conf" | "config" | "csproj" | "csv"
+        | "env" | "fsproj" | "gradle" | "hcl" | "http" | "ini" | "ipynb" | "json" | "json5" | "jsonc"
+        | "jsonl" | "lock" | "mk" | "mod" | "nix" | "nuspec" | "properties" | "props" | "resx"
+        | "ruleset" | "sln" | "slnx" | "sum" | "svg" | "targets" | "tf" | "tfvars" | "toml"
+        | "vbproj" | "xml" | "xsd" | "xsl" | "xslt" | "yaml" | "yml" | "adoc" | "log" | "markdown"
+        | "md" | "mdx" | "rst" | "tex" | "txt" => true
+        _ => false
+    }
+}
+
+/// Extract a filename from a leading comment like `// src/app.ts`, `# config.yml`, `<!-- index.html -->`, `/* a.css */`.
+priv fn filename_from_comment(line: str, lang: str) -> Option<str> {
+    let t = line.trim()
+    if t.len() < 3u64 { return .None }
+    let inner = if t.starts_with("//") {
+        t[2..t.len()].trim().clone()
+    } else if t.starts_with("/*") && t.ends_with("*/") && t.len() >= 4u64 {
+        t[2..t.len() - 2].trim().clone()
+    } else if t.starts_with("<!--") && t.ends_with("-->") && t.len() >= 7u64 {
+        t[4..t.len() - 3].trim().clone()
+    } else if t.starts_with("#") && !t.starts_with("#!") {
+        t[1..t.len()].trim().clone()
+    } else {
+        return .None
+    }
+
+    if inner.is_empty() { return .None }
+    // Optional prefix before `:` (e.g. `file: config.yml`), ignoring `@filename:` and `http://`
+    let name = inner.clone()
+    let prefix = ""
+    let colon_opt: Option<u64> = try { inner.find(":")? }
+    if colon_opt is .Some(cp) {
+        let after = inner[cp + 1..inner.len()]
+        if !after.starts_with("//") {
+            let pfx = inner[0..cp].trim()
+            if to_ascii_lower(pfx) == "@filename" { return .None }
+            // Don't strip Windows drive letter like C:\foo
+            if !(cp == 1u64 && ((inner.byte(0) >= 'a' && inner.byte(0) <= 'z') || (inner.byte(0) >= 'A' && inner.byte(0) <= 'Z'))) {
+                prefix = pfx.clone()
+                name = after.trim().clone()
+            }
+        }
+    }
+
+    if name.is_empty() || name.contains(" ") || name.contains("\t") { return .None }
+    if name.starts_with("..") && !name.starts_with("../") && !name.starts_with("..\\") { return .None }
+
+    // Must contain at least one char that is not `.`, `:`, `/`, `\`, `~`
+    let has_non_path = false
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch != '.' && ch != ':' && ch != '/' && ch != '\\' && ch != '~' {
+            has_non_path = true
+            break
+        }
+    }
+    if !has_non_path { return .None }
+
+    // Check extension or typical path start / dotfile
+    let base = name.clone()
+    let slash_pos: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' {
+            slash_pos = .Some(i)
+        }
+    }
+    if slash_pos is .Some(sp) {
+        base = name[sp + 1..name.len()].clone()
+    }
+
+    let typical_start = name.starts_with("/") || name.starts_with("./") || name.starts_with("~/")
+    let dot_file = base.starts_with(".") && base.len() > 1u64 && base.byte(1) >= 'a' && base.byte(1) <= 'z'
+    if (typical_start || dot_file) && (prefix.is_empty() || is_terminal_language(lang)) {
+        return .Some(move name)
+    }
+
+    let dot_pos: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '.' { dot_pos = .Some(i) }
+    }
+    let .Some(dp) = dot_pos else { return .None }
+    if dp + 1 >= base.len() { return .None }
+    let ext = base[dp + 1..base.len()].clone()
+    let ext_low = to_ascii_lower(ext)
+    if ext_low == lang || is_known_file_ext(ext) || is_known_file_ext(ext_low) {
+        return .Some(move name)
+    }
+    .None
+}
+
+priv fn extract_filename_comment(mut lines: Vec<CodeLineState>, lang: str) -> Option<str> {
+    let limit = if lines.len() < 4u64 { lines.len() } else { 4u64 }
+    for i in 0..limit {
+        let t = lines[i].text.trim()
+        if t.is_empty() { continue }
+        if filename_from_comment(lines[i].text, lang) is .Some(fname) {
+            // Remove line i (and an immediately following blank line if present)
+            let remove_count: u64 = if i + 1 < lines.len() && lines[i + 1].text.trim().is_empty() { 2u64 } else { 1u64 }
+            let next: Vec<CodeLineState> = Vec.with_capacity(lines.len() - remove_count)
+            for j in 0..lines.len() {
+                if j < i || j >= i + remove_count {
+                    next.push(lines[j].clone())
+                }
+            }
+            lines = move next
+            return .Some(move fname)
+        }
+        // Only check the first non-empty comment lines (stop at first real code line)
+        if !t.starts_with("//") && !t.starts_with("#") && !t.starts_with("/*") && !t.starts_with("<!--") {
+            break
+        }
+    }
+    .None
+}
+
+priv fn strip_terminal_comments(code: str) -> str {
+    let lines = split_by_byte(code, '\n')
+    let kept: Vec<str> = []
+    for ln in lines {
+        if !ln.trim().starts_with("#") {
+            kept.push(ln.clone())
+        }
+    }
+    std.text.join(kept, "\n").trim().clone()
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i = i + 1
+    }
+    i
+}
+
+priv fn adjust_styles_for_marker(
+    styles: [TmTokenStyle],
+    marker: str,
+    settings: HighlightSettings,
+) -> str {
+    if marker.is_empty() || settings.min_contrast <= 0.0 {
+        return format_token_styles(styles)
+    }
+    let m_cols_opt = settings.marker_bgs.get_view(marker)
+    let .Some(m_cols) = m_cols_opt else {
+        return format_token_styles(styles)
+    }
+    let adjusted: Vec<TmTokenStyle> = Vec.with_capacity(styles.len)
+    for t in 0..styles.len {
+        let st = styles[t]
+        if t < m_cols.len() && t < settings.theme_bgs.len() {
+            let eff_bg = m_cols[t].on_background(settings.theme_bgs[t])
+            let fixed_hex = if tm_color_try_parse(st.color) is .Some(fg_col) {
+                tm_color_ensure_contrast(fg_col, eff_bg, settings.min_contrast, 22.0)
+            } else {
+                st.color.clone()
+            }
+            adjusted.push(TmTokenStyle { color: move fixed_hex, font_style: st.font_style })
+        } else {
+            adjusted.push(st.clone())
+        }
+    }
+    format_token_styles(adjusted)
+}
+
+priv fn find_inline_markers(text: str, defs: [InlineMarkerDef], mut sc: regex.PcreScratch) -> Vec<InlineMarkerSpan> {
+    let raw: Vec<InlineMarkerSpan> = []
+    let bytes = std.bytes.of_str(text)
+    for def in defs {
+        if !def.text.is_empty() {
+            let at: u64 = 0
+            let needle = def.text
+            let nlen = needle.len()
+            while at + nlen <= text.len() {
+                let f_opt: Option<u64> = try { text.find_from(needle, at)? }
+                let .Some(pos) = f_opt else { break }
+                raw.push(InlineMarkerSpan { start: pos, end: pos + nlen, mtype: def.mtype.clone() })
+                at = pos + nlen
+            }
+        } else if def.rx is .Some(m) {
+            let at: u64 = 0
+            while at <= bytes.len() {
+                let res = m.captures_at_scratch(bytes, at, mut sc)
+                let .Some(caps) = res else { break }
+                if caps.is_empty() { break }
+                let .Some(sp0) = caps[0] else { break }
+                let pushed_group = false
+                if caps.len() > 1u64 {
+                    for g in 1..caps.len() {
+                        if caps[g] is .Some(sg) && sg.hi > sg.lo {
+                            raw.push(InlineMarkerSpan { start: sg.lo, end: sg.hi, mtype: def.mtype.clone() })
+                            pushed_group = true
+                        }
+                    }
+                }
+                if !pushed_group && sp0.hi > sp0.lo {
+                    raw.push(InlineMarkerSpan { start: sp0.lo, end: sp0.hi, mtype: def.mtype.clone() })
+                }
+                if sp0.hi > at {
+                    at = sp0.hi
+                } else if sp0.hi < bytes.len() {
+                    at = next_utf8_scalar(bytes, sp0.hi, bytes.len())
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if raw.is_empty() { return raw }
+    raw.sort_by(|a, b| {
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end > b.end { .Less }
+        else if a.end < b.end { .Greater }
+        else { .Equal }
+    })
+    // Keep non-overlapping spans (earlier start wins)
+    let out: Vec<InlineMarkerSpan> = []
+    let last_end: u64 = 0
+    for sp in move raw {
+        if sp.start >= last_end && sp.end > sp.start {
+            last_end = sp.end
+            out.push(move sp)
+        }
+    }
+    out
+}
+
+priv fn render_styled_line(
+    mut out: std.bytes.Bytes,
+    text: str,
+    tokens: [TmToken],
+    line_marker: str,
+    inline_spans: [InlineMarkerSpan],
+    settings: HighlightSettings,
+) {
+    if text.is_empty() { return }
+    let raw_bytes = std.bytes.of_str(text)
+    let ind = leading_spaces(text)
+    if ind > 0u64 {
+        out.push_str("<span class=\"indent\">")
+        push_html_encoded_attr_bytes(mut out, raw_bytes[0..ind])
+        out.push_str("</span>")
+        if ind >= text.len() { return }
+    }
+
+    if inline_spans.len == 0u64 {
+        let adjust = !line_marker.is_empty() && settings.min_contrast > 0.0
+        let pos = ind
+        for tok in tokens {
+            if tok.end <= pos { continue }
+            if tok.start > pos {
+                // Gap before token
+                let gap_end = if tok.start <= text.len() { tok.start } else { text.len() }
+                if gap_end > pos {
+                    push_html_encoded_attr_bytes(mut out, raw_bytes[pos..gap_end])
+                }
+                pos = gap_end
+            }
+            let s = if tok.start > pos { tok.start } else { pos }
+            let e = if tok.end <= text.len() { tok.end } else { text.len() }
+            if e <= s { continue }
+            let css = if adjust {
+                adjust_styles_for_marker(tok.styles, line_marker, settings)
+            } else {
+                tok.css.clone()
+            }
+            out.push_str("<span style=\"")
+            out.push_str(css)
+            out.push_str("\">")
+            push_html_encoded_attr_bytes(mut out, raw_bytes[s..e])
+            out.push_str("</span>")
+            pos = e
+        }
+        if pos < text.len() {
+            push_html_encoded_attr_bytes(mut out, raw_bytes[pos..text.len()])
+        }
+        return
+    }
+
+    // With inline markers: split at inline marker boundaries and wrap marked ranges in <mark>/<ins>/<del>
+    let pos = ind
+    let mi: u64 = 0
+    while pos < text.len() {
+        while mi < inline_spans.len && inline_spans[mi].end <= pos {
+            mi = mi + 1
+        }
+        let in_marker = mi < inline_spans.len && inline_spans[mi].start <= pos && pos < inline_spans[mi].end
+        let seg_end = if in_marker {
+            if inline_spans[mi].end <= text.len() { inline_spans[mi].end } else { text.len() }
+        } else if mi < inline_spans.len && inline_spans[mi].start > pos {
+            if inline_spans[mi].start <= text.len() { inline_spans[mi].start } else { text.len() }
+        } else {
+            text.len()
+        }
+        let active_marker = if in_marker { inline_spans[mi].mtype.clone() } else { line_marker.clone() }
+        if in_marker {
+            out.push_byte('<')
+            out.push_str(inline_spans[mi].mtype)
+            out.push_byte('>')
+        }
+        let adjust = !active_marker.is_empty() && settings.min_contrast > 0.0
+        let cur = pos
+        for tok in tokens {
+            if tok.end <= cur { continue }
+            if tok.start >= seg_end { break }
+            let s = if tok.start > cur { tok.start } else { cur }
+            let e = if tok.end < seg_end { tok.end } else { seg_end }
+            if s > cur {
+                push_html_encoded_attr_bytes(mut out, raw_bytes[cur..s])
+            }
+            if e > s {
+                let css = if adjust {
+                    adjust_styles_for_marker(tok.styles, active_marker, settings)
+                } else {
+                    tok.css.clone()
+                }
+                out.push_str("<span style=\"")
+                out.push_str(css)
+                out.push_str("\">")
+                push_html_encoded_attr_bytes(mut out, raw_bytes[s..e])
+                out.push_str("</span>")
+                cur = e
+            }
+        }
+        if cur < seg_end {
+            push_html_encoded_attr_bytes(mut out, raw_bytes[cur..seg_end])
+        }
+        if in_marker {
+            out.push_str("</")
+            out.push_str(inline_spans[mi].mtype)
+            out.push_byte('>')
+        }
+        pos = seg_end
+    }
+}
+
+/// Render a highlighted `<figure class="code ...">...</figure>` block matching Douze's markup and options.
+pub fn render_highlighted_code_block(
+    mut out: std.bytes.Bytes,
+    eng: TmEngine,
+    mut worker: TmWorker,
+    raw_lang: str,
+    meta_str: str,
+    raw_code: str,
+    settings: HighlightSettings,
+) {
+    let options = code_meta_parse(meta_str)
+    let lang_low = to_ascii_lower(raw_lang)
+    let normalized = raw_code.replace("\r\n", "\n")
+    let expanded = if settings.tab_width > 0u64 { expand_tabs(normalized, settings.tab_width) } else { move normalized }
+    let raw_lines = split_by_byte(expanded, '\n')
+
+    // Trim leading/trailing blank lines (matching Douze)
+    let first: u64 = 0
+    let last_plus_one: u64 = raw_lines.len()
+    while first < last_plus_one && trim_end_ascii(raw_lines[first]).is_empty() {
+        first = first + 1
+    }
+    while last_plus_one > first && trim_end_ascii(raw_lines[last_plus_one - 1]).is_empty() {
+        last_plus_one = last_plus_one - 1
+    }
+
+    let lines: Vec<CodeLineState> = Vec.with_capacity(last_plus_one - first)
+    for i in first..last_plus_one {
+        lines.push(CodeLineState {
+            text: trim_end_ascii(raw_lines[i]),
+            markers: [],
+            orig_id: i - first,
+        })
+    }
+
+    let use_diff = false
+    if lang_low == "diff" {
+        if options.get_str("lang") is .Some(dl) {
+            lang_low = to_ascii_lower(dl)
+            use_diff = true
+        }
+    }
+    if options.get_bool("useDiffSyntax") is .Some(ud) {
+        use_diff = ud
+    }
+
+    let title = options.get_str("title") ?? ""
+    let frame_opt = options.get_str("frame") ?? "auto"
+    let frame_low = to_ascii_lower(frame_opt)
+    let frame = if frame_low == "code" || frame_low == "terminal" || frame_low == "none" { frame_low } else { "auto" }
+    let wrap = options.get_bool("wrap") ?? false
+    let show_line_numbers = options.get_bool("showLineNumbers") ?? settings.line_numbers
+    let start_line_num = options.get_int("startLineNumber") ?? 1i64
+
+    let inline_defs: Vec<InlineMarkerDef> = []
+    for opt in options.options {
+        let lk = to_ascii_lower(opt.key)
+        if lk == "" || lk == "mark" || lk == "ins" || lk == "del" || lk == "add" || lk == "rem" {
+            let mtype = canonical_marker_type(if lk.is_empty() { "mark" } else { lk })
+            match opt.kind {
+                .Str => {
+                    if !opt.value.is_empty() {
+                        inline_defs.push(InlineMarkerDef { mtype: move mtype, text: opt.value.clone(), rx: .None })
+                    }
+                }
+                .Regex => {
+                    if !opt.value.is_empty() {
+                        let m_opt: Option<regex.PcreMatcher> = try { regex.compile_pcre(opt.value)? }
+                        if m_opt is .Some(m) {
+                            inline_defs.push(InlineMarkerDef { mtype: move mtype, text: "", rx: .Some(move m) })
+                        }
+                    }
+                }
+                .Range => {
+                    let (label, rspec) = parse_label_prefix(opt.value)
+                    let nums = parse_line_ranges(rspec)
+                    for ni in 0..nums.len() {
+                        let idx = nums[ni] - 1i64
+                        if idx >= 0i64 && idx.to_u64() < lines.len() {
+                            let lbl = if ni == 0u64 || nums[ni] - nums[ni - 1] != 1i64 { label.clone() } else { "" }
+                            lines[idx.to_u64()].markers.push(LineMarkerEntry { mtype: mtype.clone(), label: move lbl })
+                        }
+                    }
+                }
+                .Bool => {}
+            }
+        }
+    }
+
+    // Track collapsed sections by orig_id so they survive title-from-comment line removal
+    let collapse_orig_ranges: Vec<(u64, u64)> = []
+    for cr in options.get_ranges("collapse") {
+        for pair in parse_collapse_ranges(cr) {
+            let (a, b) = pair
+            if a >= 1i64 && b >= a {
+                collapse_orig_ranges.push(((a - 1i64).to_u64(), (b - 1i64).to_u64()))
+            }
+        }
+    }
+
+    // Diff syntax: strip leading +/- and mark lines as ins/del unless it looks like a real unified diff
+    if lang_low == "diff" || use_diff {
+        let real_diff = false
+        let check_n = if lines.len() < 4u64 { lines.len() } else { 4u64 }
+        for i in 0..check_n {
+            if is_real_diff_line(lines[i].text) {
+                real_diff = true
+                break
+            }
+        }
+        if !real_diff {
+            for i in 0..lines.len() {
+                let ln = lines[i].text
+                if ln.starts_with("+") && !ln.starts_with("++") {
+                    lines[i].text = ln[1..ln.len()].clone()
+                    lines[i].markers.push(LineMarkerEntry { mtype: "ins", label: "" })
+                } else if ln.starts_with("-") && !ln.starts_with("--") {
+                    lines[i].text = ln[1..ln.len()].clone()
+                    lines[i].markers.push(LineMarkerEntry { mtype: "del", label: "" })
+                } else if ln.starts_with(" ") {
+                    lines[i].text = ln[1..ln.len()].clone()
+                }
+            }
+        }
+    }
+
+    // Title from leading filename comment
+    if title.is_empty() && frame != "none" && settings.title_from_comment {
+        if extract_filename_comment(mut lines, lang_low) is .Some(fname) {
+            title = move fname
+        }
+    }
+
+    // Terminal auto-detection override when title is a filename or code begins with shebang `#!`
+    if frame == "auto" && is_terminal_language(lang_low) {
+        let title_is_file = !title.is_empty() && (filename_from_comment("// $title", lang_low) is .Some(_))
+        if title_is_file {
+            frame = "code"
+        } else {
+            let check_n = if lines.len() < 4u64 { lines.len() } else { 4u64 }
+            for i in 0..check_n {
+                if lines[i].text.trim().starts_with("#!") {
+                    frame = "code"
+                    break
+                }
+            }
+        }
+    }
+
+    let resolved_frame = if frame == "auto" {
+        if is_terminal_language(lang_low) { "terminal" } else { "code" }
+    } else {
+        frame.clone()
+    }
+
+    // Build final code text for tokenization & copy
+    let text_b = std.bytes.Bytes.with_capacity(raw_code.len())
+    for i in 0..lines.len() {
+        if i > 0u64 { text_b.push_byte('\n') }
+        text_b.push_str(lines[i].text)
+    }
+    let code_text = text_b.to_str() ?? ""
+
+    // Tokenize with TextMate engine
+    let line_tokens = tm_tokenize_code(eng, mut worker, code_text, lang_low)
+
+    // Map collapsed orig_id ranges onto current line indices
+    let sections: Vec<CollapsedSection> = []
+    for pair in collapse_orig_ranges {
+        let (oa, ob) = pair
+        let min_idx: Option<u64> = .None
+        let max_idx: Option<u64> = .None
+        for li in 0..lines.len() {
+            let oid = lines[li].orig_id
+            if oid >= oa && oid <= ob {
+                if min_idx is .None { min_idx = .Some(li) }
+                max_idx = .Some(li)
+            }
+        }
+        if min_idx is .Some(fi) && max_idx is .Some(ti) {
+            sections.push(CollapsedSection { from_idx: fi, to_idx: ti })
+        }
+    }
+    sections.sort_by(|a, b| {
+        if a.from_idx < b.from_idx { .Less } else if a.from_idx > b.from_idx { .Greater } else { .Equal }
+    })
+
+    // Emit <figure> HTML matching Douze's block.liquid
+    let frame_cls = "code code-$resolved_frame"
+    out.push_str("<figure class=\"")
+    out.push_str(frame_cls)
+    if !title.is_empty() {
+        out.push_str(" has-title")
+    }
+    out.push_byte('"')
+    if !raw_lang.is_empty() || !lang_low.is_empty() {
+        let out_lang = if !raw_lang.is_empty() && raw_lang != "diff" { raw_lang.clone() } else { lang_low.clone() }
+        if !out_lang.is_empty() {
+            out.push_str(" data-language=\"")
+            push_html_encoded_attr(mut out, out_lang)
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('>')
+    if !title.is_empty() || resolved_frame == "terminal" {
+        out.push_str("<figcaption class=\"code-title\">")
+        push_html_encoded_attr(mut out, title)
+        out.push_str("</figcaption>")
+    }
+    if wrap {
+        out.push_str("<pre class=\"wrap\"><code>")
+    } else {
+        out.push_str("<pre><code>")
+    }
+
+    let sec_i: u64 = 0
+    let in_section = false
+    let cur_sec_end: u64 = 0
+
+    for li in 0..lines.len() {
+        while sec_i < sections.len() && sections[sec_i].to_idx < li {
+            sec_i = sec_i + 1
+        }
+        if !in_section && sec_i < sections.len() && sections[sec_i].from_idx == li {
+            let count = sections[sec_i].to_idx - sections[sec_i].from_idx + 1
+            out.push_str("<details class=\"code-section\"><summary>")
+            out.push_u64(count)
+            out.push_str(if count == 1u64 { " line" } else { " lines" })
+            out.push_str("</summary>")
+            in_section = true
+            cur_sec_end = sections[sec_i].to_idx
+        }
+
+        // Resolve highest-rank line marker & label
+        let best_marker = ""
+        let best_rank: i32 = -1i32
+        for m in lines[li].markers {
+            let r = marker_rank(m.mtype)
+            if r > best_rank {
+                best_rank = r
+                best_marker = m.mtype.clone()
+            }
+        }
+        let best_label = ""
+        if !best_marker.is_empty() {
+            for m in lines[li].markers {
+                if m.mtype == best_marker && !m.label.is_empty() {
+                    best_label = m.label.clone()
+                    break
+                }
+            }
+        }
+
+        out.push_str("<span class=\"line")
+        if !best_marker.is_empty() {
+            out.push_byte(' ')
+            out.push_str(best_marker)
+        }
+        out.push_byte('"')
+        if !best_label.is_empty() {
+            out.push_str(" data-label=\"")
+            push_html_encoded_attr(mut out, best_label)
+            out.push_byte('"')
+        }
+        out.push_byte('>')
+
+        if show_line_numbers {
+            out.push_str("<span class=\"line-number\" aria-hidden=\"true\">")
+            out.push_i64(start_line_num + li.to_i64())
+            out.push_str("</span>")
+        }
+
+        let inline_spans: Vec<InlineMarkerSpan> = if inline_defs.is_empty() {
+            []
+        } else {
+            find_inline_markers(lines[li].text, inline_defs, mut worker.scratch)
+        }
+
+        let toks: [TmToken] = if li < line_tokens.len() { line_tokens[li].view_of() } else { [] }
+        render_styled_line(mut out, lines[li].text, toks, best_marker, inline_spans, settings)
+
+        out.push_str("</span>\n")
+
+        if in_section && li == cur_sec_end {
+            out.push_str("</details>")
+            in_section = false
+            sec_i = sec_i + 1
+        }
+    }
+
+    if in_section {
+        out.push_str("</details>")
+    }
+
+    out.push_str("</code></pre>")
+    if resolved_frame != "none" {
+        let copy_text = if settings.copy_terminal_without_comments && resolved_frame == "terminal" && code_text.contains("#") {
+            strip_terminal_comments(code_text)
+        } else {
+            code_text
+        }
+        out.push_str("<button class=\"code-copy\" type=\"button\" title=\"Copy\" data-code=\"")
+        push_encoded_data_code(mut out, copy_text)
+        out.push_str("\">Copy</button>")
+    }
+    out.push_str("</figure>")
+}

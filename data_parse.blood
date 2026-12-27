@@ -1,7 +1,7 @@
-namespace douze
+namespace bouze
 
 /// Parse a YAML document into a Douze Node using Blood's `yaml` package.
-pub fn parse_yaml(text: str) -> Node fails { DouzeError } {
+pub fn parse_yaml(text: str) -> Node fails { BouzeError } {
     if text.trim().is_empty() {
         return .Null
     }
@@ -14,7 +14,7 @@ pub fn parse_yaml(text: str) -> Node fails { DouzeError } {
     yaml_node_to_node(doc, root, 0)?
 }
 
-priv fn yaml_node_to_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Node fails { DouzeError } {
+priv fn yaml_node_to_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Node fails { BouzeError } {
     if depth > 64 {
         fail err("yaml nesting limit exceeded")
     }
@@ -181,7 +181,7 @@ priv fn is_plain_float(s: str) -> bool {
 }
 
 /// Parse JSON into a Douze Node using `std.json.decode<std.json.Value>`.
-pub fn parse_json(text: str) -> Node fails { DouzeError } {
+pub fn parse_json(text: str) -> Node fails { BouzeError } {
     let val = try { std.json.decode<std.json.Value>(text)? } catch {
         e => fail err("json error: $e")
     }
@@ -229,7 +229,7 @@ priv fn json_val_to_node(v: std.json.Value) -> Node {
 }
 
 /// Parse TOML into a Douze Node using Blood's `toml` package.
-pub fn parse_toml(text: str) -> Node fails { DouzeError } {
+pub fn parse_toml(text: str) -> Node fails { BouzeError } {
     let val = try { toml.parse(text)? } catch {
         e => fail err("toml error: $e")
     }
@@ -270,7 +270,7 @@ priv fn toml_val_to_node(v: toml.Value) -> Node {
 }
 
 /// Parse CSV/TSV into an array of row objects (first row = headers), matching Douze's CsvHelper.
-pub fn parse_csv(text: str, delimiter: u8) -> Node fails { DouzeError } {
+pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
     let opts = csv.Options { delimiter, strict_quotes: true, ..csv.Options.rfc4180() }
     let cur = csv.Cursor.new(0, 1)
     let rec = csv.OwnedRecord.new()
@@ -306,7 +306,7 @@ pub fn parse_csv(text: str, delimiter: u8) -> Node fails { DouzeError } {
 }
 
 /// Parse XML into a Node object tree.
-pub fn parse_xml(text: str) -> Node fails { DouzeError } {
+pub fn parse_xml(text: str) -> Node fails { BouzeError } {
     let sc = xml.Scanner.new()
     sc.push(std.bytes.of_str(text))
     sc.finish()
@@ -399,7 +399,7 @@ priv fn attach_xml_child(mut stack_nodes: Vec<Node>, mut root: Option<Node>, nam
 }
 
 /// Parse a data file according to its virtual path extension.
-pub fn parse_data_file(vpath: str, text: str) -> Node fails { DouzeError } {
+pub fn parse_data_file(vpath: str, text: str) -> Node fails { BouzeError } {
     let ext = to_ascii_lower(vpath_ext(vpath))
     match ext {
         ".yml" | ".yaml" => parse_yaml(text)?
@@ -419,7 +419,7 @@ pub struct FrontMatterResult {
 }
 
 /// Split YAML (`---`) or TOML (`+++`) front matter from a file's content.
-pub fn split_frontmatter(raw: str) -> FrontMatterResult fails { DouzeError } {
+pub fn split_frontmatter(raw: str) -> FrontMatterResult fails { BouzeError } {
     // Strip UTF-8 BOM if present
     let text = if raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8 {
         raw[3..raw.len()].clone()

@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Key-value pair in an ordered Node object.
 @derive(Eq)

@@ -1,0 +1,110 @@
+# The documentation site of Bouze, built by Bouze itself.
+#
+#   ./bouze serve -s docs      http://localhost:8080/bouze/
+#   ./bouze -s docs            writes docs/_site; GitHub Pages deploys docs/_site/bouze
+#
+# GitHub Pages serves the project at /bouze/, so pages live in _content/bouze/: their URLs and relative
+# .md links naturally start with /bouze/ with no rewriting needed.
+
+site:
+  url: https://sebastienros.github.io
+  output: _site
+
+markdown:
+  extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers]
+  aside:
+    kinds: [note, tip, caution, danger]
+  tabs:
+    output: bouze/assets/tabs
+  mermaid: true
+  graphviz: true
+  charts: true
+  math:
+    output: bouze/assets/math
+
+steps:
+  site-data:
+    inputs: "_data/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: site
+  folder-data:
+    inputs: "_content/**/*.{yml,yaml,json}"
+    uses: data
+    with:
+      scope: folder
+      root: _content
+  pages:
+    inputs: ["_content/**", "!_content/**/*.{yml,yaml,json}"]
+    needs: [site-data, folder-data]
+    uses: frontmatter
+    with:
+      require: [title]
+  git:
+    needs: pages
+    uses: git
+    with:
+      ignore-authors: ["*[bot]", "*@anthropic.com"]
+  permalink:
+    needs: git
+    uses: permalink
+    with:
+      root: _content
+  collections:
+    needs: permalink
+    uses: collect
+  render:
+    needs: [permalink, collections]
+    uses: liquid
+  check-markdown:
+    needs: render
+    uses: check-markdown
+  markdown:
+    needs: check-markdown
+    uses: markdown
+  headings:
+    needs: markdown
+    uses: headings
+    match: ["**/*.html", "!bouze/index.html"]
+    with:
+      anchors: true
+      levels: [2, 3]
+  check-code:
+    needs: headings
+    uses: check-code
+  highlight:
+    needs: check-code
+    uses: highlight
+    with:
+      themes: [github-light, github-dark]
+      stylesheet: bouze/assets/code.css
+  layout:
+    needs: highlight
+    uses: layout
+  links:
+    needs: layout
+    uses: links
+  redirects:
+    needs: [layout, search]
+    uses: redirects
+    with:
+      data: _data/redirects.yml
+      manifest: bouze/redirects.json
+  check-links:
+    needs: [links, redirects]
+    uses: check-links
+  search:
+    needs: links
+    uses: minisearch
+    with:
+      output: bouze/search
+      skip: ["bouze/index.html", "bouze/404.html"]
+  sitemap:
+    needs: links
+    uses: sitemap
+    with:
+      output: bouze/sitemap.xml
+      robots: false
+  write:
+    needs: [links, search, sitemap, redirects]
+    uses: write

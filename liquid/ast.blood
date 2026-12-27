@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 @derive(Copy, Eq, Show)
 pub enum EncoderKind {

@@ -1,13 +1,13 @@
-namespace douze
+namespace bouze
 
-/// `uses: markdown`: converts `.md` files to `.html` using Douze's Markdown pipeline,
+/// `uses: markdown`: converts `.md` files to `.html` using Bouze's Markdown pipeline,
 /// emitting tabs/math assets when any page uses them.
 pub fn run_markdown_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult needs { std.tasks.Tasks } fails { DouzeError } {
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.md"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
     let sources_map = build_sources_map(scopes)
@@ -71,7 +71,7 @@ priv fn process_markdown_file(
     if scopes.resolve(f.metadata, "markdown", .None) == .Some(.Bool(false)) {
         return
     }
-    let res = render_douze_markdown_with_sources(f.text, f.source_path, sources_map, md_opts)
+    let res = render_bouze_markdown_with_sources(f.text, f.source_path, sources_map, md_opts)
     if res.has_tabs { any_tabs = true }
     if res.has_math { any_math = true }
     if vpath_ext(f.path) == ".md" {

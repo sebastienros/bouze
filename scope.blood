@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// File metadata: its own key-value map (`Node.Obj`) and the source folder directory it belongs to.
 pub struct Metadata {

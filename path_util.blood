@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Normalize a virtual site path to always start with `/`, collapse `//`, resolve `.` and `..`.
 /// Directory paths keep a trailing `/` when `is_dir` is true (root is `/`).
@@ -258,7 +258,7 @@ pub struct DiskFile {
     pub mtime: DateTimeOffset,
 }
 
-/// Recursively list all files under `root_dir`, skipping `.git`, `.douze`, `node_modules`, and `skip_dir` (if inside root).
+/// Recursively list all files under `root_dir`, skipping `.git`, `.bouze`, `.douze`, `node_modules`, and `skip_dir` (if inside root).
 pub fn walk_source_dir(root_dir: str, skip_rel: str) -> Vec<DiskFile> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<DiskFile> = []
     walk_dir_rec(root_dir, "", skip_rel, mut out)?
@@ -271,7 +271,7 @@ priv fn walk_dir_rec(root_dir: str, rel_dir: str, skip_rel: str, mut out: Vec<Di
     let cur_fs = if rel_dir.is_empty() { root_dir.clone() } else { std.path.join(root_dir, rel_dir) }
     let entries = std.sys.Fs.list(cur_fs)?
     for e in entries {
-        if e.name == ".git" || e.name == ".douze" || e.name == "node_modules" {
+        if e.name == ".git" || e.name == ".bouze" || e.name == ".douze" || e.name == "node_modules" {
             continue
         }
         let child_rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }

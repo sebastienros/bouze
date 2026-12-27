@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Compute worker count honoring `-p` (`parallelism == 0` -> auto CPU count) while avoiding thread pool
 /// overhead for very small file batches.

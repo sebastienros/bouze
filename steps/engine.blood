@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 pub struct BuildSummary {
     pub steps_run: u64,
@@ -7,8 +7,8 @@ pub struct BuildSummary {
     pub output_dir: str,
 }
 
-/// Execute a full Douze build for the given `BuildOptions`.
-pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { DouzeError } {
+/// Execute a full Bouze build for the given `BuildOptions`.
+pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { BouzeError } {
     let total_timer = std.time.Timer.start()
     let source_dir = opts.source_dir.clone()
 
@@ -325,7 +325,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     res = run_check_code_step(def, move incoming, ctx.parallelism)?
                 }
                 "highlight" => {
-                    res = run_highlight_step_par(def, move incoming, ctx.parallelism)?
+                    res = run_highlight_step_ctx(def, move incoming, ctx)?
                 }
                 "layout" => {
                     res = run_layout_step(def, move incoming, scopes, ctx)?
@@ -407,7 +407,7 @@ priv fn load_disk_inputs_par(
     parallelism: u64,
     capture_md_sources: bool,
     mut source_texts: Map<str, str>,
-) -> Vec<VirtualFile> needs { std.sys.Fs, std.tasks.Tasks } fails { DouzeError } {
+) -> Vec<VirtualFile> needs { std.sys.Fs, std.tasks.Tasks } fails { BouzeError } {
     let gs = GlobSet.parse(input_globs)
     let matched: Vec<u64> = []
     for i in 0..disk_files.len() {
@@ -464,7 +464,7 @@ priv fn load_disk_inputs_par(
     move files
 }
 
-priv fn read_one_disk_file(df: DiskFile) -> VirtualFile needs { std.sys.Fs } fails { DouzeError } {
+priv fn read_one_disk_file(df: DiskFile) -> VirtualFile needs { std.sys.Fs } fails { BouzeError } {
     let meta = Metadata.new(vpath_get_dir(df.vpath))
     if is_text_path(df.vpath) {
         let txt = try { std.sys.Fs.read_text(df.abs_path)? } catch {

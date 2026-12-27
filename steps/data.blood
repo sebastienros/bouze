@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 /// Output of running one workflow step.
 pub struct StepResult {
@@ -18,7 +18,7 @@ pub fn StepResult.files_only(move files: Vec<VirtualFile>) -> StepResult {
 }
 
 /// `uses: data`: parses YAML, JSON, XML, TOML, CSV, TSV files into a site scope or folder scopes.
-pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildContext) -> StepResult fails { DouzeError } {
+pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildContext) -> StepResult fails { BouzeError } {
     let scope_kind = if def.with_opts.obj_get("scope") is .Some(.Str(s)) { s } else { "" }
     if scope_kind != "site" && scope_kind != "folder" {
         fail err("option 'scope' of step '${def.name}' must be 'site' or 'folder', not '$scope_kind'")

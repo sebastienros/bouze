@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 
 pub fn asset_tabs_css() -> str {

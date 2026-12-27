@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 pub struct RenderResult {
     pub output: str,
@@ -14,7 +14,7 @@ pub fn douze_parser_options() -> liquid.ParserOptions {
 }
 
 /// Parse a Douze Liquid template using `pkg/liquid`.
-pub fn parse_douze_liquid(src: str) -> liquid.Template fails { DouzeError } {
+pub fn parse_douze_liquid(src: str) -> liquid.Template fails { BouzeError } {
     try {
         liquid.parse_with(src, douze_parser_options())?
     } catch {
@@ -235,7 +235,7 @@ pub fn render_liquid(
     enc: EncoderKind,
     protect_fences: bool,
     extra_locals: Vec<(str, LiquidVal)>,
-) -> RenderResult fails { DouzeError } {
+) -> RenderResult fails { BouzeError } {
     let work_src = src.clone()
     let fences = FenceTable { entries: [] }
     if protect_fences {
@@ -277,7 +277,7 @@ pub fn render_parsed_liquid(
     ctx: BuildContext,
     enc: EncoderKind,
     move extra_locals: Vec<(str, LiquidVal)>,
-) -> RenderResult fails { DouzeError } {
+) -> RenderResult fails { BouzeError } {
     let lctx = make_douze_context(cap_hint, ctx, enc)
     for pair in move extra_locals {
         lctx.set_value(pair.0, liquid_val_to_value(move pair.1))
@@ -303,6 +303,8 @@ test "liquid parser basic" {
     assert t2.stmts.len() == 1
     let t3 = parse_douze_liquid("{% if nav_item.href == nav_clean_url %}a{% elsif nav_item.open and url != \"/x\" %}b{% endif %}")?
     assert t3.stmts.len() == 1
+    let t4 = parse_douze_liquid("{% raw %}{{{% endraw %} and {% raw %}{%{% endraw %}")?
+    assert t4.stmts.len() == 3
 }
 
 test "liquid eval end to end" {

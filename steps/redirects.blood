@@ -1,4 +1,4 @@
-namespace douze
+namespace bouze
 
 priv struct RedirectEntry {
     pub from: str,
@@ -15,7 +15,7 @@ pub fn run_redirects_step(
     files: Vec<VirtualFile>,
     scopes: ScopeSet,
     mut ctx: BuildContext,
-) -> StepResult needs { std.sys.Fs } fails { DouzeError } {
+) -> StepResult needs { std.sys.Fs } fails { BouzeError } {
     let data_file = if def.with_opts.obj_get("data") is .Some(.Str(s)) { s } else { "" }
     let manifest_path = if def.with_opts.obj_get("manifest") is .Some(.Str(s)) { s } else { "" }
 

@@ -1,0 +1,236 @@
+name: Release
+
+# A v* tag builds ready-to-consume native binaries for Linux (x64, arm64) and macOS (arm64),
+# tests the install.sh script against the built archives, and publishes a GitHub Release with
+# the archives, install.sh, and SHA256SUMS.txt.
+# Running the workflow manually is a dry run that builds and tests everything without releasing.
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version for dry-run archives
+        type: string
+        default: 0.0.0-dryrun
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.repository == 'sebastienros/bouze'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - id: version
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        if [ "$GITHUB_EVENT_NAME" = push ]; then
+          VERSION="${GITHUB_REF_NAME#v}"
+        else
+          VERSION="$INPUT_VERSION"
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        echo "Release version: $VERSION"
+
+  package:
+    name: package (${{ matrix.rid }})
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+        # Pin ubuntu-24.04 (not ubuntu-latest) so linux-x64 stays x86-64-baseline compatible.
+        - { os: ubuntu-24.04, rid: linux-x64 }
+        - { os: ubuntu-24.04-arm, rid: linux-arm64 }
+        - { os: macos-latest, rid: osx-arm64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 0
+
+    - name: Install Blood
+      shell: bash
+      run: bash scripts/setup-blood.sh
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cache/blood
+          ~/Library/Caches/blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Fetch Blood packages
+      shell: bash
+      run: blood pkg fetch
+
+    - name: Check and test
+      shell: bash
+      run: |
+        blood check
+        blood test
+
+    - name: Build, verify, and archive bouze (${{ matrix.rid }})
+      shell: bash
+      env:
+        VERSION: ${{ needs.version.outputs.version }}
+        RID: ${{ matrix.rid }}
+      run: |
+        set -euo pipefail
+        blood build -o ./bouze
+        chmod +x ./bouze
+        ./bouze --version
+
+        # Guard against accidentally raising the x86-64 ISA baseline above x86-64-v1.
+        if [ "$RID" = "linux-x64" ]; then
+          needed="$(readelf -n ./bouze | sed -n 's/.*x86 ISA needed: //p')"
+          echo "x86 ISA needed: ${needed:-none}"
+          if printf '%s\n' "$needed" | grep -q 'x86-64-v[234]'; then
+            echo "::error::linux-x64 binary requires $needed (above x86-64-baseline)"
+            exit 1
+          fi
+        fi
+
+        # Smoke-test the native binary by building this repository's documentation site.
+        ./bouze -s docs -o /tmp/docs-smoke --no-cache --plain
+        test -f /tmp/docs-smoke/bouze/index.html
+        test -f /tmp/docs-smoke/bouze/search/index.json
+        rm -rf /tmp/docs-smoke
+
+        STAGE="bouze-${VERSION}-${RID}"
+        mkdir -p "dist/$STAGE"
+        cp ./bouze "dist/$STAGE/bouze"
+        cp LICENSE README.md "dist/$STAGE/"
+        chmod 755 "dist/$STAGE/bouze"
+        tar -czf "dist/${STAGE}.tar.gz" -C dist "$STAGE"
+        ls -lh "dist/${STAGE}.tar.gz"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: release-${{ matrix.rid }}
+        path: dist/bouze-*.tar.gz
+        retention-days: 7
+
+  test-install:
+    name: test install.sh (${{ matrix.rid }})
+    needs: [version, package]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+        - { os: ubuntu-24.04, rid: linux-x64 }
+        - { os: macos-latest, rid: osx-arm64 }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 0
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: release-${{ matrix.rid }}
+        path: release
+
+    - name: Verify install.sh installs, runs, and uninstalls bouze
+      shell: bash
+      env:
+        VERSION: ${{ needs.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd release && sha256sum bouze-*.tar.gz > SHA256SUMS.txt)
+        else
+          (cd release && shasum -a 256 bouze-*.tar.gz > SHA256SUMS.txt)
+        fi
+
+        python3 -m http.server 18765 --bind 127.0.0.1 --directory release >/tmp/http.log 2>&1 &
+        SERVER_PID=$!
+        trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+        sleep 1
+
+        TMP_DIR="$(mktemp -d)"
+        sh install.sh --version "$VERSION" --base-url "http://127.0.0.1:18765" --install-dir "$TMP_DIR/bouze" --no-modify-path
+        "$TMP_DIR/bouze/bin/bouze" --version
+        "$TMP_DIR/bouze/bin/bouze" -s docs -o "$TMP_DIR/site" --no-cache --plain
+        test -f "$TMP_DIR/site/bouze/index.html"
+
+        sh install.sh --uninstall --install-dir "$TMP_DIR/bouze"
+        test ! -e "$TMP_DIR/bouze/bin/bouze"
+        rm -rf "$TMP_DIR"
+
+  release:
+    if: github.event_name == 'push'
+    needs: [version, package, test-install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: release-*
+        path: release
+        merge-multiple: true
+
+    - name: Bundle install.sh and generate SHA256SUMS.txt
+      shell: bash
+      run: |
+        set -euo pipefail
+        cp install.sh release/install.sh
+        chmod 755 release/install.sh
+        (cd release && sha256sum bouze-*.tar.gz install.sh > SHA256SUMS.txt)
+        ls -lh release
+        cat release/SHA256SUMS.txt
+
+    - name: Create or update GitHub Release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ needs.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        cat > release-notes.md <<EOF
+        ### Install Bouze ${VERSION}
+
+        **Linux (x64, arm64) and macOS (Apple silicon):**
+        \`\`\`sh
+        curl -fsSLO https://github.com/sebastienros/bouze/releases/download/v${VERSION}/install.sh
+        sh install.sh --version ${VERSION}
+        \`\`\`
+
+        Or download a platform archive below, verify it against \`SHA256SUMS.txt\`, and put \`bouze\` on your \`PATH\`.
+
+        | Platform | Archive |
+        | --- | --- |
+        | Linux x86-64 (glibc) | \`bouze-${VERSION}-linux-x64.tar.gz\` |
+        | Linux ARM64 (glibc) | \`bouze-${VERSION}-linux-arm64.tar.gz\` |
+        | macOS Apple silicon | \`bouze-${VERSION}-osx-arm64.tar.gz\` |
+
+        Documentation: https://sebastienros.github.io/bouze/
+        EOF
+
+        if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --clobber
+        else
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Bouze ${VERSION}" \
+            --notes "$(cat release-notes.md)" \
+            --generate-notes
+        fi

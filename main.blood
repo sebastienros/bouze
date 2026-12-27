@@ -1,6 +1,6 @@
-namespace douze
+namespace bouze
 
-pub fn parse_cli_args(args: Vec<str>) -> BuildOptions fails { DouzeError } {
+pub fn parse_cli_args(args: Vec<str>) -> BuildOptions fails { BouzeError } {
     let opts = BuildOptions.default()
     let drafts_set = false
     let i: u64 = 0
@@ -88,7 +88,7 @@ pub fn parse_cli_args(args: Vec<str>) -> BuildOptions fails { DouzeError } {
 }
 
 priv fn help_text() -> str {
-    "Usage:\n  douze [build] [options]        build once (default command)\n  douze serve [options]          build and serve output folder over HTTP\n\nOptions:\n  -s, --source <dir>             source folder (default: .)\n  -o, --output <dir>             output folder (default: _site)\n  -w, --workflow <file>          workflow file (default: <source>/douze.yml)\n  -p, --parallelism <n>          max parallel worker threads (default: CPU count)\n      --date <date>              build date (default: now)\n      --drafts                   include drafts and future-dated pages (default for serve)\n      --no-drafts                leave drafts out of serve\n      --port <n>                 dev server port (serve, default 8080)\n      --host <name>              host name or address, * for all (serve, default localhost)\n      --print-workflow           print effective workflow as YAML and exit\n      --no-cache                 ignore disk cache\n      --plain                    plain output\n  -q, --quiet                    errors only\n  -v, --verbose                  verbose output\n  -h, --help                     show this help\n      --version                  show version\n"
+    "Usage:\n  bouze [build] [options]        build once (default command)\n  bouze serve [options]          build and serve output folder over HTTP\n\nOptions:\n  -s, --source <dir>             source folder (default: .)\n  -o, --output <dir>             output folder (default: _site)\n  -w, --workflow <file>          workflow file (default: <source>/douze.yml)\n  -p, --parallelism <n>          max parallel worker threads (default: CPU count)\n      --date <date>              build date (default: now)\n      --drafts                   include drafts and future-dated pages (default for serve)\n      --no-drafts                leave drafts out of serve\n      --port <n>                 dev server port (serve, default 8080)\n      --host <name>              host name or address, * for all (serve, default localhost)\n      --print-workflow           print effective workflow as YAML and exit\n      --no-cache                 ignore disk cache\n      --plain                    plain output\n  -q, --quiet                    errors only\n  -v, --verbose                  verbose output\n  -h, --help                     show this help\n      --version                  show version\n"
 }
 
 pub fn main() -> u8 {
@@ -100,7 +100,7 @@ pub fn main() -> u8 {
                 let _ = try { std.sys.Stdio.write_out(help_text())? }
                 0u8
             } else if opts.command == "version" {
-                let _ = try { std.sys.Stdio.write_out("douze-blood 0.1.0\n")? }
+                let _ = try { std.sys.Stdio.write_out("bouze 0.1.0\n")? }
                 0u8
             } else if opts.command == "serve" {
                 let summary = run_build(opts.clone())?
@@ -111,7 +111,7 @@ pub fn main() -> u8 {
                 0u8
             }
         } catch {
-            DouzeError { msg } => {
+            BouzeError { msg } => {
                 std.sys.Stdio.eprintln("error: $msg")
                 1u8
             }

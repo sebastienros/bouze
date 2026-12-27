@@ -1,0 +1,30 @@
+# Navigation structure: top-level items render as header tabs, nested items populate the sidebar.
+# Bare URLs automatically inherit their target page's title.
+
+- label: Guide
+  href: /bouze/guide/
+  items:
+    - label: Introduction
+      items:
+        - /bouze/guide/
+        - /bouze/guide/getting-started/
+        - /bouze/guide/workflows/
+    - label: Authoring
+      items:
+        - /bouze/guide/markdown/
+        - /bouze/guide/liquid/
+    - label: Performance & deployment
+      items:
+        - /bouze/guide/performance/
+        - /bouze/guide/benchmarks/
+        - /bouze/guide/github-pages/
+
+- label: Reference
+  href: /bouze/reference/
+  items:
+    - label: Reference
+      items:
+        - /bouze/reference/
+        - /bouze/reference/cli/
+        - /bouze/reference/steps/
+        - /bouze/reference/architecture/
