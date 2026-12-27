@@ -8,14 +8,11 @@ pub struct DateTimeOffset {
 }
 
 pub struct CivilParts {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
+    pub date: std.time.Date,
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
-    /// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
-    pub weekday: u8,
+    pub weekday: std.time.Weekday,
 }
 
 pub fn DateTimeOffset.from_timestamp(ts: std.time.Timestamp) -> DateTimeOffset {
@@ -45,34 +42,6 @@ pub fn DateTimeOffset.cmp_instant(a: DateTimeOffset, b: DateTimeOffset) -> std.O
     }
 }
 
-/// Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
-pub fn civil_from_days(z_in: i64) -> (i32, u8, u8) {
-    let z = z_in + 719468i64
-    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
-    let doe = (z - era * 146097i64).to_u64()
-    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
-    let y = yoe.to_i64() + era * 400i64
-    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
-    let mp = (5u64 * doy + 2u64) / 153u64
-    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
-    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
-    let year = if m <= 2u64 { y + 1i64 } else { y }
-    (year.to_i32(), m.to_u8(), d.to_u8())
-}
-
-/// Howard Hinnant's days_from_civil algorithm (days since 1970-01-01).
-pub fn days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
-    let y = if m_in <= 2u8 { y_in.to_i64() - 1i64 } else { y_in.to_i64() }
-    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
-    let yoe = (y - era * 400i64).to_u64()
-    let m = m_in.to_u64()
-    let d = d_in.to_u64()
-    let mp = if m > 2u64 { m - 3u64 } else { m + 9u64 }
-    let doy = (153u64 * mp + 2u64) / 5u64 + d - 1u64
-    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
-    era * 146097i64 + doe.to_i64() - 719468i64
-}
-
 pub fn DateTimeOffset.to_civil(dt: DateTimeOffset) -> CivilParts {
     let local_sec = dt.unix_sec + dt.offset_sec.to_i64()
     let days = if local_sec >= 0i64 {
@@ -84,68 +53,39 @@ pub fn DateTimeOffset.to_civil(dt: DateTimeOffset) -> CivilParts {
     let hour = (rem / 3600u64).to_u8()
     let minute = ((rem % 3600u64) / 60u64).to_u8()
     let second = (rem % 60u64).to_u8()
-    let (year, month, day) = civil_from_days(days)
-    // 1970-01-01 was Thursday (4)
-    let wd_raw = (days + 4i64) % 7i64
-    let weekday = (if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }).to_u8()
-    CivilParts { year, month, day, hour, minute, second, weekday }
+    let clamped_days = if days < std.time.CIVIL_MIN_DAY {
+        std.time.CIVIL_MIN_DAY
+    } else if days > std.time.CIVIL_MAX_DAY {
+        std.time.CIVIL_MAX_DAY
+    } else {
+        days
+    }
+    let date = std.time.civil_from_days(clamped_days)
+    let weekday = std.time.weekday(date)
+    CivilParts { date, hour, minute, second, weekday }
 }
 
-priv fn weekday_short_name(wd: u8) -> str {
-    match wd {
-        0u8 => "Sun"
-        1u8 => "Mon"
-        2u8 => "Tue"
-        3u8 => "Wed"
-        4u8 => "Thu"
-        5u8 => "Fri"
-        _ => "Sat"
+priv fn weekday_sun0(w: std.time.Weekday) -> u64 {
+    match w {
+        .Sun => 0u64
+        .Mon => 1u64
+        .Tue => 2u64
+        .Wed => 3u64
+        .Thu => 4u64
+        .Fri => 5u64
+        .Sat => 6u64
     }
 }
 
-priv fn weekday_long_name(wd: u8) -> str {
-    match wd {
-        0u8 => "Sunday"
-        1u8 => "Monday"
-        2u8 => "Tuesday"
-        3u8 => "Wednesday"
-        4u8 => "Thursday"
-        5u8 => "Friday"
-        _ => "Saturday"
-    }
-}
-
-priv fn month_short_name(m: u8) -> str {
-    match m {
-        1u8 => "Jan"
-        2u8 => "Feb"
-        3u8 => "Mar"
-        4u8 => "Apr"
-        5u8 => "May"
-        6u8 => "Jun"
-        7u8 => "Jul"
-        8u8 => "Aug"
-        9u8 => "Sep"
-        10u8 => "Oct"
-        11u8 => "Nov"
-        _ => "Dec"
-    }
-}
-
-priv fn month_long_name(m: u8) -> str {
-    match m {
-        1u8 => "January"
-        2u8 => "February"
-        3u8 => "March"
-        4u8 => "April"
-        5u8 => "May"
-        6u8 => "June"
-        7u8 => "July"
-        8u8 => "August"
-        9u8 => "September"
-        10u8 => "October"
-        11u8 => "November"
-        _ => "December"
+priv fn weekday_iso(w: std.time.Weekday) -> u64 {
+    match w {
+        .Mon => 1u64
+        .Tue => 2u64
+        .Wed => 3u64
+        .Thu => 4u64
+        .Fri => 5u64
+        .Sat => 6u64
+        .Sun => 7u64
     }
 }
 
@@ -205,11 +145,7 @@ priv fn push_tz_offset(mut out: std.bytes.Bytes, offset_sec: i32, colon: bool, z
 pub fn DateTimeOffset.format_rfc3339(dt: DateTimeOffset) -> str {
     let c = dt.to_civil()
     let out = std.bytes.Bytes.with_capacity(32)
-    push_pad4(mut out, c.year)
-    out.push_byte('-')
-    push_pad2(mut out, c.month.to_u64())
-    out.push_byte('-')
-    push_pad2(mut out, c.day.to_u64())
+    out.push_str(std.time.format_date(c.date))
     out.push_byte('T')
     push_pad2(mut out, c.hour.to_u64())
     out.push_byte(':')
@@ -224,13 +160,13 @@ pub fn DateTimeOffset.format_rfc3339(dt: DateTimeOffset) -> str {
 pub fn DateTimeOffset.format_rfc822(dt: DateTimeOffset) -> str {
     let c = dt.to_civil()
     let out = std.bytes.Bytes.with_capacity(32)
-    out.push_str(weekday_short_name(c.weekday))
+    out.push_str(std.time.weekday_short(c.weekday))
     out.push_str(", ")
-    push_pad2(mut out, c.day.to_u64())
+    push_pad2(mut out, c.date.day.to_u64())
     out.push_byte(' ')
-    out.push_str(month_short_name(c.month))
+    out.push_str(std.time.month_short(c.date.month))
     out.push_byte(' ')
-    push_pad4(mut out, c.year)
+    push_pad4(mut out, c.date.year)
     out.push_byte(' ')
     push_pad2(mut out, c.hour.to_u64())
     out.push_byte(':')
@@ -262,25 +198,25 @@ pub fn DateTimeOffset.format_strftime(dt: DateTimeOffset, fmt: str) -> str {
             }
             match spec {
                 '%' => out.push_byte('%')
-                'Y' => push_pad4(mut out, c.year)
+                'Y' => push_pad4(mut out, c.date.year)
                 'y' => {
-                    let yy = (c.year % 100i32).to_u64()
+                    let yy = (c.date.year % 100i32).to_u64()
                     if flag == '-' { out.push_u64(yy) } else { push_pad2(mut out, yy) }
                 }
                 'm' => {
-                    if flag == '-' { out.push_u64(c.month.to_u64()) }
-                    else if flag == '_' { push_space2(mut out, c.month.to_u64()) }
-                    else { push_pad2(mut out, c.month.to_u64()) }
+                    if flag == '-' { out.push_u64(c.date.month.to_u64()) }
+                    else if flag == '_' { push_space2(mut out, c.date.month.to_u64()) }
+                    else { push_pad2(mut out, c.date.month.to_u64()) }
                 }
                 'd' => {
-                    if flag == '-' { out.push_u64(c.day.to_u64()) }
-                    else if flag == '_' { push_space2(mut out, c.day.to_u64()) }
-                    else { push_pad2(mut out, c.day.to_u64()) }
+                    if flag == '-' { out.push_u64(c.date.day.to_u64()) }
+                    else if flag == '_' { push_space2(mut out, c.date.day.to_u64()) }
+                    else { push_pad2(mut out, c.date.day.to_u64()) }
                 }
                 'e' => {
-                    if flag == '-' { out.push_u64(c.day.to_u64()) }
-                    else if flag == '0' { push_pad2(mut out, c.day.to_u64()) }
-                    else { push_space2(mut out, c.day.to_u64()) }
+                    if flag == '-' { out.push_u64(c.date.day.to_u64()) }
+                    else if flag == '0' { push_pad2(mut out, c.date.day.to_u64()) }
+                    else { push_space2(mut out, c.date.day.to_u64()) }
                 }
                 'H' => {
                     if flag == '-' { out.push_u64(c.hour.to_u64()) }
@@ -307,25 +243,19 @@ pub fn DateTimeOffset.format_strftime(dt: DateTimeOffset, fmt: str) -> str {
                 }
                 'p' => out.push_str(if c.hour < 12u8 { "AM" } else { "PM" })
                 'P' => out.push_str(if c.hour < 12u8 { "am" } else { "pm" })
-                'a' => out.push_str(weekday_short_name(c.weekday))
-                'A' => out.push_str(weekday_long_name(c.weekday))
-                'b' | 'h' => out.push_str(month_short_name(c.month))
-                'B' => out.push_str(month_long_name(c.month))
-                'w' => out.push_u64(c.weekday.to_u64())
-                'u' => out.push_u64(if c.weekday == 0u8 { 7u64 } else { c.weekday.to_u64() })
+                'a' => out.push_str(std.time.weekday_short(c.weekday))
+                'A' => out.push_str(std.time.weekday_long(c.weekday))
+                'b' | 'h' => out.push_str(std.time.month_short(c.date.month))
+                'B' => out.push_str(std.time.month_long(c.date.month))
+                'w' => out.push_u64(weekday_sun0(c.weekday))
+                'u' => out.push_u64(weekday_iso(c.weekday))
                 's' => out.push_i64(dt.unix_sec)
                 'z' => push_tz_offset(mut out, dt.offset_sec, false, false)
                 'Z' => {
                     if dt.offset_sec == 0i32 { out.push_str("UTC") }
                     else { push_tz_offset(mut out, dt.offset_sec, true, false) }
                 }
-                'F' => {
-                    push_pad4(mut out, c.year)
-                    out.push_byte('-')
-                    push_pad2(mut out, c.month.to_u64())
-                    out.push_byte('-')
-                    push_pad2(mut out, c.day.to_u64())
-                }
+                'F' => out.push_str(std.time.format_date(c.date))
                 'T' | 'X' => {
                     push_pad2(mut out, c.hour.to_u64())
                     out.push_byte(':')
@@ -339,19 +269,19 @@ pub fn DateTimeOffset.format_strftime(dt: DateTimeOffset, fmt: str) -> str {
                     push_pad2(mut out, c.minute.to_u64())
                 }
                 'D' | 'x' => {
-                    push_pad2(mut out, c.month.to_u64())
+                    push_pad2(mut out, c.date.month.to_u64())
                     out.push_byte('/')
-                    push_pad2(mut out, c.day.to_u64())
+                    push_pad2(mut out, c.date.day.to_u64())
                     out.push_byte('/')
-                    push_pad2(mut out, (c.year % 100i32).to_u64())
+                    push_pad2(mut out, (c.date.year % 100i32).to_u64())
                 }
                 'c' => {
                     // Fluid invariant `%c`: `Sun Dec 27 00:00:00 2026`
-                    out.push_str(weekday_short_name(c.weekday))
+                    out.push_str(std.time.weekday_short(c.weekday))
                     out.push_byte(' ')
-                    out.push_str(month_short_name(c.month))
+                    out.push_str(std.time.month_short(c.date.month))
                     out.push_byte(' ')
-                    push_space2(mut out, c.day.to_u64())
+                    push_space2(mut out, c.date.day.to_u64())
                     out.push_byte(' ')
                     push_pad2(mut out, c.hour.to_u64())
                     out.push_byte(':')
@@ -359,7 +289,7 @@ pub fn DateTimeOffset.format_strftime(dt: DateTimeOffset, fmt: str) -> str {
                     out.push_byte(':')
                     push_pad2(mut out, c.second.to_u64())
                     out.push_byte(' ')
-                    push_pad4(mut out, c.year)
+                    push_pad4(mut out, c.date.year)
                 }
                 'n' => out.push_byte('\n')
                 't' => out.push_byte('\t')
@@ -412,6 +342,10 @@ pub fn parse_datetime(raw: str) -> Option<DateTimeOffset> {
     if month < 1 || month > 12 || day < 1 || day > 31 {
         return .None
     }
+    let date_opt: Option<std.time.Date> = try {
+        std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
+    }
+    let .Some(date) = date_opt else { return .None }
     let pos: u64 = 10
     let hour: u64 = 0
     let minute: u64 = 0
@@ -479,7 +413,7 @@ pub fn parse_datetime(raw: str) -> Option<DateTimeOffset> {
     if hour > 23 || minute > 59 || second > 60 {
         return .None
     }
-    let days = days_from_civil(year.to_i32(), month.to_u8(), day.to_u8())
+    let days = std.time.days_from_civil(date)
     let local_sec = days * 86400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64()
     let unix_sec = local_sec - offset_sec.to_i64()
     .Some(DateTimeOffset { unix_sec, offset_sec })
@@ -488,9 +422,14 @@ pub fn parse_datetime(raw: str) -> Option<DateTimeOffset> {
 test "datetime parse and format" {
     let .Some(dt) = parse_datetime("2016-01-01T06:00-06:00") else { assert false; return }
     assert dt.format_strftime("%Y/%m/%d") == "2016/01/01"
+    assert dt.format_strftime("%a %A %b %B %w %u") == "Fri Friday Jan January 5 5"
     assert dt.format_rfc822() == "Fri, 01 Jan 2016 06:00:00 -0600"
     let .Some(dt2) = parse_datetime("2026-12-27") else { assert false; return }
     assert dt2.format_strftime("%c") == "Sun Dec 27 00:00:00 2026"
     assert dt2.format_strftime("%B %-d, %Y") == "December 27, 2026"
+    assert dt2.format_strftime("%w %u %F") == "0 7 2026-12-27"
     assert dt2.format_rfc3339() == "2026-12-27T00:00:00Z"
+    assert DateTimeOffset.min_value().format_rfc3339() == "0001-01-01T00:00:00Z"
+    assert parse_datetime("2023-02-29") is .None
+    assert parse_datetime("2024-02-29") is .Some(_)
 }
