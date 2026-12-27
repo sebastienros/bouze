@@ -1,12 +1,15 @@
 namespace bouze
 
-/// `uses: highlight`: highlights `<pre><code class="language-...">` blocks with dual GitHub Light/Dark themes
-/// (`--0` / `--1` CSS variables) matching Douze's markup and emits `with.stylesheet` (`code.css`).
+/// `uses: highlight`: highlights `<pre><code class="language-...">` blocks using TextMate grammars
+/// (bundled `tm-grammars` + `tm-themes` + Blood's `source.blood`, plus optional `with.grammars` and
+/// `with.themes` from disk) with multi-theme CSS variables (`--0`, `--1`, ...) and Douze's options
+/// (`themes`, `min-contrast`, `grammars`, `aliases`, `markers`, `title-from-comment`,
+/// `copy-terminal-comments`, `line-numbers`, `tab-width`, `stylesheet`).
 pub fn run_highlight_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
 ) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
-    run_highlight_step_par(def, move files, 0u64)?
+    run_highlight_step_pure(def, move files, 0u64)?
 }
 
 pub fn run_highlight_step_par(
@@ -14,40 +17,346 @@ pub fn run_highlight_step_par(
     move files: Vec<VirtualFile>,
     parallelism: u64,
 ) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
+    run_highlight_step_pure(def, move files, parallelism)?
+}
+
+/// Entry point used by the workflow engine with filesystem access for `with.grammars` and custom `with.themes`.
+pub fn run_highlight_step_ctx(
+    def: StepDefinition,
+    move files: Vec<VirtualFile>,
+    ctx: BuildContext,
+) -> StepResult needs { std.tasks.Tasks, std.sys.Fs } fails { BouzeError } {
+    let parsed = parse_highlight_options(def)?
+
+    // Read any custom grammar files from `ctx.source_dir`
+    let custom_grammars: Vec<TmGrammarEntry> = []
+    for gname in parsed.grammar_files.keys_view() {
+        let gpath = parsed.grammar_files.lookup(gname) ?? ""
+        let full = join_source_rel(ctx.source_dir, gpath)
+        let raw = try { std.sys.Fs.read(full)? } catch {
+            _ => fail err("step '${def.name}': grammar file '$gpath' of '$gname' cannot be read")
+        }
+        let scope = extract_grammar_scope_name(raw, gpath, def.name)?
+        custom_grammars.push(TmGrammarEntry {
+            name: gname.clone(),
+            scope_name: move scope,
+            aliases: [],
+            embedded: [],
+            inject_to: [],
+            zip_path: "",
+            custom_json: move raw,
+        })
+    }
+
+    let bundle = tm_bundle_load()?
+
+    // Load configured themes (bundled first, then disk fallback in `ctx.source_dir`)
+    let themes: Vec<TmCodeTheme> = Vec.with_capacity(parsed.theme_names.len())
+    for tname in parsed.theme_names {
+        let json_opt = bundle.get_theme_bytes(tname)
+        let tbytes: Vec<u8> = match json_opt {
+            .Some(b) => move b
+            .None => {
+                if to_ascii_lower(tname).ends_with(".json") || tname.contains("/") {
+                    let full = join_source_rel(ctx.source_dir, tname)
+                    try { std.sys.Fs.read(full)? } catch {
+                        _ => fail err("step '${def.name}': theme file '$tname' cannot be read")
+                    }
+                } else {
+                    fail err("step '${def.name}': unknown theme '$tname'; use a bundled tm-themes name or a path to a theme JSON file")
+                }
+            }
+        }
+        let fallback_name = theme_fallback_name(tname)
+        themes.push(tm_theme_load(fallback_name, tbytes, parsed.min_contrast)?)
+    }
+
+    run_highlight_with_loaded(def, move files, ctx.parallelism, parsed, move bundle, custom_grammars, move themes)?
+}
+
+priv fn run_highlight_step_pure(
+    def: StepDefinition,
+    move files: Vec<VirtualFile>,
+    parallelism: u64,
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
+    let parsed = parse_highlight_options(def)?
+    if parsed.grammar_files.len() > 0u64 {
+        fail err("step '${def.name}': 'grammars' requires filesystem context (use run_highlight_step_ctx)")
+    }
+    let bundle = tm_bundle_load()?
+    let themes: Vec<TmCodeTheme> = Vec.with_capacity(parsed.theme_names.len())
+    for tname in parsed.theme_names {
+        let json_opt = bundle.get_theme_bytes(tname)
+        let .Some(tbytes) = json_opt else {
+            fail err("step '${def.name}': unknown bundled theme '$tname'")
+        }
+        themes.push(tm_theme_load(theme_fallback_name(tname), tbytes, parsed.min_contrast)?)
+    }
+    run_highlight_with_loaded(def, move files, parallelism, parsed, move bundle, [], move themes)?
+}
+
+priv struct HighlightStepOpts {
+    theme_names: Vec<str>,
+    min_contrast: f64,
+    grammar_files: Map<str, str>,
+    aliases: Map<str, str>,
+    marker_colors: Map<str, Vec<TmColor>>,
+    title_from_comment: bool,
+    copy_terminal_comments: bool,
+    line_numbers: bool,
+    tab_width: u64,
+    stylesheet: str,
+}
+
+priv fn parse_highlight_options(def: StepDefinition) -> HighlightStepOpts fails { BouzeError } {
+    let theme_names: Vec<str> = match def.with_opts.obj_get("themes") {
+        .Some(.Str(s)) => [s.clone()]
+        .Some(.List(items)) => {
+            let out: Vec<str> = []
+            for it in items {
+                match it {
+                    .Str(s) => out.push(s.clone())
+                    other => out.push(other.to_display_str())
+                }
+            }
+            out
+        }
+        .None => ["github-dark", "github-light"]
+        _ => fail err("option 'themes' of step '${def.name}' must be a string or list of theme names")
+    }
+    if theme_names.is_empty() {
+        fail err("option 'themes' of step '${def.name}' needs at least one theme")
+    }
+
+    let min_contrast: f64 = match def.with_opts.obj_get("min-contrast") {
+        .None => 5.5
+        .Some(.Int(i)) => {
+            if i < 0i64 { fail err("option 'min-contrast' of step '${def.name}' must be 0 or more") }
+            i.to_f64()
+        }
+        .Some(.Float(f)) => {
+            if f < 0.0 { fail err("option 'min-contrast' of step '${def.name}' must be 0 or more") }
+            f
+        }
+        .Some(.Str(s)) => {
+            let v = try { std.num.parse_f64(s.trim())? } catch { _ => fail err("option 'min-contrast' of step '${def.name}' must be a number") }
+            if v < 0.0 { fail err("option 'min-contrast' of step '${def.name}' must be 0 or more") }
+            v
+        }
+        _ => fail err("option 'min-contrast' of step '${def.name}' must be a number, 0 or more")
+    }
+
+    let grammar_files = parse_string_mapping(def.with_opts.obj_get("grammars"), "grammars", def.name)?
+    let aliases = parse_string_mapping(def.with_opts.obj_get("aliases"), "aliases", def.name)?
+
+    let marker_colors: Map<str, Vec<TmColor>> = Map.new()
+    if def.with_opts.obj_get("markers") is .Some(mnode) {
+        let .Obj(entries) = mnode else {
+            fail err("option 'markers' of step '${def.name}' must map mark, ins and del to a color per theme")
+        }
+        for e in entries {
+            if e.key != "mark" && e.key != "ins" && e.key != "del" {
+                fail err("option 'markers' of step '${def.name}': '${e.key}' must be mark, ins or del")
+            }
+            let cols: Vec<TmColor> = []
+            match e.value {
+                .List(items) => {
+                    for it in items {
+                        let cs = match it {
+                            .Str(s) => s.clone()
+                            other => other.to_display_str()
+                        }
+                        let .Some(parsed_c) = tm_color_try_parse(cs) else {
+                            fail err("option 'markers' of step '${def.name}': invalid color '$cs'")
+                        }
+                        cols.push(parsed_c)
+                    }
+                }
+                .Str(s) => {
+                    let .Some(parsed_c) = tm_color_try_parse(s) else {
+                        fail err("option 'markers' of step '${def.name}': invalid color '$s'")
+                    }
+                    cols.push(parsed_c)
+                }
+                _ => fail err("option 'markers' of step '${def.name}': '${e.key}' must provide a color per theme")
+            }
+            if cols.len() != theme_names.len() {
+                fail err("option 'markers' of step '${def.name}': '${e.key}' needs ${theme_names.len()} colors (one per theme)")
+            }
+            marker_colors.insert(e.key.clone(), move cols)
+        }
+    }
+
+    let title_from_comment = match def.with_opts.obj_get("title-from-comment") {
+        .Some(.Bool(b)) => b
+        .None => true
+        _ => true
+    }
+    let copy_terminal_comments = match def.with_opts.obj_get("copy-terminal-comments") {
+        .Some(.Bool(b)) => b
+        .None => false
+        _ => false
+    }
+    let line_numbers = match def.with_opts.obj_get("line-numbers") {
+        .Some(.Bool(b)) => b
+        .None => false
+        _ => false
+    }
+    let tab_width_i: i64 = match def.with_opts.obj_get("tab-width") {
+        .Some(.Int(i)) => i
+        .None => 0i64
+        _ => fail err("option 'tab-width' of step '${def.name}' must be an integer 0 to 16")
+    }
+    if tab_width_i < 0i64 || tab_width_i > 16i64 {
+        fail err("option 'tab-width' of step '${def.name}' must be 0 to 16")
+    }
+    let stylesheet = if def.with_opts.obj_get("stylesheet") is .Some(.Str(s)) { s } else { "" }
+
+    HighlightStepOpts {
+        theme_names: move theme_names,
+        min_contrast: min_contrast,
+        grammar_files: move grammar_files,
+        aliases: move aliases,
+        marker_colors: move marker_colors,
+        title_from_comment: title_from_comment,
+        copy_terminal_comments: copy_terminal_comments,
+        line_numbers: line_numbers,
+        tab_width: tab_width_i.to_u64(),
+        stylesheet: move stylesheet,
+    }
+}
+
+priv fn parse_string_mapping(opt: Option<Node>, opt_name: str, step_name: str) -> Map<str, str> fails { BouzeError } {
+    let out: Map<str, str> = Map.new()
+    let .Some(node) = opt else { return out }
+    let .Obj(entries) = node else {
+        fail err("option '$opt_name' of step '$step_name' must be a mapping of names to strings")
+    }
+    for e in entries {
+        match e.value {
+            .Str(s) => out.insert(e.key.clone(), s.clone())
+            _ => fail err("option '$opt_name' of step '$step_name' must map names to strings")
+        }
+    }
+    out
+}
+
+priv fn join_source_rel(source_dir: str, rel: str) -> str {
+    let clean = rel.trim()
+    let trimmed: view str = if clean.starts_with("/") { clean[1..clean.len()] } else { clean }
+    if source_dir.ends_with("/") {
+        "$source_dir$trimmed"
+    } else {
+        "$source_dir/$trimmed"
+    }
+}
+
+priv fn theme_fallback_name(name: str) -> str {
+    let base = name.clone()
+    let slash: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { slash = .Some(i) }
+    }
+    if slash is .Some(sp) {
+        base = name[sp + 1..name.len()].clone()
+    }
+    if to_ascii_lower(base).ends_with(".json") && base.len() > 5u64 {
+        base = base[0..base.len() - 5].clone()
+    }
+    base
+}
+
+priv fn extract_grammar_scope_name(json_bytes: [u8], path: str, step_name: str) -> str fails { BouzeError } {
+    let stripped = strip_jsonc(json_bytes)
+    let root = std.json.Cursor.new(stripped)
+    let sc = try { root.str_or("scopeName", "")? } catch {
+        _ => fail err("step '$step_name': grammar file '$path' is not valid JSON")
+    }
+    if sc.is_empty() {
+        fail err("step '$step_name': grammar file '$path' has no scopeName")
+    }
+    sc
+}
+
+priv fn run_highlight_with_loaded(
+    def: StepDefinition,
+    move files: Vec<VirtualFile>,
+    parallelism: u64,
+    opts: HighlightStepOpts,
+    move bundle: TmBundle,
+    custom_grammars: Vec<TmGrammarEntry>,
+    move themes: Vec<TmCodeTheme>,
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
-    let stylesheet = if def.with_opts.obj_get("stylesheet") is .Some(.Str(s)) { s } else { "" }
+
+    let marker_bgs = default_marker_backgrounds(themes)
+    for mkey in opts.marker_colors.keys_view() {
+        if opts.marker_colors.get_view(mkey) is .Some(cols) {
+            marker_bgs.insert(mkey.clone(), cols.to_owned())
+        }
+    }
+    let theme_bgs: Vec<TmColor> = Vec.with_capacity(themes.len())
+    for th in themes {
+        theme_bgs.push(tm_color_try_parse(th.background) ?? tm_color_black())
+    }
+
+    let eng = tm_engine_build(move bundle, custom_grammars, opts.aliases, move themes)?
+    let settings = HighlightSettings {
+        marker_bgs: move marker_bgs,
+        theme_bgs: move theme_bgs,
+        min_contrast: opts.min_contrast,
+        title_from_comment: opts.title_from_comment,
+        copy_terminal_without_comments: !opts.copy_terminal_comments,
+        line_numbers: opts.line_numbers,
+        tab_width: opts.tab_width,
+    }
 
     let workers = effective_workers(parallelism, files.len(), 16u64)
     if workers <= 1u64 {
+        let worker = tm_worker_new()?
         for i in 0..files.len() {
-            process_highlight_file(mut files[i], match_set)
+            process_highlight_file(mut files[i], match_set, eng, mut worker, settings)
         }
     } else {
         let cl = par_chunk_len(parallelism, workers, files.len())
         std.tasks.par_for_chunks_mut(mut files, cl, |_, mut chunk| {
+            let worker_opt: Option<TmWorker> = try { tm_worker_new()? }
+            let .Some(worker) = worker_opt else { return }
             for j in 0..chunk.len() {
-                process_highlight_file(mut chunk[j], match_set)
+                process_highlight_file(mut chunk[j], match_set, eng, mut worker, settings)
             }
         })
     }
 
-    if !stylesheet.is_empty() {
-        let css_path = vpath_file(stylesheet)
-        files.push(VirtualFile.from_text(css_path, "", generate_code_css(), Metadata.new(vpath_get_dir(css_path)), .None))
+    if !opts.stylesheet.is_empty() {
+        let css_path = vpath_file(opts.stylesheet)
+        let css_text = generate_code_stylesheet(eng.themes, settings.marker_bgs)
+        files.push(VirtualFile.from_text(css_path, "", css_text, Metadata.new(vpath_get_dir(css_path)), .None))
     }
 
     StepResult.files_only(move files)
 }
 
-priv fn process_highlight_file(mut f: VirtualFile, match_set: GlobSet) {
+priv fn process_highlight_file(
+    mut f: VirtualFile,
+    match_set: GlobSet,
+    eng: TmEngine,
+    mut worker: TmWorker,
+    settings: HighlightSettings,
+) {
     if f.is_binary || !match_set.is_match(f.path) || !f.text.contains("<pre") {
         return
     }
-    f.text = highlight_html_code_blocks(f.text)
+    f.text = highlight_html_code_blocks(f.text, eng, mut worker, settings)
 }
 
-priv fn highlight_html_code_blocks(html: str) -> str {
+priv fn highlight_html_code_blocks(
+    html: str,
+    eng: TmEngine,
+    mut worker: TmWorker,
+    settings: HighlightSettings,
+) -> str {
     let out = std.bytes.Bytes.with_capacity(html.len() + html.len() / 2 + 256)
     let i: u64 = 0
     while i < html.len() {
@@ -56,7 +365,6 @@ priv fn highlight_html_code_blocks(html: str) -> str {
             out.push_str(html[i..html.len()])
             break
         }
-        // Verify tag boundary (`<pre>` or `<pre `)
         if ps + 4 >= html.len() || (html.byte(ps + 4) != '>' && html.byte(ps + 4) != ' ' && html.byte(ps + 4) != '\t' && html.byte(ps + 4) != '\n') {
             out.push_str(html[i..ps + 4])
             i = ps + 4
@@ -97,7 +405,8 @@ priv fn highlight_html_code_blocks(html: str) -> str {
         } else {
             extract_html_attr(pre_attrs, "data-lang")
         }
-        // Only highlight Markdown code fences (<pre><code>) or explicit language/data-lang blocks; leave custom styled <pre class="..."><code> untouched!
+        // Only highlight Markdown code fences (<pre><code>) or explicit language/data-lang blocks;
+        // leave custom styled <pre class="..."><code> untouched.
         if lang.is_empty() && !pre_attrs.trim().is_empty() {
             out.push_str(html[i..ce + 13])
             i = ce + 13
@@ -107,13 +416,13 @@ priv fn highlight_html_code_blocks(html: str) -> str {
         let encoded_code = html[code_gt + 1..ce].clone()
         let raw_code = html_decode_basic(encoded_code)
 
-        append_highlighted_figure(mut out, lang, meta, raw_code)
+        render_highlighted_code_block(mut out, eng, mut worker, lang, meta, raw_code, settings)
         i = ce + 13
     }
     out.to_str() ?? html.clone()
 }
 
-priv fn push_encoded_data_code(mut out: std.bytes.Bytes, s: str) {
+pub fn push_encoded_data_code(mut out: std.bytes.Bytes, s: str) {
     let raw = std.bytes.of_str(s)
     let n = raw.len()
     let seg: u64 = 0
@@ -140,232 +449,4 @@ priv fn push_encoded_data_code(mut out: std.bytes.Bytes, s: str) {
     if seg < n {
         out.push_bytes(raw[seg..n])
     }
-}
-
-priv fn push_styled_span(mut out: std.bytes.Bytes, text: str, c0: str, c1: str) {
-    if text.is_empty() { return }
-    out.push_str("<span style=\"--0:")
-    out.push_str(c0)
-    out.push_str(";--1:")
-    out.push_str(c1)
-    out.push_str("\">")
-    push_html_encoded_attr(mut out, text)
-    out.push_str("</span>")
-}
-
-priv fn push_styled_span_bytes(mut out: std.bytes.Bytes, raw: [u8], c0: str, c1: str) {
-    if raw.is_empty() { return }
-    out.push_str("<span style=\"--0:")
-    out.push_str(c0)
-    out.push_str(";--1:")
-    out.push_str(c1)
-    out.push_str("\">")
-    push_html_encoded_attr_bytes(mut out, raw)
-    out.push_str("</span>")
-}
-
-priv fn append_highlighted_figure(mut out: std.bytes.Bytes, lang: str, meta: str, raw_code: str) {
-    let title = extract_fence_title(meta)
-    let lang_low = to_ascii_lower(lang)
-    let is_terminal = lang_low == "sh" || lang_low == "bash" || lang_low == "shell" || lang_low == "zsh" || lang_low == "powershell" || lang_low == "pwsh" || lang_low == "console"
-    let frame_cls = if is_terminal { "code code-terminal" } else { "code code-code" }
-
-    out.push_str("<figure class=\"")
-    out.push_str(frame_cls)
-    if !title.is_empty() {
-        out.push_str(" has-title")
-    }
-    out.push_byte('"')
-    if !lang.is_empty() {
-        out.push_str(" data-language=\"")
-        push_html_encoded_attr(mut out, lang)
-        out.push_byte('"')
-    }
-    out.push_byte('>')
-    if !title.is_empty() || is_terminal {
-        out.push_str("<figcaption class=\"code-title\">")
-        push_html_encoded_attr(mut out, title)
-        out.push_str("</figcaption>")
-    }
-    out.push_str("<pre><code>")
-
-    let code_end = if raw_code.ends_with("\n") { raw_code.len() - 1 } else { raw_code.len() }
-    let trimmed_code = raw_code[0..code_end]
-    let lexer = syntax.start(map_syntax_lang(lang_low))
-    let spans: Vec<syntax.Span> = []
-    let cur_buf = std.bytes.Bytes.with_capacity(128)
-    let is_yaml = lang_low == "yaml" || lang_low == "yml"
-    let use_syntax = !is_yaml && !lang_low.is_empty() && lang_low != "text" && lang_low != "txt" && lang_low != "plain" && lang_low != "md" && lang_low != "markdown"
-
-    let raw_bytes = std.bytes.of_str(trimmed_code)
-    let line_start: u64 = 0
-    while true {
-        let nl_opt: Option<u64> = try { trimmed_code.find_from("\n", line_start)? }
-        let line_end = match nl_opt {
-            .Some(nl) => nl
-            .None => trimmed_code.len()
-        }
-        let line = trimmed_code[line_start..line_end]
-        out.push_str("<span class=\"line\">")
-        // Separate leading indentation spaces into `<span class="indent">...</span>`
-        let ind_end: u64 = 0
-        while ind_end < line.len() && (line.byte(ind_end) == ' ' || line.byte(ind_end) == '\t') {
-            ind_end = ind_end + 1
-        }
-        let body = if ind_end > 0 && ind_end < line.len() {
-            out.push_str("<span class=\"indent\">")
-            push_html_encoded_attr_bytes(mut out, raw_bytes[line_start..line_start + ind_end])
-            out.push_str("</span>")
-            line[ind_end..line.len()]
-        } else {
-            line
-        }
-
-        if body.is_empty() {
-            // Empty or whitespace-only line
-        } else if is_yaml {
-            highlight_yaml_line(body, mut out)
-        } else if use_syntax {
-            spans.clear()
-            syntax.lex_line(mut lexer, body, mut spans)
-            if spans.is_empty() {
-                push_styled_span(mut out, body, "#24292E", "#E1E4E8")
-            } else {
-                let body_bytes = std.bytes.of_str(body)
-                let pos: u64 = 0
-                let cur_c0 = ""
-                let cur_c1 = ""
-                cur_buf.clear()
-                for sp in spans {
-                    if sp.start > pos {
-                        if cur_c0 == "#24292E" && cur_c1 == "#E1E4E8" {
-                            cur_buf.push_bytes(body_bytes[pos..sp.start])
-                        } else {
-                            if cur_buf.len() > 0 {
-                                push_styled_span_bytes(mut out, cur_buf.view_of(), cur_c0, cur_c1)
-                                cur_buf.clear()
-                            }
-                            cur_c0 = "#24292E"
-                            cur_c1 = "#E1E4E8"
-                            cur_buf.push_bytes(body_bytes[pos..sp.start])
-                        }
-                    }
-                    let (c0, c1) = tone_colors(sp.tone)
-                    if cur_c0 == c0 && cur_c1 == c1 {
-                        cur_buf.push_bytes(body_bytes[sp.start..sp.end])
-                    } else {
-                        if cur_buf.len() > 0 {
-                            push_styled_span_bytes(mut out, cur_buf.view_of(), cur_c0, cur_c1)
-                            cur_buf.clear()
-                        }
-                        cur_c0 = c0
-                        cur_c1 = c1
-                        cur_buf.push_bytes(body_bytes[sp.start..sp.end])
-                    }
-                    pos = sp.end
-                }
-                if pos < body.len() {
-                    if cur_c0 == "#24292E" && cur_c1 == "#E1E4E8" {
-                        cur_buf.push_bytes(body_bytes[pos..body.len()])
-                    } else {
-                        if cur_buf.len() > 0 {
-                            push_styled_span_bytes(mut out, cur_buf.view_of(), cur_c0, cur_c1)
-                            cur_buf.clear()
-                        }
-                        cur_c0 = "#24292E"
-                        cur_c1 = "#E1E4E8"
-                        cur_buf.push_bytes(body_bytes[pos..body.len()])
-                    }
-                }
-                if cur_buf.len() > 0 {
-                    push_styled_span_bytes(mut out, cur_buf.view_of(), cur_c0, cur_c1)
-                }
-            }
-        } else {
-            push_styled_span(mut out, body, "#24292E", "#E1E4E8")
-        }
-        out.push_str("</span>\n")
-
-        if nl_opt is .Some(nl) {
-            line_start = nl + 1
-        } else {
-            break
-        }
-    }
-
-    out.push_str("</code></pre><button class=\"code-copy\" type=\"button\" title=\"Copy\" data-code=\"")
-    push_encoded_data_code(mut out, trimmed_code)
-    out.push_str("\">Copy</button></figure>")
-}
-
-priv fn map_syntax_lang(lang: str) -> str {
-    match lang {
-        "cs" | "csharp" | "c#" => "c"
-        "ts" | "typescript" | "js" | "javascript" | "jsx" | "tsx" => "js"
-        "sh" | "bash" | "shell" | "zsh" | "powershell" | "pwsh" => "sh"
-        "toml" | "ini" | "yml" | "yaml" => "toml"
-        "json" | "jsonc" => "json"
-        "py" | "python" => "python"
-        "rs" | "rust" => "rust"
-        "blood" => "blood"
-        "sql" => "sql"
-        "diff" => "diff"
-        _ => lang.clone()
-    }
-}
-
-priv fn tone_colors(tone: syntax.Tone) -> (str, str) {
-    match tone {
-        .Keyword => ("#D73A49", "#F97583")
-        .StringLit => ("#032F62", "#9ECBFF")
-        .Comment => ("#616972", "#99A0A6")
-        .Number | .Constant => ("#005CC5", "#79B8FF")
-        .Type => ("#6F42C1", "#B392F0")
-        .Function => ("#6F42C1", "#B392F0")
-        .Property => ("#1E7734", "#85E89D")
-        .Operator => ("#D73A49", "#F97583")
-        .Addition => ("#1E7734", "#85E89D")
-        .Deletion => ("#B31D28", "#FDAEB7")
-        _ => ("#24292E", "#E1E4E8")
-    }
-}
-
-priv fn highlight_yaml_line(line: str, mut out: std.bytes.Bytes) {
-    let trimmed = line.trim()
-    if trimmed.is_empty() {
-        return
-    }
-    if trimmed.starts_with("#") {
-        push_styled_span(mut out, line, "#616972", "#99A0A6")
-        return
-    }
-    let colon: Option<u64> = try { line.find(":")? }
-    if colon is .Some(cp) && !trimmed.starts_with("\"") && !trimmed.starts_with("'") && !trimmed.starts_with("-") {
-        let key_part = line[0..cp].clone()
-        let rest = line[cp..line.len()].clone()
-        push_styled_span(mut out, key_part, "#1E7734", "#85E89D")
-        if rest.len() > 1 {
-            let after_colon = rest[1..rest.len()].clone()
-            let sp: u64 = 0
-            while sp < after_colon.len() && after_colon.byte(sp) == ' ' { sp = sp + 1 }
-            push_styled_span(mut out, rest[0..1 + sp].clone(), "#24292E", "#E1E4E8")
-            let val = after_colon[sp..after_colon.len()].clone()
-            if !val.is_empty() {
-                let vt = val.trim()
-                if vt == "true" || vt == "false" || vt == "null" {
-                    push_styled_span(mut out, val, "#005CC5", "#79B8FF")
-                } else {
-                    push_styled_span(mut out, val, "#032F62", "#9ECBFF")
-                }
-            }
-        } else {
-            push_styled_span(mut out, ":", "#24292E", "#E1E4E8")
-        }
-    } else {
-        push_styled_span(mut out, line, "#24292E", "#E1E4E8")
-    }
-}
-
-priv fn generate_code_css() -> str {
-    ".code { position: relative; margin: 1rem 0; border-radius: 0.5rem; overflow: hidden; }\n.code pre { margin: 0; padding: 0.75rem 1rem; overflow-x: auto; background: var(--code-background); color: var(--code-foreground); }\n.code pre.wrap { white-space: pre-wrap; }\n.code code { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.code .line { display: inline-block; min-width: 100%; }\n.code .line.mark { background: var(--code-mark); }\n.code .line.ins { background: var(--code-ins); }\n.code .line.del { background: var(--code-del); }\n.code .line-number { display: inline-block; min-width: 2ch; margin-right: 1.5ch; text-align: right; opacity: 0.5; user-select: none; }\n.code mark { background: var(--code-mark); color: inherit; }\n.code ins { background: var(--code-ins); text-decoration: none; }\n.code del { background: var(--code-del); text-decoration: none; }\n.code-title { padding: 0.4rem 1rem; font-size: 0.85em; background: var(--code-title-background); color: var(--code-foreground); }\n.code-copy { position: absolute; top: 0.4rem; right: 0.4rem; font-size: 0.75em; opacity: 0.6; }\n.code:not(:hover) .code-copy { opacity: 0; }\n.code-section summary { cursor: pointer; opacity: 0.7; }\n.twoslash-hover { position: relative; border-bottom: 1px dotted currentColor; }\n.twoslash-popup { display: none; position: absolute; left: 0; top: 100%; z-index: 10; width: max-content; max-width: min(40rem, 100vw - 1rem); padding: 0.5rem; border-radius: 0.3rem; background: var(--code-background); box-shadow: 0 2px 8px rgb(0 0 0 / 30%); white-space: normal; overflow-wrap: anywhere; }\n.twoslash-popup .code { margin: 0; }\n.twoslash-popup pre { white-space: pre-wrap; }\n/* Fixed, under or over its symbol, and against the edge of the window when it has no room to its right: the code block, which scrolls, does not cut the popup off. */\n@supports (anchor-scope: all) {\n  .twoslash-hover { anchor-name: --twoslash-hover; anchor-scope: --twoslash-hover; }\n  .twoslash-popup { position: fixed; position-anchor: --twoslash-hover; inset: anchor(bottom) auto auto max(0px, anchor(left)); position-try-fallbacks: flip-block, --twoslash-edge, --twoslash-edge flip-block; }\n  @position-try --twoslash-edge { left: auto; right: 0; }\n}\n.twoslash-hover:hover > .twoslash-popup, .twoslash-hover:focus > .twoslash-popup { display: block; }\n.twoslash-error-underline { text-decoration: underline wavy red; }\n.twoslash-error, .twoslash-query { display: block; margin: 0.25rem 0; padding: 0.25rem 0.5rem; white-space: normal; }\n:root .code { --code-background: #fff; --code-foreground: #24292e; --code-title-background: #f6f8fa; --code-mark: #9fb6ff80; --code-ins: #94c68480; --code-del: #fea09280; }\n:root .code span[style^='--'] { color: var(--0, inherit); font-style: var(--0fs, inherit); font-weight: var(--0fw, inherit); text-decoration: var(--0td, inherit); }\n@media (prefers-color-scheme: dark) {\n:root:not([data-theme]) .code { --code-background: #24292e; --code-foreground: #e1e4e8; --code-title-background: #1f2428; --code-mark: #264a8980; --code-ins: #26561c80; --code-del: #81322b80; }\n:root:not([data-theme]) .code span[style^='--'] { color: var(--1, inherit); font-style: var(--1fs, inherit); font-weight: var(--1fw, inherit); text-decoration: var(--1td, inherit); }\n}\n:root[data-theme='dark'] .code { --code-background: #24292e; --code-foreground: #e1e4e8; --code-title-background: #1f2428; --code-mark: #264a8980; --code-ins: #26561c80; --code-del: #81322b80; }\n:root[data-theme='dark'] .code span[style^='--'] { color: var(--1, inherit); font-style: var(--1fs, inherit); font-weight: var(--1fw, inherit); text-decoration: var(--1td, inherit); }\n"
 }

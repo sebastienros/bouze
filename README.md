@@ -4,7 +4,7 @@ A pure-[Blood](https://github.com/anomalyco/blood) rewrite of [Douze](https://gi
 
 **Documentation:** [sebastienros.github.io/bouze](https://sebastienros.github.io/bouze/) (built with `bouze` itself from [`docs/`](docs/)).
 
-Zero C/FFI dependencies — compiled to a single ~4.5 MiB native executable built entirely on Blood's standard library (`std.tasks.PoolTasks`, `std.sys.Fs`, `std.sys.Net`) and first-party pure-Blood packages (`yaml`, `md`, `toml`, `csv`, `xml`, `html`, `syntax`, `mermaid`, `math.tex`).
+Zero C/FFI dependencies — compiled to a single native executable built entirely on Blood's standard library (`std.tasks.PoolTasks`, `std.sys.Fs`, `std.sys.Net`) and first-party pure-Blood packages (`yaml`, `md`, `toml`, `csv`, `xml`, `html`, `regex`, `zip`, `mermaid`, `math.tex`), with full TextMate syntax highlighting (`tm-grammars`, `tm-themes`, and Blood's `source.blood`).
 
 ## Install
 

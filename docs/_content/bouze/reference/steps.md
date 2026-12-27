@@ -28,7 +28,7 @@ Bouze implements 19 core Douze workflow steps in `steps/`. Any step accepts stan
 | `liquid` | Yes | Evaluates Liquid templates across `.html`, `.md`, `.json`, `.liquid`, `.xml`, `.txt`. `encode: auto \| html \| xml \| json \| none`; `protect: none` disables Markdown fence protection. |
 | `markdown` | Yes | Converts `.md` files to `.html` with CommonMark/GFM, alerts, custom asides, synced tabs, Mermaid, Graphviz, YAML charts, and LaTeX-to-MathML. Emits tabs/math assets only when used. |
 | `headings` | Yes | Assigns deterministic unique `id` attributes to headings (`levels: [2, 3]`), optionally inserts anchor links (`anchors: true`), and populates `toc`. |
-| `highlight` | Yes | Highlights `<pre><code class="language-...">` blocks with dual light/dark CSS variables (`--0` / `--1`) and emits the stylesheet at `with.stylesheet` (for example `assets/code.css`). |
+| `highlight` | Yes | Highlights `<pre><code class="language-...">` blocks using TextMate grammars (`tm-grammars` + Blood `source.blood`) and VS Code themes (`tm-themes`) with multi-theme CSS variables (`--0` / `--1`) and WCAG contrast adjustment. Supports `themes`, `min-contrast`, `grammars`, `aliases`, `markers`, `title-from-comment`, `copy-terminal-comments`, `line-numbers`, `tab-width`, `stylesheet`, line/inline markers, diff syntax, and collapsed sections. |
 | `layout` | Yes | Pre-resolves `_includes/` layout chains once and wraps matching `.html` files from inner to outer layout. |
 
 ## Validation, links, and site outputs

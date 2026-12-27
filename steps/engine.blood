@@ -325,7 +325,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     res = run_check_code_step(def, move incoming, ctx.parallelism)?
                 }
                 "highlight" => {
-                    res = run_highlight_step_par(def, move incoming, ctx.parallelism)?
+                    res = run_highlight_step_ctx(def, move incoming, ctx)?
                 }
                 "layout" => {
                     res = run_layout_step(def, move incoming, scopes, ctx)?

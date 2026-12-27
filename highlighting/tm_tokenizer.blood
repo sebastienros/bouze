@@ -1,0 +1,1080 @@
+namespace bouze
+
+/// One styled token span on a line (half-open UTF-8 byte offsets `[start, end)`).
+pub struct TmToken {
+    pub start: u64,
+    pub end: u64,
+    pub styles: Vec<TmTokenStyle>,
+    pub css: str,
+}
+
+/// Immutable, `Shareable` TextMate registry & theme set.
+/// Individual grammars and rule regexes are decompressed, parsed, and compiled lazily per worker on first use.
+pub struct TmEngine {
+    pub bundle: TmBundle,
+    pub all_entries: Vec<TmGrammarEntry>,
+    pub scope_to_entry: Map<str, u64>,
+    pub lang_to_scope: Map<str, str>,
+    pub injections_for_scope: Map<str, Vec<str>>,
+    pub themes: Vec<TmCodeTheme>,
+    pub plain_styles: Vec<TmTokenStyle>,
+    pub plain_css: str,
+}
+
+/// Check if a fence language name is plain text (no syntax highlighting).
+pub fn tm_is_plain_lang(lang: str) -> bool {
+    let l = to_ascii_lower(lang)
+    l.is_empty() || l == "plaintext" || l == "txt" || l == "text" || l == "plain" || l == "ansi"
+}
+
+/// Build an immutable `TmEngine` indexing bundled and custom grammars plus themes (lazy decompression & compilation).
+pub fn tm_engine_build(
+    move bundle: TmBundle,
+    custom_grammars: Vec<TmGrammarEntry>,
+    aliases: Map<str, str>,
+    move themes: Vec<TmCodeTheme>,
+) -> TmEngine fails { BouzeError } {
+    let all_entries: Vec<TmGrammarEntry> = []
+    let scope_to_entry: Map<str, u64> = Map.new()
+    let name_to_scope: Map<str, str> = Map.new()
+    let injections_for_scope: Map<str, Vec<str>> = Map.new()
+
+    // Custom grammars first so they win over bundled grammars of the same name or scope.
+    for cg in custom_grammars {
+        let idx = all_entries.len()
+        let low_name = to_ascii_lower(cg.name)
+        if !scope_to_entry.contains(cg.scope_name) {
+            scope_to_entry.insert(cg.scope_name.clone(), idx)
+        }
+        if !name_to_scope.contains(low_name) {
+            name_to_scope.insert(low_name, cg.scope_name.clone())
+        }
+        all_entries.push(cg.clone())
+    }
+
+    for bg in bundle.grammars {
+        let idx = all_entries.len()
+        if !scope_to_entry.contains(bg.scope_name) {
+            scope_to_entry.insert(bg.scope_name.clone(), idx)
+        }
+        let low_name = to_ascii_lower(bg.name)
+        if bg.inject_to.is_empty() {
+            if !name_to_scope.contains(low_name) {
+                name_to_scope.insert(low_name, bg.scope_name.clone())
+            }
+            for al in bg.aliases {
+                let low_al = to_ascii_lower(al)
+                if !name_to_scope.contains(low_al) {
+                    name_to_scope.insert(low_al, bg.scope_name.clone())
+                }
+            }
+        } else {
+            for tgt in bg.inject_to {
+                if injections_for_scope.get_view(tgt) is .Some(existing) {
+                    let copy = existing.to_owned()
+                    copy.push(bg.scope_name.clone())
+                    injections_for_scope.insert(tgt.clone(), move copy)
+                } else {
+                    injections_for_scope.insert(tgt.clone(), [bg.scope_name.clone()])
+                }
+            }
+        }
+        all_entries.push(bg.clone())
+    }
+
+    // Apply `with.aliases` overrides
+    let lang_to_scope: Map<str, str> = Map.new()
+    for name in name_to_scope.keys_view() {
+        if name_to_scope.lookup(name) is .Some(sc) {
+            lang_to_scope.insert(name.clone(), move sc)
+        }
+    }
+    for alias_key in aliases.keys_view() {
+        let low_alias = to_ascii_lower(alias_key)
+        if aliases.lookup(alias_key) is .Some(target) {
+            let low_target = to_ascii_lower(target)
+            if name_to_scope.lookup(low_target) is .Some(sc) {
+                lang_to_scope.insert(low_alias, move sc)
+            }
+        }
+    }
+
+    let plain_styles: Vec<TmTokenStyle> = Vec.with_capacity(themes.len())
+    for th in themes {
+        plain_styles.push(TmTokenStyle { color: th.foreground.clone(), font_style: 0u8 })
+    }
+    let plain_css = format_token_styles(plain_styles)
+
+    TmEngine {
+        bundle: move bundle,
+        all_entries: move all_entries,
+        scope_to_entry: move scope_to_entry,
+        lang_to_scope: move lang_to_scope,
+        injections_for_scope: move injections_for_scope,
+        themes: move themes,
+        plain_styles: move plain_styles,
+        plain_css: move plain_css,
+    }
+}
+
+pub fn TmEngine.has_language(eng: TmEngine, lang: str) -> bool {
+    let low = to_ascii_lower(lang)
+    eng.lang_to_scope.contains(low)
+}
+
+// ---------------------------------------------------------------------------
+// Worker-local lazy grammar cache, lazy regex cache, and reusable scratch
+// ---------------------------------------------------------------------------
+
+priv struct TmStyleCached {
+    styles: Vec<TmTokenStyle>,
+    css: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum TmCandKind {
+    Match,
+    Begin,
+    End,
+}
+
+@derive(Copy)
+priv struct TmCandidate {
+    gid: u64,
+    rid: u64,
+    kind: TmCandKind,
+}
+
+priv struct TmStateFrame {
+    gid: u64,
+    rid: u64,
+    is_while: bool,
+    has_dyn_end: bool,
+    dyn_end_pat: str,
+    scopes: Vec<str>,
+    name_scopes: Vec<str>,
+    enter_pos: i64,
+    anchor_pos: i64,
+}
+
+priv struct TmCachedMatch {
+    valid: bool,
+    searched_at: u64,
+    has_match: bool,
+    match_start: u64,
+    caps: Vec<Option<regex.Span>>,
+}
+
+/// Per-worker mutable tokenization state (reused across all code blocks in a chunk).
+pub struct TmWorker {
+    priv grammars: Vec<TmGrammar>,
+    priv scope_to_gid: Map<str, u64>,
+    priv failed_scopes: Set<str>,
+    priv rx_cache: Map<u64, TmCompiledRegex>,
+    priv dyn_rx_cache: Map<str, TmCompiledRegex>,
+    priv cand_cache: Map<str, Vec<TmCandidate>>,
+    priv style_cache: Map<str, TmStyleCached>,
+    pub scratch: regex.PcreScratch,
+}
+
+pub fn tm_worker_new() -> TmWorker fails { BouzeError } {
+    let m = try { regex.compile_pcre("a")? } catch { _ => fail err("failed to initialize PcreScratch") }
+    let sc = m.scratch()
+    TmWorker {
+        grammars: [],
+        scope_to_gid: Map.new(),
+        failed_scopes: Set.new(),
+        rx_cache: Map.new(),
+        dyn_rx_cache: Map.new(),
+        cand_cache: Map.new(),
+        style_cache: Map.new(),
+        scratch: move sc,
+    }
+}
+
+/// Lazily decompress and parse a grammar by `scopeName` on first use.
+priv fn ensure_grammar_loaded(eng: TmEngine, mut worker: TmWorker, scope: str) -> Option<u64> {
+    if worker.scope_to_gid.lookup(scope) is .Some(gid) {
+        return .Some(gid)
+    }
+    if worker.failed_scopes.contains(scope) {
+        return .None
+    }
+    let eidx_opt = eng.scope_to_entry.lookup(scope)
+    let .Some(eidx) = eidx_opt else {
+        let _ = worker.failed_scopes.insert(scope.clone())
+        return .None
+    }
+    let entry = eng.all_entries[eidx]
+    let raw_bytes: Option<Vec<u8>> = if !entry.custom_json.is_empty() {
+        .Some(entry.custom_json.clone())
+    } else {
+        eng.bundle.get_grammar_bytes(entry.zip_path)
+    }
+    let .Some(gbytes) = raw_bytes else {
+        let _ = worker.failed_scopes.insert(scope.clone())
+        return .None
+    }
+    let parsed_opt: Option<TmGrammar> = try { tm_grammar_parse(gbytes)? }
+    let .Some(parsed) = parsed_opt else {
+        let _ = worker.failed_scopes.insert(scope.clone())
+        return .None
+    }
+    let gid = worker.grammars.len()
+    worker.scope_to_gid.insert(scope.clone(), gid)
+    if parsed.scope_name != scope && !worker.scope_to_gid.contains(parsed.scope_name) {
+        worker.scope_to_gid.insert(parsed.scope_name.clone(), gid)
+    }
+    worker.grammars.push(move parsed)
+    .Some(gid)
+}
+
+/// Lazily compile a rule's pattern slot (`0=match`, `1=begin`, `2=end`, `3=while`) on first evaluation.
+priv fn ensure_rule_rx(mut worker: TmWorker, gid: u64, rid: u64, slot: u64, check_backref: bool) -> TmCompiledRegex {
+    let key = gid * 40_000_000u64 + rid * 4u64 + slot
+    if worker.rx_cache.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let pat = if slot == 0u64 {
+        worker.grammars[gid].rules[rid].match_pat.clone()
+    } else if slot == 1u64 {
+        worker.grammars[gid].rules[rid].begin_pat.clone()
+    } else if slot == 2u64 {
+        worker.grammars[gid].rules[rid].end_pat.clone()
+    } else {
+        worker.grammars[gid].rules[rid].while_pat.clone()
+    }
+    let compiled = tm_compile_regex(pat, check_backref)
+    worker.rx_cache.insert(key, compiled.clone())
+    compiled
+}
+
+priv fn push_split_scopes(mut dst: Vec<str>, scope_str: str) {
+    if scope_str.is_empty() { return }
+    let start: u64 = 0
+    let n = scope_str.len()
+    while start < n {
+        while start < n && scope_str.byte(start) == ' ' { start = start + 1 }
+        if start >= n { break }
+        let end = start
+        while end < n && scope_str.byte(end) != ' ' { end = end + 1 }
+        dst.push(scope_str[start..end].clone())
+        start = end + 1
+    }
+}
+
+priv fn resolve_styles_cached(eng: TmEngine, mut worker: TmWorker, scopes: [str]) -> (Vec<TmTokenStyle>, str) {
+    let kb = std.bytes.Bytes.with_capacity(scopes.len * 20)
+    for i in 0..scopes.len {
+        if i > 0u64 { kb.push_byte(' ') }
+        kb.push_str(scopes[i])
+    }
+    let key = kb.to_str() ?? ""
+    if worker.style_cache.get_view(key) is .Some(cached) {
+        return (cached.styles.clone(), cached.css.clone())
+    }
+    let styles: Vec<TmTokenStyle> = Vec.with_capacity(eng.themes.len())
+    for th in eng.themes {
+        styles.push(th.resolve(scopes))
+    }
+    let css = format_token_styles(styles)
+    worker.style_cache.insert(move key, TmStyleCached { styles: styles.clone(), css: css.clone() })
+    (move styles, move css)
+}
+
+priv fn append_merged_token(mut tokens: Vec<TmToken>, start: u64, end: u64, move styles: Vec<TmTokenStyle>, move css: str) {
+    if end <= start { return }
+    let n = tokens.len()
+    if n > 0u64 && tokens[n - 1].end == start && tokens[n - 1].css == css {
+        tokens[n - 1].end = end
+        return
+    }
+    tokens.push(TmToken {
+        start: start,
+        end: end,
+        styles: move styles,
+        css: move css,
+    })
+}
+
+priv fn emit_span(eng: TmEngine, mut worker: TmWorker, mut tokens: Vec<TmToken>, start: u64, end: u64, scopes: [str]) {
+    if end <= start { return }
+    let (styles, css) = resolve_styles_cached(eng, mut worker, scopes)
+    append_merged_token(mut tokens, start, end, move styles, move css)
+}
+
+/// Collect candidate match/begin/end rules for `(base_gid, cur_gid, cur_rid)` (cached in worker).
+priv fn get_candidates_for_frame(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    cur_gid: u64,
+    cur_rid: u64,
+    include_end: bool,
+) -> Vec<TmCandidate> {
+    let kb = std.bytes.Bytes.with_capacity(32)
+    kb.push_u64(base_gid)
+    kb.push_byte(':')
+    kb.push_u64(cur_gid)
+    kb.push_byte(':')
+    kb.push_u64(cur_rid)
+    kb.push_byte(':')
+    kb.push_byte(if include_end { '1' } else { '0' })
+    let key = kb.to_str() ?? ""
+    if worker.cand_cache.get_view(key) is .Some(cached) {
+        return cached.to_owned()
+    }
+
+    let cands: Vec<TmCandidate> = []
+    let visited: Set<u64> = Set.new()
+    let end_last = worker.grammars[cur_gid].rules[cur_rid].apply_end_last
+    let pats = worker.grammars[cur_gid].rules[cur_rid].patterns.clone()
+
+    collect_injections(eng, mut worker, base_gid, cur_gid, -1i8, mut visited, mut cands)
+
+    if include_end && !end_last {
+        cands.push(TmCandidate { gid: cur_gid, rid: cur_rid, kind: .End })
+    }
+
+    collect_pattern_list(eng, mut worker, base_gid, cur_gid, cur_rid, pats, mut visited, mut cands)
+
+    collect_injections(eng, mut worker, base_gid, cur_gid, 0i8, mut visited, mut cands)
+    collect_injections(eng, mut worker, base_gid, cur_gid, 1i8, mut visited, mut cands)
+
+    if include_end && end_last {
+        cands.push(TmCandidate { gid: cur_gid, rid: cur_rid, kind: .End })
+    }
+
+    worker.cand_cache.insert(move key, cands.clone())
+    cands
+}
+
+priv fn collect_injections(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    cur_gid: u64,
+    prio: i8,
+    mut visited: Set<u64>,
+    mut out: Vec<TmCandidate>,
+) {
+    let cur_scope = worker.grammars[cur_gid].scope_name.clone()
+    if eng.injections_for_scope.get_view(cur_scope) is .Some(inj_scopes) {
+        for iscope in inj_scopes.to_owned() {
+            if ensure_grammar_loaded(eng, mut worker, iscope) is .Some(igid) {
+                let ig_root = worker.grammars[igid].root_rule_id
+                if prio == 0i8 {
+                    let vkey = igid * 1_000_000u64 + ig_root
+                    if visited.insert(vkey) {
+                        let ipats = worker.grammars[igid].rules[ig_root].patterns.clone()
+                        collect_pattern_list(eng, mut worker, base_gid, igid, ig_root, ipats, mut visited, mut out)
+                    }
+                }
+                let injs = worker.grammars[igid].injections.clone()
+                for inj in injs {
+                    if inj.priority == prio {
+                        collect_single_rule(eng, mut worker, base_gid, igid, ig_root, inj.rule_id, mut visited, mut out)
+                    }
+                }
+            }
+        }
+    }
+    let local_injs = worker.grammars[cur_gid].injections.clone()
+    let cur_root = worker.grammars[cur_gid].root_rule_id
+    for inj in local_injs {
+        if inj.priority == prio && injection_selector_basic_match(inj.selector, cur_scope) {
+            collect_single_rule(eng, mut worker, base_gid, cur_gid, cur_root, inj.rule_id, mut visited, mut out)
+        }
+    }
+}
+
+priv fn injection_selector_basic_match(selector: str, scope: str) -> bool {
+    if selector.is_empty() { return true }
+    for part in split_by_byte(selector, ',') {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let tok_end: u64 = 0
+        while tok_end < trimmed.len() && trimmed.byte(tok_end) != ' ' && trimmed.byte(tok_end) != '-' {
+            tok_end = tok_end + 1
+        }
+        let first = trimmed[0..tok_end]
+        if first.is_empty() || scope.starts_with(first) || first == "*" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_pattern_list(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    cur_gid: u64,
+    parent_rid: u64,
+    pats: [u64],
+    mut visited: Set<u64>,
+    mut out: Vec<TmCandidate>,
+) {
+    for rid in pats {
+        collect_single_rule(eng, mut worker, base_gid, cur_gid, parent_rid, rid, mut visited, mut out)
+    }
+}
+
+priv fn collect_single_rule(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    cur_gid: u64,
+    parent_rid: u64,
+    rid: u64,
+    mut visited: Set<u64>,
+    mut out: Vec<TmCandidate>,
+) {
+    let vkey = cur_gid * 1_000_000u64 + rid
+    if !visited.insert(vkey) { return }
+    let kind = worker.grammars[cur_gid].rules[rid].kind
+    match kind {
+        .Match => {
+            out.push(TmCandidate { gid: cur_gid, rid: rid, kind: .Match })
+        }
+        .BeginEnd | .BeginWhile => {
+            out.push(TmCandidate { gid: cur_gid, rid: rid, kind: .Begin })
+        }
+        .PatternList => {
+            let sub_pats = worker.grammars[cur_gid].rules[rid].patterns.clone()
+            collect_pattern_list(eng, mut worker, base_gid, cur_gid, rid, sub_pats, mut visited, mut out)
+        }
+        .Include => {
+            let inc = worker.grammars[cur_gid].rules[rid].include.clone()
+            if inc == "$$self" {
+                let root_id = worker.grammars[cur_gid].root_rule_id
+                collect_single_rule(eng, mut worker, base_gid, cur_gid, root_id, root_id, mut visited, mut out)
+            } else if inc == "$$base" {
+                let root_id = worker.grammars[base_gid].root_rule_id
+                collect_single_rule(eng, mut worker, base_gid, base_gid, root_id, root_id, mut visited, mut out)
+            } else if inc.starts_with("#") {
+                let rname = inc[1..inc.len()]
+                if worker.grammars[cur_gid].rules[parent_rid].local_repo.lookup(rname) is .Some(target_rid) {
+                    collect_single_rule(eng, mut worker, base_gid, cur_gid, target_rid, target_rid, mut visited, mut out)
+                } else if worker.grammars[cur_gid].repository.lookup(rname) is .Some(target_rid) {
+                    collect_single_rule(eng, mut worker, base_gid, cur_gid, target_rid, target_rid, mut visited, mut out)
+                }
+            } else {
+                let hash_opt: Option<u64> = try { inc.find("#")? }
+                let (ext_scope, ext_repo) = match hash_opt {
+                    .Some(hp) => (inc[0..hp].clone(), inc[hp + 1..inc.len()].clone())
+                    .None => (inc.clone(), "")
+                }
+                if ensure_grammar_loaded(eng, mut worker, ext_scope) is .Some(ext_gid) {
+                    if ext_repo.is_empty() {
+                        let root_id = worker.grammars[ext_gid].root_rule_id
+                        collect_single_rule(eng, mut worker, base_gid, ext_gid, root_id, root_id, mut visited, mut out)
+                    } else if worker.grammars[ext_gid].repository.lookup(ext_repo) is .Some(target_rid) {
+                        collect_single_rule(eng, mut worker, base_gid, ext_gid, target_rid, target_rid, mut visited, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn get_dyn_regex_cached(mut worker: TmWorker, pat: str) -> TmCompiledRegex {
+    if worker.dyn_rx_cache.get_view(pat) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let compiled = tm_compile_regex(pat, false)
+    if worker.dyn_rx_cache.len() < 2048u64 {
+        worker.dyn_rx_cache.insert(pat.clone(), compiled.clone())
+    }
+    compiled
+}
+
+priv fn run_compiled_regex(
+    rx: TmCompiledRegex,
+    hay: [u8],
+    pos: u64,
+    allow_a: bool,
+    allow_g: bool,
+    mut sc: regex.PcreScratch,
+) -> Option<Vec<Option<regex.Span>>> {
+    let m_opt = tm_regex_pick(rx, allow_a, allow_g)
+    let .Some(m) = m_opt else { return .None }
+    m.captures_at_scratch(hay, pos, mut sc)
+}
+
+priv fn emit_with_captures(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    mut tokens: Vec<TmToken>,
+    line_bytes: [u8],
+    line_len: u64,
+    span_start: u64,
+    span_end: u64,
+    base_scopes: [str],
+    rule_gid: u64,
+    base_gid: u64,
+    captures: [TmCapture],
+    caps: [Option<regex.Span>],
+    depth: u32,
+) {
+    let clamped_start = if span_start <= line_len { span_start } else { line_len }
+    let clamped_end = if span_end <= line_len { span_end } else { line_len }
+    if clamped_end <= clamped_start { return }
+
+    if captures.len == 0u64 {
+        emit_span(eng, mut worker, mut tokens, clamped_start, clamped_end, base_scopes)
+        return
+    }
+
+    let bounds: Vec<u64> = [clamped_start, clamped_end]
+    let has_any_cap = false
+    for cap in captures {
+        if cap.group < caps.len {
+            if caps[cap.group] is .Some(sp) {
+                let lo = if sp.lo < clamped_start { clamped_start } else if sp.lo > clamped_end { clamped_end } else { sp.lo }
+                let hi = if sp.hi < clamped_start { clamped_start } else if sp.hi > clamped_end { clamped_end } else { sp.hi }
+                if hi > lo {
+                    has_any_cap = true
+                    bounds.push(lo)
+                    bounds.push(hi)
+                }
+            }
+        }
+    }
+    if !has_any_cap {
+        emit_span(eng, mut worker, mut tokens, clamped_start, clamped_end, base_scopes)
+        return
+    }
+
+    bounds.sort()
+    let pts: Vec<u64> = []
+    for b in bounds {
+        if pts.is_empty() || pts[pts.len() - 1] != b {
+            pts.push(b)
+        }
+    }
+
+    let has_nested_pats = false
+    if depth < 4u32 {
+        for cap in captures {
+            if !cap.patterns.is_empty() && cap.group < caps.len {
+                if caps[cap.group] is .Some(sp) {
+                    if sp.hi > sp.lo {
+                        has_nested_pats = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..pts.len() - 1 {
+        let seg_lo = pts[i]
+        let seg_hi = pts[i + 1]
+        if seg_hi <= seg_lo { continue }
+
+        let seg_scopes: Vec<str> = Vec.with_capacity(base_scopes.len + 4)
+        for s in base_scopes { seg_scopes.push(s.clone()) }
+        let nested_pats_opt: Option<Vec<u64>> = .None
+
+        for cap in captures {
+            if cap.group < caps.len {
+                if caps[cap.group] is .Some(sp) {
+                    let lo = if sp.lo < clamped_start { clamped_start } else if sp.lo > clamped_end { clamped_end } else { sp.lo }
+                    let hi = if sp.hi < clamped_start { clamped_start } else if sp.hi > clamped_end { clamped_end } else { sp.hi }
+                    if lo <= seg_lo && seg_hi <= hi {
+                        push_split_scopes(mut seg_scopes, cap.name)
+                        if has_nested_pats && !cap.patterns.is_empty() && lo == seg_lo && hi == seg_hi {
+                            nested_pats_opt = .Some(cap.patterns.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        if nested_pats_opt is .Some(npats) && depth < 4u32 {
+            let sub_buf = std.bytes.Bytes.with_capacity(seg_hi - seg_lo + 1)
+            sub_buf.push_bytes(line_bytes[seg_lo..seg_hi])
+            sub_buf.push_byte('\n')
+            let sub_tokens: Vec<TmToken> = []
+            tokenize_slice_with_patterns(
+                eng,
+                mut worker,
+                base_gid,
+                rule_gid,
+                npats,
+                seg_scopes,
+                sub_buf.view_of(),
+                seg_hi - seg_lo,
+                mut sub_tokens,
+                depth + 1u32,
+            )
+            for st in move sub_tokens {
+                append_merged_token(mut tokens, seg_lo + st.start, seg_lo + st.end, move st.styles, move st.css)
+            }
+        } else {
+            emit_span(eng, mut worker, mut tokens, seg_lo, seg_hi, seg_scopes)
+        }
+    }
+}
+
+priv fn tokenize_slice_with_patterns(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    rule_gid: u64,
+    pats: [u64],
+    base_scopes: Vec<str>,
+    line_with_nl: [u8],
+    line_len: u64,
+    mut tokens: Vec<TmToken>,
+    depth: u32,
+) {
+    let cands: Vec<TmCandidate> = []
+    let visited: Set<u64> = Set.new()
+    let rroot = worker.grammars[rule_gid].root_rule_id
+    collect_pattern_list(eng, mut worker, base_gid, rule_gid, rroot, pats, mut visited, mut cands)
+    if cands.is_empty() {
+        emit_span(eng, mut worker, mut tokens, 0u64, line_len, base_scopes)
+        return
+    }
+    let stack: Vec<TmStateFrame> = [
+        TmStateFrame {
+            gid: rule_gid,
+            rid: rroot,
+            is_while: false,
+            has_dyn_end: false,
+            dyn_end_pat: "",
+            scopes: base_scopes.clone(),
+            name_scopes: base_scopes.clone(),
+            enter_pos: -1i64,
+            anchor_pos: 0i64,
+        },
+    ]
+    tokenize_line_core(eng, mut worker, base_gid, mut stack, line_with_nl, line_len, false, .Some(move cands), mut tokens, depth)
+}
+
+/// Tokenize an entire multi-line code snippet into one `Vec<TmToken>` per line (split on `\n`).
+pub fn tm_tokenize_code(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    code: str,
+    lang: str,
+) -> Vec<Vec<TmToken>> {
+    let raw_lines = split_by_byte(code, '\n')
+    let n_lines = raw_lines.len()
+    let out: Vec<Vec<TmToken>> = Vec.with_capacity(n_lines)
+
+    let low = to_ascii_lower(lang)
+    let gid_opt: Option<u64> = if tm_is_plain_lang(low) {
+        .None
+    } else if eng.lang_to_scope.lookup(low) is .Some(sc) {
+        ensure_grammar_loaded(eng, mut worker, sc)
+    } else {
+        .None
+    }
+
+    let .Some(base_gid) = gid_opt else {
+        for i in 0..n_lines {
+            let ln = raw_lines[i]
+            if ln.is_empty() {
+                out.push([])
+            } else {
+                out.push([
+                    TmToken {
+                        start: 0u64,
+                        end: ln.len(),
+                        styles: eng.plain_styles.clone(),
+                        css: eng.plain_css.clone(),
+                    },
+                ])
+            }
+        }
+        return out
+    }
+
+    let root_rid = worker.grammars[base_gid].root_rule_id
+    let root_scopes: Vec<str> = []
+    push_split_scopes(mut root_scopes, worker.grammars[base_gid].scope_name)
+
+    let stack: Vec<TmStateFrame> = [
+        TmStateFrame {
+            gid: base_gid,
+            rid: root_rid,
+            is_while: false,
+            has_dyn_end: false,
+            dyn_end_pat: "",
+            scopes: root_scopes.clone(),
+            name_scopes: move root_scopes,
+            enter_pos: -1i64,
+            anchor_pos: -1i64,
+        },
+    ]
+
+    let line_buf = std.bytes.Bytes.with_capacity(256)
+    for li in 0..n_lines {
+        let ln = raw_lines[li]
+        let line_len = ln.len()
+        if line_len == 0u64 {
+            let has_while = false
+            for fi in 1..stack.len() {
+                if stack[fi].is_while {
+                    has_while = true
+                    break
+                }
+            }
+            if !has_while {
+                out.push([])
+                continue
+            }
+        }
+
+        line_buf.clear()
+        line_buf.push_str(ln)
+        line_buf.push_byte('\n')
+        let hay = line_buf.view_of()
+
+        for fi in 0..stack.len() {
+            stack[fi].enter_pos = -1i64
+            stack[fi].anchor_pos = -1i64
+        }
+
+        let tokens: Vec<TmToken> = []
+        tokenize_line_core(eng, mut worker, base_gid, mut stack, hay, line_len, li == 0u64, .None, mut tokens, 0u32)
+        out.push(move tokens)
+    }
+
+    out
+}
+
+pub fn next_utf8_scalar(hay: [u8], pos: u64, limit: u64) -> u64 {
+    if pos >= limit { return limit }
+    let p = pos + 1
+    while p < limit && (hay[p] & 0xC0u8) == 0x80u8 {
+        p = p + 1
+    }
+    p
+}
+
+priv fn tokenize_line_core(
+    eng: TmEngine,
+    mut worker: TmWorker,
+    base_gid: u64,
+    mut stack: Vec<TmStateFrame>,
+    hay: [u8],
+    line_len: u64,
+    is_first_line: bool,
+    override_root_cands: Option<Vec<TmCandidate>>,
+    mut tokens: Vec<TmToken>,
+    depth: u32,
+) {
+    let pos: u64 = 0
+
+    // Step 1: check active `while` frames bottom-to-top
+    let fi: u64 = 1
+    while fi < stack.len() {
+        if stack[fi].is_while {
+            let fgid = stack[fi].gid
+            let frid = stack[fi].rid
+            let match_opt: Option<Vec<Option<regex.Span>>> = if stack[fi].has_dyn_end {
+                let drx = get_dyn_regex_cached(mut worker, stack[fi].dyn_end_pat)
+                run_compiled_regex(drx, hay, pos, is_first_line, true, mut worker.scratch)
+            } else {
+                let wrx = ensure_rule_rx(mut worker, fgid, frid, 3u64, true)
+                run_compiled_regex(wrx, hay, pos, is_first_line, true, mut worker.scratch)
+            }
+            let matched_ok = false
+            if match_opt is .Some(caps) {
+                if !caps.is_empty() {
+                    if caps[0] is .Some(sp0) {
+                        if sp0.lo == pos {
+                            matched_ok = true
+                            if sp0.hi > pos {
+                                let wcaps = worker.grammars[fgid].rules[frid].while_captures.clone()
+                                emit_with_captures(
+                                    eng, mut worker, mut tokens, hay, line_len,
+                                    sp0.lo, sp0.hi, stack[fi].name_scopes,
+                                    fgid, base_gid, wcaps, caps, depth,
+                                )
+                                pos = if sp0.hi <= line_len { sp0.hi } else { line_len }
+                            }
+                            stack[fi].anchor_pos = pos.to_i64()
+                        }
+                    }
+                }
+            }
+            if !matched_ok {
+                stack.truncate(fi)
+                break
+            }
+        }
+        fi = fi + 1
+    }
+
+    if line_len == 0u64 {
+        return
+    }
+
+    // Step 2: main scanning loop with per-frame candidate match cache
+    let max_iters = line_len * 4 + 256
+    let iters: u64 = 0
+
+    let cached_frame_sig: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let active_cands: Vec<TmCandidate> = []
+    let cand_matches: Vec<TmCachedMatch> = []
+
+    while pos < line_len && iters < max_iters {
+        iters = iters + 1
+        let top_idx = stack.len() - 1
+        let top_gid = stack[top_idx].gid
+        let top_rid = stack[top_idx].rid
+        let is_root = top_idx == 0u64
+        let top_rule_kind = worker.grammars[top_gid].rules[top_rid].kind
+        let has_end = !is_root && (top_rule_kind is .BeginEnd)
+        let cur_anchor = stack[top_idx].anchor_pos
+        let allow_g = cur_anchor == pos.to_i64()
+
+        let frame_sig = top_idx * 100_000_000u64 + top_gid * 100_000u64 + top_rid
+        if frame_sig != cached_frame_sig {
+            cached_frame_sig = frame_sig
+            if is_root && override_root_cands is .Some(ov) {
+                active_cands = ov.clone()
+            } else {
+                active_cands = get_candidates_for_frame(eng, mut worker, base_gid, top_gid, top_rid, has_end)
+            }
+            cand_matches.clear()
+            for _ in 0..active_cands.len() {
+                cand_matches.push(TmCachedMatch {
+                    valid: false,
+                    searched_at: 0u64,
+                    has_match: false,
+                    match_start: 0u64,
+                    caps: [],
+                })
+            }
+        }
+
+        let best_ci: Option<u64> = .None
+        let best_start: u64 = line_len + 2
+
+        for ci in 0..active_cands.len() {
+            let cand = active_cands[ci]
+            let rx: TmCompiledRegex = match cand.kind {
+                .Match => ensure_rule_rx(mut worker, cand.gid, cand.rid, 0u64, false)
+                .Begin => ensure_rule_rx(mut worker, cand.gid, cand.rid, 1u64, false)
+                .End => {
+                    if stack[top_idx].has_dyn_end {
+                        get_dyn_regex_cached(mut worker, stack[top_idx].dyn_end_pat)
+                    } else {
+                        ensure_rule_rx(mut worker, cand.gid, cand.rid, 2u64, true)
+                    }
+                }
+            }
+            let uses_g = rx.has_g
+
+            let cm = cand_matches[ci]
+            let can_reuse = cm.valid && !uses_g && (!cm.has_match || cm.match_start >= pos)
+            if !can_reuse {
+                let res = run_compiled_regex(rx, hay, pos, is_first_line, allow_g, mut worker.scratch)
+                if res is .Some(caps) {
+                    if !caps.is_empty() {
+                        if caps[0] is .Some(sp0) {
+                            cand_matches[ci] = TmCachedMatch {
+                                valid: true,
+                                searched_at: pos,
+                                has_match: true,
+                                match_start: sp0.lo,
+                                caps: move caps,
+                            }
+                        } else {
+                            cand_matches[ci] = TmCachedMatch { valid: true, searched_at: pos, has_match: false, match_start: 0u64, caps: [] }
+                        }
+                    } else {
+                        cand_matches[ci] = TmCachedMatch { valid: true, searched_at: pos, has_match: false, match_start: 0u64, caps: [] }
+                    }
+                } else {
+                    cand_matches[ci] = TmCachedMatch { valid: true, searched_at: pos, has_match: false, match_start: 0u64, caps: [] }
+                }
+            }
+
+            if cand_matches[ci].has_match {
+                let ms = cand_matches[ci].match_start
+                if ms < best_start {
+                    best_start = ms
+                    best_ci = .Some(ci)
+                    if best_start == pos {
+                        break
+                    }
+                }
+            }
+        }
+
+        let .Some(win_ci) = best_ci else {
+            emit_span(eng, mut worker, mut tokens, pos, line_len, stack[top_idx].scopes)
+            pos = line_len
+            break
+        }
+
+        let win_cand = active_cands[win_ci]
+        let win_caps = cand_matches[win_ci].caps.clone()
+        let .Some(sp0) = win_caps[0] else {
+            emit_span(eng, mut worker, mut tokens, pos, line_len, stack[top_idx].scopes)
+            break
+        }
+
+        let m_start = if sp0.lo <= line_len { sp0.lo } else { line_len }
+        let m_end = if sp0.hi <= line_len { sp0.hi } else { line_len }
+
+        if m_start > pos {
+            emit_span(eng, mut worker, mut tokens, pos, m_start, stack[top_idx].scopes)
+        }
+
+        match win_cand.kind {
+            .End => {
+                let ecaps = worker.grammars[win_cand.gid].rules[win_cand.rid].end_captures.clone()
+                emit_with_captures(
+                    eng, mut worker, mut tokens, hay, line_len,
+                    m_start, m_end, stack[top_idx].name_scopes,
+                    win_cand.gid, base_gid, ecaps, win_caps, depth,
+                )
+                let was_zero = m_end <= pos && m_start == pos
+                let was_same_enter = stack[top_idx].enter_pos == pos.to_i64()
+                if stack.len() > 1u64 {
+                    stack.truncate(stack.len() - 1)
+                }
+                cached_frame_sig = 0xFFFF_FFFF_FFFF_FFFFu64
+                if m_end > pos {
+                    pos = m_end
+                } else if was_zero && was_same_enter {
+                    let nxt = next_utf8_scalar(hay, pos, line_len)
+                    if nxt > pos {
+                        let parent_top = stack.len() - 1
+                        emit_span(eng, mut worker, mut tokens, pos, nxt, stack[parent_top].scopes)
+                        pos = nxt
+                    } else {
+                        break
+                    }
+                } else {
+                    pos = m_start
+                }
+            }
+            .Match => {
+                let rname = worker.grammars[win_cand.gid].rules[win_cand.rid].name.clone()
+                let mcaps = worker.grammars[win_cand.gid].rules[win_cand.rid].captures.clone()
+                let match_scopes = stack[top_idx].scopes.clone()
+                push_split_scopes(mut match_scopes, rname)
+                emit_with_captures(
+                    eng, mut worker, mut tokens, hay, line_len,
+                    m_start, m_end, match_scopes,
+                    win_cand.gid, base_gid, mcaps, win_caps, depth,
+                )
+                if m_end > pos {
+                    pos = m_end
+                } else {
+                    let nxt = next_utf8_scalar(hay, pos, line_len)
+                    if nxt > pos {
+                        emit_span(eng, mut worker, mut tokens, pos, nxt, stack[top_idx].scopes)
+                        pos = nxt
+                    } else {
+                        break
+                    }
+                }
+            }
+            .Begin => {
+                if stack.len() >= 64u64 {
+                    let nxt = next_utf8_scalar(hay, pos, line_len)
+                    emit_span(eng, mut worker, mut tokens, pos, nxt, stack[top_idx].scopes)
+                    pos = nxt
+                    continue
+                }
+                let rname = worker.grammars[win_cand.gid].rules[win_cand.rid].name.clone()
+                let rcname = worker.grammars[win_cand.gid].rules[win_cand.rid].content_name.clone()
+                let rkind = worker.grammars[win_cand.gid].rules[win_cand.rid].kind
+                let bcaps = worker.grammars[win_cand.gid].rules[win_cand.rid].begin_captures.clone()
+                let raw_end = worker.grammars[win_cand.gid].rules[win_cand.rid].end_pat.clone()
+                let raw_while = worker.grammars[win_cand.gid].rules[win_cand.rid].while_pat.clone()
+
+                let name_scopes = stack[top_idx].scopes.clone()
+                push_split_scopes(mut name_scopes, rname)
+                emit_with_captures(
+                    eng, mut worker, mut tokens, hay, line_len,
+                    m_start, m_end, name_scopes,
+                    win_cand.gid, base_gid, bcaps, win_caps, depth,
+                )
+                let inner_scopes = name_scopes.clone()
+                push_split_scopes(mut inner_scopes, rcname)
+
+                let is_while = rkind is .BeginWhile
+                let has_dyn = false
+                let dyn_pat = ""
+                if is_while && pattern_has_backref(raw_while) {
+                    has_dyn = true
+                    dyn_pat = substitute_backrefs(raw_while, hay, win_caps)
+                } else if !is_while && pattern_has_backref(raw_end) {
+                    has_dyn = true
+                    dyn_pat = substitute_backrefs(raw_end, hay, win_caps)
+                }
+
+                if m_end == pos && m_start == pos && stack[top_idx].gid == win_cand.gid && stack[top_idx].rid == win_cand.rid && stack[top_idx].enter_pos == pos.to_i64() {
+                    let nxt = next_utf8_scalar(hay, pos, line_len)
+                    emit_span(eng, mut worker, mut tokens, pos, nxt, stack[top_idx].scopes)
+                    pos = nxt
+                    continue
+                }
+
+                stack.push(TmStateFrame {
+                    gid: win_cand.gid,
+                    rid: win_cand.rid,
+                    is_while: is_while,
+                    has_dyn_end: has_dyn,
+                    dyn_end_pat: move dyn_pat,
+                    scopes: move inner_scopes,
+                    name_scopes: move name_scopes,
+                    enter_pos: m_end.to_i64(),
+                    anchor_pos: m_end.to_i64(),
+                })
+                cached_frame_sig = 0xFFFF_FFFF_FFFF_FFFFu64
+                pos = if m_end >= pos { m_end } else { pos }
+            }
+        }
+    }
+
+    if pos < line_len {
+        let top_idx = stack.len() - 1
+        emit_span(eng, mut worker, mut tokens, pos, line_len, stack[top_idx].scopes)
+    }
+
+    // Check if top BeginEnd frame has an end pattern that matches at EOL (`line_len`)
+    let eol_guards: u64 = 0
+    while stack.len() > 1u64 && eol_guards < 16u64 {
+        eol_guards = eol_guards + 1
+        let top_idx = stack.len() - 1
+        let top_gid = stack[top_idx].gid
+        let top_rid = stack[top_idx].rid
+        let top_kind = worker.grammars[top_gid].rules[top_rid].kind
+        if !(top_kind is .BeginEnd) { break }
+        let allow_g = stack[top_idx].anchor_pos == line_len.to_i64()
+        let end_res: Option<Vec<Option<regex.Span>>> = if stack[top_idx].has_dyn_end {
+            let drx = get_dyn_regex_cached(mut worker, stack[top_idx].dyn_end_pat)
+            run_compiled_regex(drx, hay, line_len, is_first_line, allow_g, mut worker.scratch)
+        } else {
+            let erx = ensure_rule_rx(mut worker, top_gid, top_rid, 2u64, true)
+            run_compiled_regex(erx, hay, line_len, is_first_line, allow_g, mut worker.scratch)
+        }
+        let matched_eol = false
+        if end_res is .Some(caps) {
+            if !caps.is_empty() {
+                if caps[0] is .Some(sp0) {
+                    if sp0.lo >= line_len {
+                        matched_eol = true
+                    }
+                }
+            }
+        }
+        if matched_eol {
+            stack.truncate(stack.len() - 1)
+        } else {
+            break
+        }
+    }
+}

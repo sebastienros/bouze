@@ -7,7 +7,7 @@ Bouze is a standalone Blood package (`package.blood`) organized as a flat `bouze
 
 ## Package dependencies
 
-Bouze depends exclusively on 9 official Blood ecosystem packages declared in [`package.blood`](https://github.com/sebastienros/bouze/blob/main/package.blood):
+Bouze depends exclusively on 10 official Blood ecosystem packages declared in [`package.blood`](https://github.com/sebastienros/bouze/blob/main/package.blood):
 
 | Package | Role in Bouze |
 | --- | --- |
@@ -17,9 +17,10 @@ Bouze depends exclusively on 9 official Blood ecosystem packages declared in [`p
 | `md` | CommonMark + GFM Markdown rendering engine. |
 | `html` | HTML utilities and entity handling. |
 | `xml` | XML utilities and validation support. |
+| `regex` | Pure-Blood PCRE engine powering TextMate grammar tokenization and inline fence markers. |
+| `zip` | Lazily decompresses bundled TextMate grammars (`tm-grammars` + `source.blood`) and VS Code themes (`tm-themes`). |
 | `mermaid` | Pure-Blood Mermaid flowchart/diagram-to-SVG rendering. |
 | `math.tex` | Pure-Blood LaTeX math-to-MathML compiler. |
-| `syntax` | Built-in syntax tokenizer for dual-theme code highlighting. |
 
 All standard I/O, filesystem access, TCP sockets (`serve`), process spawning (`git`), atomics, mutexes, and the `PoolTasks` work-stealing thread pool come from Blood's `std` library.
 
@@ -41,6 +42,13 @@ bouze/
 ├── feeds.blood             # RSS 2.0 and Atom feed generators
 ├── serve.blood             # Built-in HTTP static file server over std.sys.Net
 ├── embedded_assets.blood   # Embedded MiniSearch, tabs, and MathML CSS/JS/font assets
+├── highlighting/
+│   ├── color.blood         # RGBA / CIE LCH color parsing and WCAG contrast adjustment
+│   ├── theme.blood         # VS Code / TextMate JSON(C) theme loader, scope trie, code.css emitter
+│   ├── tm_grammar.blood    # TextMate bundle loader, Oniguruma-to-PCRE normalizer, grammar AST
+│   ├── tm_tokenizer.blood  # Lazy state-stack TextMate tokenizer with capture & injection support
+│   ├── code_block.blood    # Fence meta parser, line/inline markers, diff syntax, collapsed sections
+│   └── textmate_data.blood # Bundled textmate.zip (tm-grammars, tm-themes, Blood source.blood)
 ├── liquid/
 │   ├── ast.blood           # Liquid statement & expression AST
 │   ├── parse.blood         # Tokenizer & recursive-descent Liquid parser

@@ -1,0 +1,1013 @@
+namespace bouze
+
+/// Metadata for a TextMate grammar registered in the bundle or supplied via `with.grammars`.
+pub struct TmGrammarEntry {
+    pub name: str,
+    pub scope_name: str,
+    pub aliases: Vec<str>,
+    pub embedded: Vec<str>,
+    pub inject_to: Vec<str>,
+    pub zip_path: str,
+    pub custom_json: Vec<u8>,
+}
+
+/// Metadata for a bundled TextMate theme.
+pub struct TmThemeEntry {
+    pub name: str,
+    pub theme_type: str,
+}
+
+/// Parsed `textmate.zip` bundle: lazily decompresses grammars and themes on demand.
+pub struct TmBundle {
+    pub archive: zip.Archive,
+    pub grammars: Vec<TmGrammarEntry>,
+    pub themes: Vec<TmThemeEntry>,
+}
+
+pub fn tm_bundle_load() -> TmBundle fails { BouzeError } {
+    let raw = asset_textmate_zip()
+    let archive = try { zip.Archive.from_bytes(raw)? } catch { _ => fail err("failed to read bundled textmate.zip archive") }
+    let manifest_bytes = try { archive.bytes("manifest.json", zip.Options.default())? } catch { _ => fail err("bundled textmate.zip is missing manifest.json") }
+    let root = std.json.Cursor.new(manifest_bytes)
+
+    let grammars: Vec<TmGrammarEntry> = []
+    let themes: Vec<TmThemeEntry> = []
+
+    let rc = root
+    while true {
+        let f_opt = try { rc.next_field()? } catch { _ => .None }
+        let .Some(fld) = f_opt else { break }
+        let key = json_field_key(fld.key_raw)
+        if key == "tm-grammars" {
+            let lists_opt = try { fld.value.opt_field("lists")? } catch { _ => .None }
+            if lists_opt is .Some(lists_c) {
+                parse_manifest_grammar_list(lists_c, "grammars", mut grammars)
+                parse_manifest_grammar_list(lists_c, "injections", mut grammars)
+            }
+        } else if key == "tm-themes" {
+            let lists_opt = try { fld.value.opt_field("lists")? } catch { _ => .None }
+            if lists_opt is .Some(lists_c) {
+                let arr_opt = try { lists_c.opt_field("themes")? } catch { _ => .None }
+                if arr_opt is .Some(ac) {
+                    let cur = ac
+                    while true {
+                        let el = try { cur.next_elem()? } catch { _ => .None }
+                        let .Some(item) = el else { break }
+                        let name = try { item.str_or("name", "")? } catch { _ => "" }
+                        let ttype = try { item.str_or("type", "dark")? } catch { _ => "dark" }
+                        if !name.is_empty() {
+                            themes.push(TmThemeEntry { name: move name, theme_type: move ttype })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TmBundle {
+        archive: move archive,
+        grammars: move grammars,
+        themes: move themes,
+    }
+}
+
+priv fn parse_manifest_grammar_list(lists_c: std.json.Cursor, list_key: str, mut out: Vec<TmGrammarEntry>) {
+    let arr_opt = try { lists_c.opt_field(list_key)? } catch { _ => .None }
+    let .Some(ac) = arr_opt else { return }
+    let cur = ac
+    while true {
+        let el = try { cur.next_elem()? } catch { _ => .None }
+        let .Some(item) = el else { break }
+        let name = try { item.str_or("name", "")? } catch { _ => "" }
+        let scope = try { item.str_or("scopeName", "")? } catch { _ => "" }
+        if name.is_empty() || scope.is_empty() { continue }
+        let aliases = cursor_str_array(item, "aliases")
+        let embedded = cursor_str_array(item, "embedded")
+        let inject_to = cursor_str_array(item, "injectTo")
+        let zpath = "grammars/$name.json"
+        out.push(TmGrammarEntry {
+            name: move name,
+            scope_name: move scope,
+            aliases: move aliases,
+            embedded: move embedded,
+            inject_to: move inject_to,
+            zip_path: move zpath,
+            custom_json: [],
+        })
+    }
+}
+
+priv fn cursor_str_array(obj: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_opt = try { obj.opt_field(key)? } catch { _ => .None }
+    let .Some(ac) = arr_opt else { return out }
+    let k_opt: Option<std.json.Kind> = try { ac.kind()? }
+    if !(k_opt is .Some(.Array)) { return out }
+    let cur = ac
+    while true {
+        let el = try { cur.next_elem()? } catch { _ => .None }
+        let .Some(item) = el else { break }
+        let s: Option<str> = try { item.as_str()? }
+        if s is .Some(v) { out.push(move v) }
+    }
+    out
+}
+
+pub fn TmBundle.get_theme_bytes(b: TmBundle, name: str) -> Option<Vec<u8>> {
+    let path = "themes/$name.json"
+    try { b.archive.bytes(path, zip.Options.default())? }
+}
+
+pub fn TmBundle.get_grammar_bytes(b: TmBundle, zip_path: str) -> Option<Vec<u8>> {
+    try { b.archive.bytes(zip_path, zip.Options.default())? }
+}
+
+// ---------------------------------------------------------------------------
+// Oniguruma -> PCRE pattern normalization and compilation
+// ---------------------------------------------------------------------------
+
+/// Inspect whether an Oniguruma pattern uses `\A` or `\G` outside character classes.
+pub struct OnigAnchorInfo {
+    pub has_a: bool,
+    pub has_g: bool,
+}
+
+pub fn scan_onig_anchors(pat: str) -> OnigAnchorInfo {
+    let has_a = false
+    let has_g = false
+    let n = pat.len()
+    let i: u64 = 0
+    let in_class = false
+    while i < n {
+        let ch = pat.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = pat.byte(i + 1)
+            if !in_class {
+                if nxt == 'A' { has_a = true }
+                else if nxt == 'G' { has_g = true }
+            }
+            i = i + 2
+            continue
+        }
+        if ch == '[' && !in_class {
+            in_class = true
+            i = i + 1
+            if i < n && pat.byte(i) == '^' { i = i + 1 }
+            if i < n && pat.byte(i) == ']' { i = i + 1 }
+            continue
+        }
+        if ch == ']' && in_class {
+            in_class = false
+        }
+        i = i + 1
+    }
+    OnigAnchorInfo { has_a: has_a, has_g: has_g }
+}
+
+/// Check if an `end` / `while` pattern contains a backreference `\1`..`\9` outside `[...]`.
+pub fn pattern_has_backref(pat: str) -> bool {
+    let n = pat.len()
+    let i: u64 = 0
+    let in_class = false
+    while i < n {
+        let ch = pat.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = pat.byte(i + 1)
+            if !in_class && nxt >= '1' && nxt <= '9' {
+                return true
+            }
+            i = i + 2
+            continue
+        }
+        if ch == '[' && !in_class {
+            in_class = true
+            i = i + 1
+            if i < n && pat.byte(i) == '^' { i = i + 1 }
+            if i < n && pat.byte(i) == ']' { i = i + 1 }
+            continue
+        }
+        if ch == ']' && in_class {
+            in_class = false
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Escape literal text for safe interpolation into a PCRE pattern.
+pub fn regex_escape_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' || ch == '.' || ch == '+' || ch == '*' || ch == '?' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == '^' || ch == '$' || ch == '|' || ch == '-' || ch == '#' {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Substitute `\1`..`\9` in an `end`/`while` pattern with regex-escaped captures from `begin`.
+pub fn substitute_backrefs(pat: str, line: [u8], caps: [Option<regex.Span>]) -> str {
+    let out = std.bytes.Bytes.with_capacity(pat.len() + 16)
+    let n = pat.len()
+    let i: u64 = 0
+    let in_class = false
+    while i < n {
+        let ch = pat.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = pat.byte(i + 1)
+            if !in_class && nxt >= '1' && nxt <= '9' {
+                let idx = (nxt - '0').to_u64()
+                if idx < caps.len {
+                    if caps[idx] is .Some(sp) {
+                        let lo = if sp.lo <= line.len { sp.lo } else { line.len }
+                        let hi = if sp.hi <= line.len { sp.hi } else { line.len }
+                        if hi >= lo {
+                            let cap_str = std.text.from_utf8_lossy(line[lo..hi])
+                            out.push_str(regex_escape_literal(cap_str))
+                        }
+                        i = i + 2
+                        continue
+                    }
+                }
+            }
+            out.push_byte(ch)
+            out.push_byte(nxt)
+            i = i + 2
+            continue
+        }
+        if ch == '[' && !in_class {
+            in_class = true
+            out.push_byte(ch)
+            i = i + 1
+            if i < n && pat.byte(i) == '^' {
+                out.push_byte('^')
+                i = i + 1
+            }
+            if i < n && pat.byte(i) == ']' {
+                out.push_byte(']')
+                i = i + 1
+            }
+            continue
+        }
+        if ch == ']' && in_class {
+            in_class = false
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+    out.to_str() ?? pat.clone()
+}
+
+/// Normalize an Oniguruma regex pattern into PCRE syntax accepted by Blood's `regex.compile_pcre_with`.
+pub fn normalize_onig_pattern(pat: str, allow_a: bool, allow_g: bool) -> str {
+    let n = pat.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        let ch = pat.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = pat.byte(i + 1)
+            if nxt == 'h' {
+                out.push_str("[0-9A-Fa-f]")
+                i = i + 2
+                continue
+            }
+            if nxt == 'H' {
+                out.push_str("[^0-9A-Fa-f]")
+                i = i + 2
+                continue
+            }
+            if nxt == 'A' {
+                if allow_a { out.push_str("\\A") } else { out.push_str("(?!)") }
+                i = i + 2
+                continue
+            }
+            if nxt == 'G' {
+                if allow_g { out.push_str("\\G") } else { out.push_str("(?!)") }
+                i = i + 2
+                continue
+            }
+            if nxt == 'y' {
+                out.push_str("\\b")
+                i = i + 2
+                continue
+            }
+            if nxt == 'Y' {
+                out.push_str("\\B")
+                i = i + 2
+                continue
+            }
+            if (nxt == 'p' || nxt == 'P') && i + 2 < n && pat.byte(i + 2) == '{' {
+                let close_opt: Option<u64> = try { pat.find_from("}", i + 3)? }
+                if close_opt is .Some(cl) {
+                    let pname = pat[i + 3..cl]
+                    let mapped = map_onig_unicode_prop(pname, nxt == 'P', false)
+                    if !mapped.is_empty() {
+                        out.push_str(mapped)
+                        i = cl + 1
+                        continue
+                    }
+                }
+            }
+            out.push_byte(ch)
+            out.push_byte(nxt)
+            i = i + 2
+            continue
+        }
+        // Strip Oniguruma/PCRE inline comments (?#...)
+        if ch == '(' && i + 2 < n && pat.byte(i + 1) == '?' && pat.byte(i + 2) == '#' {
+            i = i + 3
+            while i < n {
+                if pat.byte(i) == '\\' && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if pat.byte(i) == ')' {
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+        // Map Oniguruma inline flag (?m) -> (?s) (dotall) while keeping i, x, -
+        if ch == '(' && i + 1 < n && pat.byte(i + 1) == '?' {
+            let j = i + 2
+            let valid_flags = true
+            let has_m = false
+            while j < n {
+                let fc = pat.byte(j)
+                if fc == ':' || fc == ')' { break }
+                if fc == 'i' || fc == 'm' || fc == 'x' || fc == 's' || fc == '-' || fc == 'u' || fc == 'a' || fc == 'd' {
+                    if fc == 'm' { has_m = true }
+                    j = j + 1
+                } else {
+                    valid_flags = false
+                    break
+                }
+            }
+            if valid_flags && j > i + 2 && j < n && (pat.byte(j) == ':' || pat.byte(j) == ')') && has_m {
+                out.push_str("(?")
+                for k in i + 2..j {
+                    let fc = pat.byte(k)
+                    if fc == 'm' {
+                        out.push_byte('s')
+                    } else if fc == 'a' || fc == 'd' {
+                        // Oniguruma ASCII/default flag; skip
+                    } else {
+                        out.push_byte(fc)
+                    }
+                }
+                out.push_byte(pat.byte(j))
+                i = j + 1
+                continue
+            }
+        }
+        // Normalize character classes [...] (handling \h, nested [...], and &&[^...] subtraction)
+        if ch == '[' {
+            let next_i = normalize_onig_char_class(pat, i, mut out)
+            i = next_i
+            continue
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+    out.to_str() ?? pat.clone()
+}
+
+priv fn map_onig_unicode_prop(pname: str, negated: bool, in_class: bool) -> str {
+    let low = to_ascii_lower(pname)
+    if low == "word" {
+        if negated { return if in_class { "\\W" } else { "\\W" } }
+        return "\\w"
+    }
+    if low == "space" {
+        return if negated { "\\S" } else { "\\s" }
+    }
+    if low == "digit" {
+        return if negated { "\\D" } else { "\\d" }
+    }
+    if low == "xdigit" {
+        if in_class {
+            return if negated { "" } else { "0-9A-Fa-f" }
+        }
+        return if negated { "[^0-9A-Fa-f]" } else { "[0-9A-Fa-f]" }
+    }
+    if low == "blank" {
+        if in_class {
+            return if negated { "" } else { " \\t" }
+        }
+        return if negated { "[^ \\t]" } else { "[ \\t]" }
+    }
+    if low == "ascii" {
+        if in_class {
+            return if negated { "" } else { "\\x00-\\x7F" }
+        }
+        return if negated { "[^\\x00-\\x7F]" } else { "[\\x00-\\x7F]" }
+    }
+    if low == "alnum" {
+        return if negated { "[^\\p{L}\\p{N}]" } else { if in_class { "\\p{L}\\p{N}" } else { "[\\p{L}\\p{N}]" } }
+    }
+    if low == "alpha" {
+        return if negated { "\\P{L}" } else { "\\p{L}" }
+    }
+    if low == "lower" {
+        return if negated { "\\P{Ll}" } else { "\\p{Ll}" }
+    }
+    if low == "upper" {
+        return if negated { "\\P{Lu}" } else { "\\p{Lu}" }
+    }
+    if low == "punct" {
+        return if negated { "\\P{P}" } else { "\\p{P}" }
+    }
+    if low == "cntrl" {
+        return if negated { "\\P{Cc}" } else { "\\p{Cc}" }
+    }
+    ""
+}
+
+priv fn normalize_onig_char_class(pat: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = pat.len()
+    // Find matching closing `]` with Oniguruma nesting (excluding POSIX `[:...:]`).
+    let i = start + 1
+    let depth: u64 = 1
+    let is_neg = false
+    if i < n && pat.byte(i) == '^' {
+        is_neg = true
+        i = i + 1
+    }
+    if i < n && pat.byte(i) == ']' {
+        i = i + 1
+    }
+    let body_start = start + 1
+    let and_pos: Option<u64> = .None
+    while i < n && depth > 0u64 {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1 < n {
+            i = i + 2
+            continue
+        }
+        if c == '[' && i + 1 < n && pat.byte(i + 1) == ':' {
+            // POSIX class [:...:]
+            let end_p: Option<u64> = try { pat.find_from(":]", i + 2)? }
+            if end_p is .Some(ep) {
+                i = ep + 2
+                continue
+            }
+        }
+        if c == '[' {
+            depth = depth + 1
+            i = i + 1
+            continue
+        }
+        if c == ']' {
+            depth = depth - 1
+            if depth == 0u64 { break }
+            i = i + 1
+            continue
+        }
+        if depth == 1u64 && c == '&' && i + 1 < n && pat.byte(i + 1) == '&' && and_pos is .None {
+            and_pos = .Some(i)
+        }
+        i = i + 1
+    }
+    let body_end = i
+    let next_i = if i < n { i + 1 } else { n }
+
+    // Special case: `[LEFT&&[^RIGHT]]` -> `(?:(?![RIGHT])[LEFT])`
+    if and_pos is .Some(ap) && !is_neg {
+        let left_raw = pat[body_start..ap]
+        let right_raw = pat[ap + 2..body_end]
+        if right_raw.starts_with("[^") && right_raw.ends_with("]") && right_raw.len() >= 3u64 {
+            out.push_str("(?:(?!")
+            out.push_byte('[')
+            push_normalized_class_body(right_raw[2..right_raw.len() - 1], mut out)
+            out.push_str("])[")
+            push_normalized_class_body(left_raw, mut out)
+            out.push_str("])")
+            return next_i
+        }
+        // Fallback: keep left side without `&&...` so PCRE compiles
+        out.push_byte('[')
+        push_normalized_class_body(left_raw, mut out)
+        out.push_byte(']')
+        return next_i
+    }
+
+    out.push_byte('[')
+    push_normalized_class_body(pat[body_start..body_end], mut out)
+    out.push_byte(']')
+    next_i
+}
+
+priv fn push_normalized_class_body(body: str, mut out: std.bytes.Bytes) {
+    let n = body.len()
+    let i: u64 = 0
+    if i < n && body.byte(i) == '^' {
+        out.push_byte('^')
+        i = i + 1
+    }
+    if i < n && body.byte(i) == ']' {
+        out.push_str("\\]")
+        i = i + 1
+    }
+    while i < n {
+        let ch = body.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = body.byte(i + 1)
+            if nxt == 'h' {
+                out.push_str("0-9A-Fa-f")
+                i = i + 2
+                continue
+            }
+            if (nxt == 'p' || nxt == 'P') && i + 2 < n && body.byte(i + 2) == '{' {
+                let close_opt: Option<u64> = try { body.find_from("}", i + 3)? }
+                if close_opt is .Some(cl) {
+                    let pname = body[i + 3..cl]
+                    let mapped = map_onig_unicode_prop(pname, nxt == 'P', true)
+                    if !mapped.is_empty() {
+                        out.push_str(mapped)
+                        i = cl + 1
+                        continue
+                    }
+                }
+            }
+            out.push_byte(ch)
+            out.push_byte(nxt)
+            i = i + 2
+            continue
+        }
+        if ch == '[' && i + 1 < n && body.byte(i + 1) == ':' {
+            let end_p: Option<u64> = try { body.find_from(":]", i + 2)? }
+            if end_p is .Some(ep) {
+                out.push_str(body[i..ep + 2])
+                i = ep + 2
+                continue
+            }
+        }
+        // Flatten nested Oniguruma union brackets `[a-z[0-9]]` or escape literal `[`
+        if ch == '[' {
+            // Check if there is a matching `]` later in body
+            let close_opt: Option<u64> = try { body.find_from("]", i + 1)? }
+            if close_opt is .Some(_) {
+                // Skip inner `[` and its matching `]` (union flatten)
+                i = i + 1
+                continue
+            }
+            out.push_str("\\[")
+            i = i + 1
+            continue
+        }
+        if ch == ']' {
+            // End of flattened union class or literal `]`
+            i = i + 1
+            continue
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+}
+
+/// Pre-compiled TextMate regex with up to 4 anchor variants `(allow_a, allow_g)`.
+pub struct TmCompiledRegex {
+    pub raw: str,
+    pub has_a: bool,
+    pub has_g: bool,
+    pub has_backref: bool,
+    // Variants: [allow_a=true & allow_g=true, allow_a=false & allow_g=true, allow_a=true & allow_g=false, allow_a=false & allow_g=false]
+    // When !has_a && !has_g, only slot 0 is populated.
+    pub m_tt: Option<regex.PcreMatcher>,
+    pub m_ft: Option<regex.PcreMatcher>,
+    pub m_tf: Option<regex.PcreMatcher>,
+    pub m_ff: Option<regex.PcreMatcher>,
+}
+
+pub fn tm_compiled_regex_empty() -> TmCompiledRegex {
+    TmCompiledRegex {
+        raw: "",
+        has_a: false,
+        has_g: false,
+        has_backref: false,
+        m_tt: .None,
+        m_ft: .None,
+        m_tf: .None,
+        m_ff: .None,
+    }
+}
+
+priv fn try_compile_pcre(norm: str) -> Option<regex.PcreMatcher> {
+    let opts = regex.PcreOptions {
+        case_insensitive: false,
+        multi_line: true,
+        dot_all: false,
+        crlf: false,
+        need_captures: true,
+    }
+    try { regex.compile_pcre_with(norm, opts)? }
+}
+
+pub fn tm_compile_regex(raw: str, check_backref: bool) -> TmCompiledRegex {
+    if raw.is_empty() {
+        return tm_compiled_regex_empty()
+    }
+    let has_br = if check_backref { pattern_has_backref(raw) } else { false }
+    if has_br {
+        // Compiled dynamically after substituting `\1`..`\9` from `begin` match.
+        return TmCompiledRegex {
+            raw: raw.clone(),
+            has_a: false,
+            has_g: false,
+            has_backref: true,
+            m_tt: .None,
+            m_ft: .None,
+            m_tf: .None,
+            m_ff: .None,
+        }
+    }
+    let info = scan_onig_anchors(raw)
+    let m_tt: Option<regex.PcreMatcher> = try_compile_pcre(normalize_onig_pattern(raw, true, true))
+    let m_ft: Option<regex.PcreMatcher> = if info.has_a { try_compile_pcre(normalize_onig_pattern(raw, false, true)) } else { .None }
+    let m_tf: Option<regex.PcreMatcher> = if info.has_g { try_compile_pcre(normalize_onig_pattern(raw, true, false)) } else { .None }
+    let m_ff: Option<regex.PcreMatcher> = if info.has_a && info.has_g { try_compile_pcre(normalize_onig_pattern(raw, false, false)) } else { .None }
+    TmCompiledRegex {
+        raw: raw.clone(),
+        has_a: info.has_a,
+        has_g: info.has_g,
+        has_backref: false,
+        m_tt: move m_tt,
+        m_ft: move m_ft,
+        m_tf: move m_tf,
+        m_ff: move m_ff,
+    }
+}
+
+pub fn tm_regex_pick(r: TmCompiledRegex, allow_a: bool, allow_g: bool) -> Option<view regex.PcreMatcher> {
+    let eff_a = if r.has_a { allow_a } else { true }
+    let eff_g = if r.has_g { allow_g } else { true }
+    if eff_a && eff_g {
+        match r.m_tt {
+            .Some(m) => .Some(m)
+            .None => .None
+        }
+    } else if !eff_a && eff_g {
+        match r.m_ft {
+            .Some(m) => .Some(m)
+            .None => .None
+        }
+    } else if eff_a && !eff_g {
+        match r.m_tf {
+            .Some(m) => .Some(m)
+            .None => .None
+        }
+    } else {
+        match r.m_ff {
+            .Some(m) => .Some(m)
+            .None => .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextMate Grammar AST (arena-indexed, 100% Shareable)
+// ---------------------------------------------------------------------------
+
+pub struct TmCapture {
+    pub group: u64,
+    pub name: str,
+    pub patterns: Vec<u64>,
+}
+
+@derive(Copy, std.Eq)
+pub enum TmRuleKind {
+    PatternList,
+    Include,
+    Match,
+    BeginEnd,
+    BeginWhile,
+}
+
+pub struct TmRule {
+    pub kind: TmRuleKind,
+    pub name: str,
+    pub content_name: str,
+    pub include: str,
+    pub match_pat: str,
+    pub begin_pat: str,
+    pub end_pat: str,
+    pub while_pat: str,
+    pub captures: Vec<TmCapture>,
+    pub begin_captures: Vec<TmCapture>,
+    pub end_captures: Vec<TmCapture>,
+    pub while_captures: Vec<TmCapture>,
+    pub patterns: Vec<u64>,
+    pub apply_end_last: bool,
+    pub local_repo: Map<str, u64>,
+}
+
+pub struct TmInjection {
+    pub selector: str,
+    pub priority: i8, // -1 = L:, 0 = default, 1 = R:
+    pub rule_id: u64,
+}
+
+pub struct TmGrammar {
+    pub scope_name: str,
+    pub rules: Vec<TmRule>,
+    pub repository: Map<str, u64>,
+    pub injections: Vec<TmInjection>,
+    pub root_rule_id: u64,
+}
+
+priv fn parse_captures_map(obj: std.json.Cursor, mut rules: Vec<TmRule>) -> Vec<TmCapture> {
+    let out: Vec<TmCapture> = []
+    let k_opt: Option<std.json.Kind> = try { obj.kind()? }
+    if !(k_opt is .Some(.Object)) { return out }
+    let cur = obj
+    while true {
+        let f_opt = try { cur.next_field()? } catch { _ => .None }
+        let .Some(fld) = f_opt else { break }
+        let key = json_field_key(fld.key_raw)
+        let grp_opt: Option<u64> = try { std.num.parse_u64(key)? }
+        if grp_opt is .Some(grp) {
+            let vk: Option<std.json.Kind> = try { fld.value.kind()? }
+            if vk is .Some(.Object) {
+                let cname = try { fld.value.str_or("name", "")? } catch { _ => "" }
+                let pats = parse_patterns_field(fld.value, mut rules)
+                out.push(TmCapture {
+                    group: grp,
+                    name: move cname,
+                    patterns: move pats,
+                })
+            }
+        }
+    }
+    // Sort captures by group number ascending (outermost/group 0 first, then 1, 2...)
+    out.sort_by(|a, b| {
+        if a.group < b.group { .Less } else if a.group > b.group { .Greater } else { .Equal }
+    })
+    out
+}
+
+priv fn parse_patterns_field(obj: std.json.Cursor, mut rules: Vec<TmRule>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let arr_opt = try { obj.opt_field("patterns")? } catch { _ => .None }
+    let .Some(ac) = arr_opt else { return out }
+    let ak: Option<std.json.Kind> = try { ac.kind()? }
+    if !(ak is .Some(.Array)) { return out }
+    let cur = ac
+    while true {
+        let el = try { cur.next_elem()? } catch { _ => .None }
+        let .Some(item) = el else { break }
+        let rid = parse_rule_object(item, mut rules)
+        if rid is .Some(id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn parse_repository_field(obj: std.json.Cursor, mut rules: Vec<TmRule>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let repo_opt = try { obj.opt_field("repository")? } catch { _ => .None }
+    let .Some(rc) = repo_opt else { return out }
+    let rk: Option<std.json.Kind> = try { rc.kind()? }
+    if !(rk is .Some(.Object)) { return out }
+    let cur = rc
+    while true {
+        let f_opt = try { cur.next_field()? } catch { _ => .None }
+        let .Some(fld) = f_opt else { break }
+        let rname = json_field_key(fld.key_raw)
+        if parse_rule_object(fld.value, mut rules) is .Some(rid) {
+            out.insert(move rname, rid)
+        }
+    }
+    out
+}
+
+priv fn parse_rule_object(obj: std.json.Cursor, mut rules: Vec<TmRule>) -> Option<u64> {
+    let ok: Option<std.json.Kind> = try { obj.kind()? }
+    if !(ok is .Some(.Object)) { return .None }
+
+    let name = ""
+    let content_name = ""
+    let include_s = ""
+    let match_s = ""
+    let begin_s = ""
+    let end_s = ""
+    let while_s = ""
+    let apply_end_last = false
+    let captures: Vec<TmCapture> = []
+    let begin_captures: Vec<TmCapture> = []
+    let end_captures: Vec<TmCapture> = []
+    let while_captures: Vec<TmCapture> = []
+    let patterns: Vec<u64> = []
+    let local_repo: Map<str, u64> = Map.new()
+
+    let my_id = rules.len()
+    rules.push(TmRule {
+        kind: .PatternList,
+        name: "",
+        content_name: "",
+        include: "",
+        match_pat: "",
+        begin_pat: "",
+        end_pat: "",
+        while_pat: "",
+        captures: [],
+        begin_captures: [],
+        end_captures: [],
+        while_captures: [],
+        patterns: [],
+        apply_end_last: false,
+        local_repo: Map.new(),
+    })
+
+    let cur = obj
+    while true {
+        let f_opt = try { cur.next_field()? } catch { _ => .None }
+        let .Some(fld) = f_opt else { break }
+        let key = json_field_key(fld.key_raw)
+        if key == "name" {
+            name = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "contentName" {
+            content_name = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "include" {
+            include_s = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "match" {
+            match_s = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "begin" {
+            begin_s = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "end" {
+            end_s = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "while" {
+            while_s = try { fld.value.as_str()? } catch { _ => "" }
+        } else if key == "applyEndPatternLast" {
+            let k: Option<std.json.Kind> = try { fld.value.kind()? }
+            if k is .Some(.Number) {
+                let v: Option<i64> = try { fld.value.as_i64()? }
+                if v is .Some(n) && n != 0i64 { apply_end_last = true }
+            } else if k is .Some(.Bool) {
+                let v: Option<bool> = try { fld.value.as_bool()? }
+                if v is .Some(b) { apply_end_last = b }
+            }
+        } else if key == "captures" {
+            captures = parse_captures_map(fld.value, mut rules)
+        } else if key == "beginCaptures" {
+            begin_captures = parse_captures_map(fld.value, mut rules)
+        } else if key == "endCaptures" {
+            end_captures = parse_captures_map(fld.value, mut rules)
+        } else if key == "whileCaptures" {
+            while_captures = parse_captures_map(fld.value, mut rules)
+        } else if key == "patterns" {
+            let ak: Option<std.json.Kind> = try { fld.value.kind()? }
+            if ak is .Some(.Array) {
+                let pc = fld.value
+                while true {
+                    let el = try { pc.next_elem()? } catch { _ => .None }
+                    let .Some(item) = el else { break }
+                    if parse_rule_object(item, mut rules) is .Some(cid) {
+                        patterns.push(cid)
+                    }
+                }
+            }
+        } else if key == "repository" {
+            let rk: Option<std.json.Kind> = try { fld.value.kind()? }
+            if rk is .Some(.Object) {
+                let rc = fld.value
+                while true {
+                    let rf = try { rc.next_field()? } catch { _ => .None }
+                    let .Some(rfld) = rf else { break }
+                    let rname = json_field_key(rfld.key_raw)
+                    if parse_rule_object(rfld.value, mut rules) is .Some(rid) {
+                        local_repo.insert(move rname, rid)
+                    }
+                }
+            }
+        }
+    }
+
+    let kind: TmRuleKind = if !include_s.is_empty() {
+        .Include
+    } else if !begin_s.is_empty() && !while_s.is_empty() {
+        .BeginWhile
+    } else if !begin_s.is_empty() {
+        .BeginEnd
+    } else if !match_s.is_empty() {
+        .Match
+    } else {
+        .PatternList
+    }
+
+    let eff_end = if kind is .BeginEnd {
+        if end_s.is_empty() { "\\uFFFF" } else { end_s.clone() }
+    } else {
+        ""
+    }
+
+    if (kind is .BeginEnd || kind is .BeginWhile) && !captures.is_empty() {
+        if begin_captures.is_empty() { begin_captures = captures.clone() }
+        if kind is .BeginEnd && end_captures.is_empty() { end_captures = captures.clone() }
+        if kind is .BeginWhile && while_captures.is_empty() { while_captures = captures.clone() }
+    }
+
+    rules[my_id] = TmRule {
+        kind: kind,
+        name: move name,
+        content_name: move content_name,
+        include: move include_s,
+        match_pat: move match_s,
+        begin_pat: move begin_s,
+        end_pat: move eff_end,
+        while_pat: move while_s,
+        captures: move captures,
+        begin_captures: move begin_captures,
+        end_captures: move end_captures,
+        while_captures: move while_captures,
+        patterns: move patterns,
+        apply_end_last: apply_end_last,
+        local_repo: move local_repo,
+    }
+    .Some(my_id)
+}
+
+/// Parse a TextMate `.tmLanguage.json` grammar into an immutable `TmGrammar` (regexes compiled lazily).
+pub fn tm_grammar_parse(json_bytes: [u8]) -> TmGrammar fails { BouzeError } {
+    let stripped = strip_jsonc(json_bytes)
+    let root = std.json.Cursor.new(stripped)
+    let rk = try { root.kind()? } catch { _ => fail err("TextMate grammar is not valid JSON") }
+    if !(rk is .Object) {
+        fail err("TextMate grammar must be a JSON object")
+    }
+    let scope_name = try { root.str_or("scopeName", "")? } catch { _ => "" }
+    if scope_name.is_empty() {
+        fail err("TextMate grammar is missing scopeName")
+    }
+
+    let rules: Vec<TmRule> = []
+    rules.push(TmRule {
+        kind: .PatternList,
+        name: scope_name.clone(),
+        content_name: "",
+        include: "",
+        match_pat: "",
+        begin_pat: "",
+        end_pat: "",
+        while_pat: "",
+        captures: [],
+        begin_captures: [],
+        end_captures: [],
+        while_captures: [],
+        patterns: [],
+        apply_end_last: false,
+        local_repo: Map.new(),
+    })
+
+    let root_patterns = parse_patterns_field(root, mut rules)
+    let repository = parse_repository_field(root, mut rules)
+    let injections: Vec<TmInjection> = []
+
+    let inj_opt = try { root.opt_field("injections")? } catch { _ => .None }
+    if inj_opt is .Some(ic) {
+        let ik: Option<std.json.Kind> = try { ic.kind()? }
+        if ik is .Some(.Object) {
+            let cur = ic
+            while true {
+                let f_opt = try { cur.next_field()? } catch { _ => .None }
+                let .Some(fld) = f_opt else { break }
+                let sel_raw = json_field_key(fld.key_raw)
+                let trimmed = sel_raw.trim()
+                let prio: i8 = 0i8
+                let sel = trimmed.clone()
+                if trimmed.starts_with("L:") {
+                    prio = -1i8
+                    sel = trimmed[2..trimmed.len()].trim().clone()
+                } else if trimmed.starts_with("R:") {
+                    prio = 1i8
+                    sel = trimmed[2..trimmed.len()].trim().clone()
+                } else if trimmed.starts_with("B:") {
+                    prio = 0i8
+                    sel = trimmed[2..trimmed.len()].trim().clone()
+                }
+                if parse_rule_object(fld.value, mut rules) is .Some(rid) {
+                    injections.push(TmInjection {
+                        selector: move sel,
+                        priority: prio,
+                        rule_id: rid,
+                    })
+                }
+            }
+        }
+    }
+
+    rules[0].patterns = move root_patterns
+
+    TmGrammar {
+        scope_name: move scope_name,
+        rules: move rules,
+        repository: move repository,
+        injections: move injections,
+        root_rule_id: 0u64,
+    }
+}

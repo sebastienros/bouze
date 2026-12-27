@@ -231,3 +231,136 @@ test "feeds write valid rss, atom, and json feed" {
     let jf = write_json_feed(feed)
     assert jf.contains("https://jsonfeed.org/version/1.1")
 }
+
+test "textmate highlights Blood source.blood including keywords, raw strings, attributes, and comments" {
+    provide { std.tasks.PoolTasks } {
+        let def = test_step("highlight", "highlight", parse_yaml("themes: [github-light, github-dark]\nstylesheet: assets/code.css")?)
+        let code = "/// Doc comment\n@derive(Copy)\npub fn add(a: u64, b: u64) -> u64 {\n    let s = r#\"hello \"blood\"\"#\n    a + b + 42u64\n}\n"
+        let html = "<pre><code class=\"language-blood\">${html_encode(code)}</code></pre>"
+        let f = VirtualFile.from_text("/blood.html", "", html, Metadata.new("/"), .None)
+        let res = run_highlight_step(def, [move f])?
+        let page = res.files[0].text
+        assert page.contains("data-language=\"blood\"")
+        // Doc comment, attribute, keywords, scalar type, raw string, number should get distinct theme colors
+        assert page.contains("/// Doc comment")
+        assert page.contains("pub")
+        assert page.contains("u64")
+        assert page.contains("42")
+        // Verify multiple distinct `--0:#...` highlight colors were produced (not monochrome plain text)
+        assert page.contains("--0:#616972") || page.contains("--0:#6A737D") || page.contains("--0:#5A626A")
+        assert page.contains("--0:#BF3441") || page.contains("--0:#D73A49")
+        assert page.contains("--0:#005CC5")
+        assert page.contains("--0:#032F62")
+    }
+}
+
+test "textmate highlights bundled tm-grammars languages and themes with contrast control" {
+    provide { std.tasks.PoolTasks } {
+        let def_contrast = test_step("highlight", "highlight", parse_yaml("themes: [github-light, dracula]\nmin-contrast: 5.5\nstylesheet: assets/code.css")?)
+        let def_raw = test_step("highlight", "highlight", parse_yaml("themes: [github-light, dracula]\nmin-contrast: 0")?)
+        let h1 = "<pre><code class=\"language-csharp\">public class Foo { public int X =&gt; 42; }\n</code></pre>"
+        let h2 = "<pre><code class=\"language-ts\">export const greet = (name: string) =&gt; `hi $${name}`;\n</code></pre>"
+        let h3 = "<pre><code class=\"language-html\">&lt;div class=&quot;card&quot;&gt;Hello&lt;/div&gt;\n</code></pre>"
+        let h4 = "<pre><code class=\"language-liquid\">{% if user %}&lt;p&gt;{{ user.name | upcase }}&lt;/p&gt;{% endif %}\n</code></pre>"
+        let html = "$h1$h2$h3$h4"
+        let f1 = VirtualFile.from_text("/a.html", "", html, Metadata.new("/"), .None)
+        let f2 = VirtualFile.from_text("/b.html", "", html, Metadata.new("/"), .None)
+        let r1 = run_highlight_step(def_contrast, [move f1])?
+        let r2 = run_highlight_step(def_raw, [move f2])?
+        let p1 = r1.files[0].text
+        let p2 = r2.files[0].text
+        let css = r1.files[1].text
+
+        assert p1.contains("data-language=\"csharp\"")
+        assert p1.contains("data-language=\"ts\"")
+        assert p1.contains("data-language=\"html\"")
+        assert p1.contains("data-language=\"liquid\"")
+        // Dracula dark background should appear in generated stylesheet for dark theme
+        assert css.contains("--code-background: #282a36")
+        assert css.contains("@media (prefers-color-scheme: dark)")
+        // Raw github-light uses #D73A49 for keywords; min-contrast: 5.5 darkens it on white (#ffffff)
+        assert p2.contains("--0:#D73A49")
+        assert !p1.contains("--0:#D73A49")
+    }
+}
+
+test "highlight step supports Douze options: markers, inline markers, diff, collapse, line numbers, title-from-comment, aliases, tab-width" {
+    provide { std.tasks.PoolTasks } {
+        let cfg = [
+            "themes: [github-light, github-dark]",
+            "aliases:",
+            "  myblood: blood",
+            "line-numbers: true",
+            "tab-width: 2",
+            "markers:",
+            "  mark: ['#ffeeaa80', '#33220080']",
+            "stylesheet: assets/code.css",
+        ]
+        let cfg_b = std.bytes.Bytes.new()
+        for ln in cfg {
+            cfg_b.push_str(ln)
+            cfg_b.push_byte('\n')
+        }
+        let def = test_step("highlight", "highlight", parse_yaml(cfg_b.to_str() ?? "")?)
+        let block1 = "<pre><code class=\"language-myblood\" data-meta=\"{2} ins={&quot;NEW&quot;:3} &quot;hello&quot; collapse={3-4} startLineNumber=10 wrap\">// src/demo.blood\n\tlet a = 1\nlet b = &quot;hello&quot;\nlet c = 3\n</code></pre>"
+        let block2 = "<pre><code class=\"language-diff\" data-meta=\"lang=ts\"> const a = 1\n-const b = 2\n+const b = 3\n</code></pre>"
+        let block3 = "<pre><code class=\"language-sh\"># install deps\ncurl -fsSL https://example.com\n</code></pre>"
+        let block4 = "<pre><code class=\"language-json\" data-meta=\"frame=none\">{\"a\":1}\n</code></pre>"
+        let f = VirtualFile.from_text("/opts.html", "", "$block1\n$block2\n$block3\n$block4", Metadata.new("/"), .None)
+        let res = run_highlight_step(def, [move f])?
+        let page = res.files[0].text
+        let css = res.files[1].text
+
+        // title-from-comment extracted and removed
+        assert page.contains("<figcaption class=\"code-title\">src/demo.blood</figcaption>")
+        assert !page.contains("// src/demo.blood")
+        // wrap, line numbers starting at 10, tab expanded to 2 spaces
+        assert page.contains("<pre class=\"wrap\"><code>")
+        assert page.contains("<span class=\"line-number\" aria-hidden=\"true\">10</span>")
+        assert page.contains("<span class=\"indent\">  </span>")
+        // line markers, labels, inline mark, collapsed details
+        assert page.contains("class=\"line mark\"")
+        assert page.contains("class=\"line ins\" data-label=\"NEW\"")
+        assert page.contains("<mark>")
+        assert page.contains("<details class=\"code-section\"><summary>2 lines</summary>")
+        // diff lang=ts syntax
+        assert page.contains("data-language=\"ts\"")
+        assert page.contains("class=\"line del\"")
+        // terminal strips comment lines from data-code by default
+        assert page.contains("class=\"code code-terminal\" data-language=\"sh\"")
+        assert page.contains("data-code=\"curl -fsSL https://example.com\"")
+        // frame=none omits copy button
+        assert page.contains("<figure class=\"code code-none\" data-language=\"json\">")
+        // custom marker color in CSS
+        assert css.contains("--code-mark: #ffeeaa80")
+        assert css.contains("--code-mark: #33220080")
+    }
+}
+
+test "highlight step loads custom grammars and themes from disk via with.grammars and with.themes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-tm-test")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        let grammar_json = "{\"name\":\"Mini\",\"scopeName\":\"source.mini\",\"patterns\":[{\"name\":\"keyword.control.mini\",\"match\":\"\\\\b(magic|spell)\\\\b\"}]}"
+        let theme_json = "// Custom JSONC theme\n{\"name\":\"CustomMini\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#101010\",\"editor.foreground\":\"#eeeeee\",},\"tokenColors\":[{\"scope\":\"keyword.control\",\"settings\":{\"foreground\":\"#ff00ff\",\"fontStyle\":\"bold italic\"}}]}"
+        std.sys.write_text("$root/mini.tmLanguage.json", grammar_json)?
+        std.sys.write_text("$root/custom-theme.json", theme_json)?
+
+        let ctx = test_ctx()
+        ctx.source_dir = root.clone()
+        let def = test_step(
+            "highlight",
+            "highlight",
+            parse_yaml("themes: [custom-theme.json]\nmin-contrast: 0\ngrammars:\n  mini: mini.tmLanguage.json\nstylesheet: assets/code.css")?,
+        )
+        let f = VirtualFile.from_text("/mini.html", "", "<pre><code class=\"language-mini\">magic cast\n</code></pre>", Metadata.new("/"), .None)
+        let res = run_highlight_step_ctx(def, [move f], ctx)?
+        let page = res.files[0].text
+        let css = res.files[1].text
+        assert page.contains("style=\"--0:#FF00FF;--0fs:italic;--0fw:bold\">magic</span>")
+        assert css.contains("--code-background: #101010")
+        assert css.contains("--code-foreground: #eeeeee")
+    }
+}
+
