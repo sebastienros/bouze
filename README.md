@@ -1,5 +1,7 @@
 # bouze
 
+[![BloodPkg](https://bloodpkg.org/badge/sebastienros/bouze.svg)](https://bloodpkg.org/pkg/sebastienros/bouze/)
+
 [![Build](https://github.com/sebastienros/bouze/actions/workflows/build.yml/badge.svg)](https://github.com/sebastienros/bouze/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/sebastienros/bouze)](https://github.com/sebastienros/bouze/releases/latest)
 [![Docs](https://github.com/sebastienros/bouze/actions/workflows/docs.yml/badge.svg)](https://sebastienros.github.io/bouze/)
