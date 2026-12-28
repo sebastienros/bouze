@@ -245,10 +245,11 @@ priv fn walk_borrow_elem_and_write(
     ci: bool,
     enc: EncoderKind,
     mut out: std.text.Builder,
+    budget: Budget,
 ) -> bool needs { OutputEncoder, Hooks } fails { Error } {
     if pidx >= path.len() {
         if v is .Array(xs) && elem_idx < xs.len() {
-            walk_and_write_static_props(xs[elem_idx], props, 0u64, ci, enc, mut out)?
+            walk_and_write_static_props(xs[elem_idx], props, 0u64, ci, enc, mut out, budget)?
             return true
         }
         return false
@@ -258,7 +259,7 @@ priv fn walk_borrow_elem_and_write(
         .Object(entries) => {
             for e in entries {
                 if key_matches(e.key, prop, ci) {
-                    return walk_borrow_elem_and_write(e.value, path, pidx + 1, elem_idx, props, ci, enc, mut out)?
+                    return walk_borrow_elem_and_write(e.value, path, pidx + 1, elem_idx, props, ci, enc, mut out, budget)?
                 }
             }
             false
@@ -357,7 +358,7 @@ priv fn walk_and_emit_filter_props(
     if idx >= props.len() {
         // Check Filters host override (inlines to .None with Filters.None!)
         if Filters.apply_filter(filter_name, v, args)? is .Some(res) {
-            write_output_val(res, enc, mut out)
+            write_output_val(res, enc, mut out, budget)?
             return true
         }
         return try_emit_borrowed_filter(builtin, v, args, enc, tz, now_sec, mut out, mut budget)?
@@ -466,7 +467,7 @@ priv fn try_write_filtered_var_with_args(
                     let ei = st.frames[i].borrow_elem_idx
                     if Resolver.resolve_var_elem(st.frames[i].borrow_root_name, st.frames[i].borrow_path, ei, props) is .Some(v) {
                         if Filters.apply_filter(filter_name, v, args)? is .Some(res) {
-                            write_output_val(res, enc, mut out)
+                            write_output_val(res, enc, mut out, st.budget)?
                             budget_step(mut st.budget)?
                             return true
                         }
@@ -565,15 +566,16 @@ priv fn EvalState.try_write_static_var(
 ) -> bool needs { OutputEncoder, Hooks, Resolver } fails { Error } {
     let ci = options.case_insensitive_keys
     let enc = st.enc
+    let budget = st.budget
     if name == "forloop" && !st.forloops.is_empty() {
         let v = lookup_forloop_props(st.forloops, st.forloops.len() - 1, props, 0u64)
-        write_output_val(v, enc, mut out)
+        write_output_val(v, enc, mut out, budget)?
         return true
     }
     if name == "tablerowloop" && !st.tablerowloops.is_empty() {
         let tr = st.tablerowloops[st.tablerowloops.len() - 1]
         if props.len() == 1 {
-            write_output_val(tablerowloop_prop(tr, props[0]), enc, mut out)
+            write_output_val(tablerowloop_prop(tr, props[0]), enc, mut out, budget)?
         }
         return true
     }
@@ -586,7 +588,7 @@ priv fn EvalState.try_write_static_var(
                     let ri = st.frames[i].borrow_root_idx
                     let ei = st.frames[i].borrow_elem_idx
                     if ri < ctx.data.len() {
-                        if walk_borrow_elem_and_write(ctx.data[ri].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out)? {
+                        if walk_borrow_elem_and_write(ctx.data[ri].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out, budget)? {
                             return true
                         }
                     }
@@ -597,7 +599,7 @@ priv fn EvalState.try_write_static_var(
                     let ri = st.frames[i].borrow_root_idx
                     let ei = st.frames[i].borrow_elem_idx
                     if ri < options.global_values.len() {
-                        if walk_borrow_elem_and_write(options.global_values[ri].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out)? {
+                        if walk_borrow_elem_and_write(options.global_values[ri].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out, budget)? {
                             return true
                         }
                     }
@@ -609,7 +611,7 @@ priv fn EvalState.try_write_static_var(
                     let eni = st.frames[i].borrow_entry_idx
                     let ei = st.frames[i].borrow_elem_idx
                     if ri < i && eni < st.frames[ri].entries.len() {
-                        if walk_borrow_elem_and_write(st.frames[ri].entries[eni].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out)? {
+                        if walk_borrow_elem_and_write(st.frames[ri].entries[eni].value, st.frames[i].borrow_path, 0u64, ei, props, ci, enc, mut out, budget)? {
                             return true
                         }
                     }
@@ -619,12 +621,12 @@ priv fn EvalState.try_write_static_var(
                 if key_matches(st.frames[i].borrow_var, name, ci) {
                     let ei = st.frames[i].borrow_elem_idx
                     if Resolver.resolve_var_elem(st.frames[i].borrow_root_name, st.frames[i].borrow_path, ei, props) is .Some(v) {
-                        write_output_val(v, enc, mut out)
+                        write_output_val(v, enc, mut out, budget)?
                         return true
                     }
                     if !props.is_empty() {
                         if Hooks.on_undefined(props[props.len() - 1])? is .Some(uv) {
-                            write_output_val(uv, enc, mut out)
+                            write_output_val(uv, enc, mut out, budget)?
                         }
                     }
                     return true
@@ -637,7 +639,7 @@ priv fn EvalState.try_write_static_var(
                 if e.value is .Undefined {
                     return false
                 }
-                walk_and_write_static_props(e.value, props, 0u64, ci, enc, mut out)?
+                walk_and_write_static_props(e.value, props, 0u64, ci, enc, mut out, budget)?
                 return true
             }
         }
@@ -647,7 +649,7 @@ priv fn EvalState.try_write_static_var(
             if ctx.data[di].value is .Undefined {
                 return false
             }
-            walk_and_write_static_props(ctx.data[di].value, props, 0u64, ci, enc, mut out)?
+            walk_and_write_static_props(ctx.data[di].value, props, 0u64, ci, enc, mut out, budget)?
             return true
         }
     }
@@ -661,7 +663,7 @@ priv fn EvalState.try_write_static_var(
     // Check globals
     for e in options.global_values {
         if key_matches(e.key, name, ci) {
-            walk_and_write_static_props(e.value, props, 0u64, ci, enc, mut out)?
+            walk_and_write_static_props(e.value, props, 0u64, ci, enc, mut out, budget)?
             return true
         }
     }
@@ -675,9 +677,10 @@ priv fn walk_and_write_static_props(
     ci: bool,
     enc: EncoderKind,
     mut out: std.text.Builder,
+    budget: Budget,
 ) needs { OutputEncoder, Hooks } fails { Error } {
     if idx >= props.len() {
-        write_output_val(v, enc, mut out)
+        write_output_val(v, enc, mut out, budget)?
         return
     }
     let prop = props[idx]
@@ -685,7 +688,7 @@ priv fn walk_and_write_static_props(
         .Object(entries) => {
             for e in entries {
                 if key_matches(e.key, prop, ci) {
-                    walk_and_write_static_props(e.value, props, idx + 1, ci, enc, mut out)?
+                    walk_and_write_static_props(e.value, props, idx + 1, ci, enc, mut out, budget)?
                     return
                 }
             }
@@ -695,18 +698,18 @@ priv fn walk_and_write_static_props(
                 out.push_str(if entries.is_empty() { "true" } else { "false" })
             } else if prop == "first" && !entries.is_empty() {
                 let pair: Value = .Array([.Str(entries[0].key.clone()), entries[0].value.clone()])
-                walk_and_write_static_props(pair, props, idx + 1, ci, enc, mut out)?
+                walk_and_write_static_props(pair, props, idx + 1, ci, enc, mut out, budget)?
             } else if Hooks.on_undefined(prop)? is .Some(uv) {
-                walk_and_write_static_props(uv, props, idx + 1, ci, enc, mut out)?
+                walk_and_write_static_props(uv, props, idx + 1, ci, enc, mut out, budget)?
             }
         }
         .Array(xs) => {
             if prop == "size" && idx + 1 == props.len() {
                 out.push_i64(xs.len().to_i64())
             } else if prop == "first" && !xs.is_empty() {
-                walk_and_write_static_props(xs[0], props, idx + 1, ci, enc, mut out)?
+                walk_and_write_static_props(xs[0], props, idx + 1, ci, enc, mut out, budget)?
             } else if prop == "last" && !xs.is_empty() {
-                walk_and_write_static_props(xs[xs.len() - 1], props, idx + 1, ci, enc, mut out)?
+                walk_and_write_static_props(xs[xs.len() - 1], props, idx + 1, ci, enc, mut out, budget)?
             } else if prop == "empty" && idx + 1 == props.len() {
                 out.push_str(if xs.is_empty() { "true" } else { "false" })
             }
@@ -724,9 +727,18 @@ priv fn walk_and_write_static_props(
             if prop == "size" && idx + 1 == props.len() {
                 out.push_i64(utf8_codepoint_len(s).to_i64())
             } else if prop == "first" && idx + 1 == props.len() {
-                write_output_val(utf8_first_char(s), enc, mut out)
+                write_output_val(utf8_first_char(s), enc, mut out, budget)?
             } else if prop == "last" && idx + 1 == props.len() {
-                write_output_val(utf8_last_char(s), enc, mut out)
+                write_output_val(utf8_last_char(s), enc, mut out, budget)?
+            }
+        }
+        .MixedStr { text, .. } => {
+            if prop == "size" && idx + 1 == props.len() {
+                out.push_i64(utf8_codepoint_len(text).to_i64())
+            } else if prop == "first" && idx + 1 == props.len() {
+                write_output_val(utf8_first_char(text), enc, mut out, budget)?
+            } else if prop == "last" && idx + 1 == props.len() {
+                write_output_val(utf8_last_char(text), enc, mut out, budget)?
             }
         }
         .BinaryStr { text, .. } => {
@@ -736,33 +748,97 @@ priv fn walk_and_write_static_props(
         }
         .ForLoop(fl) => {
             let next = forloop_state_prop(fl, prop)
-            walk_and_write_static_props(next, props, idx + 1, ci, enc, mut out)?
+            walk_and_write_static_props(next, props, idx + 1, ci, enc, mut out, budget)?
         }
         .TableRowLoop(tr) => {
             let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
             let next = tablerowloop_prop(trf, prop)
-            walk_and_write_static_props(next, props, idx + 1, ci, enc, mut out)?
+            walk_and_write_static_props(next, props, idx + 1, ci, enc, mut out, budget)?
         }
         _ => {}
     }
 }
 
-priv fn write_output_val(v: Value, enc: EncoderKind, mut out: std.text.Builder) needs { OutputEncoder } {
+priv fn write_output_val(v: Value, enc: EncoderKind, mut out: std.text.Builder, budget: Budget) needs { OutputEncoder } fails { Error } {
     match v {
-        .RawStr(s) => out.push_str(s)
-        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
-        .Bool(b) => out.push_str(if b { "true" } else { "false" })
-        .Int(n) => out.push_i64(n)
-        .Str(s) => {
-            if !OutputEncoder.encode_output(s, mut out) {
-                push_encoded_str(mut out, s, enc)
+        .RawStr(s) => {
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .MixedStr { text, raw_ranges } => {
+            let pos: u64 = 0u64
+            let i: u64 = 0u64
+            while i < raw_ranges.len() {
+                let rs = raw_ranges[i]
+                let re = raw_ranges[i + 1u64]
+                if rs > pos {
+                    let seg = text[pos..rs]
+                    if !OutputEncoder.encode_output(seg, mut out) {
+                        push_encoded_str(mut out, seg, enc)
+                    }
+                    budget_check_output(budget, out.len())?
+                }
+                if re > rs {
+                    budget_check_output(budget, out.len() + (re - rs))?
+                    out.push_str_range(text, rs, re - rs)
+                }
+                pos = re
+                i = i + 2u64
+            }
+            if pos < text.len() {
+                let seg = text[pos..text.len()]
+                if !OutputEncoder.encode_output(seg, mut out) {
+                    push_encoded_str(mut out, seg, enc)
+                }
+                budget_check_output(budget, out.len())?
             }
         }
-        _ => {
-            let s = v.to_liquid_str()
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
+        .Bool(b) => {
+            let s = if b { "true" } else { "false" }
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Int(n) => {
+            out.push_i64(n)
+            budget_check_output(budget, out.len())?
+        }
+        .BigInt(bi) => {
+            check_bigint_output_size(bi, budget)?
+            let s = bi.to_str()
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Str(s) => {
+            budget_check_output(budget, out.len() + s.len())?
             if !OutputEncoder.encode_output(s, mut out) {
                 push_encoded_str(mut out, s, enc)
             }
+            budget_check_output(budget, out.len())?
+        }
+        .Array(items) => {
+            // Write each item individually so raw items stay raw, non-raw items are encoded (GHSA-6372-x95p-4w6h),
+            // and max_output_size is enforced incrementally before allocating a concatenated string (GHSA-pj8w-94wg-g4hv).
+            for item in items {
+                write_output_val(item, enc, mut out, budget)?
+            }
+        }
+        .Object(entries) => {
+            let tmp = std.text.Builder.new()
+            write_hash_inspect_checked(entries, mut tmp, budget)?
+            let s = tmp.finish()
+            if !OutputEncoder.encode_output(s, mut out) {
+                push_encoded_str(mut out, s, enc)
+            }
+            budget_check_output(budget, out.len())?
+        }
+        _ => {
+            let s = value_to_liquid_str_checked(v, budget)?
+            budget_check_output(budget, out.len() + s.len())?
+            if !OutputEncoder.encode_output(s, mut out) {
+                push_encoded_str(mut out, s, enc)
+            }
+            budget_check_output(budget, out.len())?
         }
     }
 }
@@ -910,6 +986,17 @@ priv fn walk_static_props(v: Value, props: [str], idx: u64, ci: bool, track_miss
                 utf8_first_char(s)
             } else if prop == "last" && idx + 1 == props.len() {
                 utf8_last_char(s)
+            } else {
+                .Nil
+            }
+        }
+        .MixedStr { text, .. } => {
+            if prop == "size" && idx + 1 == props.len() {
+                .Int(utf8_codepoint_len(text).to_i64())
+            } else if prop == "first" && idx + 1 == props.len() {
+                utf8_first_char(text)
+            } else if prop == "last" && idx + 1 == props.len() {
+                utf8_last_char(text)
             } else {
                 .Nil
             }
@@ -1226,7 +1313,7 @@ priv fn eval_stmt(
                 }
             }
             let val = eval_expr(expr, mut st, options, ctx)?
-            write_output_val(val, st.enc, mut out)
+            write_output_val(val, st.enc, mut out, st.budget)?
             budget_check_output(st.budget, out.len())?
         }
         .Assign { name, value } => {
@@ -1240,7 +1327,11 @@ priv fn eval_stmt(
             let cap_buf = std.text.Builder.new()
             eval_stmts(src, body, mut st, options, mut ctx, mut cap_buf, false)?
             let cap_str = cap_buf.finish()
+            let cap_len = cap_str.len()
             let final_str = Hooks.on_capture(name, move cap_str)?
+            if final_str.len() > cap_len {
+                budget_check_output(st.budget, final_str.len())?
+            }
             let updated = false
             for i in 0..ctx.captured.len() {
                 if ctx.captured[i].key == name {
@@ -1390,7 +1481,7 @@ priv fn eval_stmt(
             } else {
                 .Nil
             }
-            write_output_val(chosen, st.enc, mut out)
+            write_output_val(chosen, st.enc, mut out, st.budget)?
             budget_check_output(st.budget, out.len())?
             let next_iter = iter + 1u64
             let wrapped = if items.is_empty() || next_iter >= items.len() { 0u64 } else { next_iter }
@@ -1714,6 +1805,7 @@ priv fn eval_for_stmt(
         }
         .Str(s) => if s.is_empty() { [] } else { [.Str(move s)] }
         .RawStr(s) => if s.is_empty() { [] } else { [.RawStr(move s)] }
+        .MixedStr { text, raw_ranges } => if text.is_empty() { [] } else { [.MixedStr { text: move text, raw_ranges: move raw_ranges }] }
         .BinaryStr { text, raw_bytes } => if text.is_empty() { [] } else { [.BinaryStr { text: move text, raw_bytes: move raw_bytes }] }
         _ => []
     }
@@ -1800,6 +1892,13 @@ priv fn eval_for_int_arg(name: str, v: Value) -> i64 fails { Error } {
                 fail render_err(.InvalidArguments, "for $name: invalid integer '$s'")
             }
         }
+        .MixedStr { text, .. } => {
+            if parse_strict_int(text) is .Some(n) {
+                n
+            } else {
+                fail render_err(.InvalidArguments, "for $name: invalid integer '$text'")
+            }
+        }
         _ => fail render_err(.InvalidArguments, "for $name must be a number")
     }
 }
@@ -1813,6 +1912,7 @@ priv fn eval_loop_int_arg(name: str, v: Value) -> i64 fails { Error } {
         .BigInt(bi) => bi.to_i64_checked() ?? (if bi.is_neg() { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 })
         .Float(f) => f.trunc().to_i64()
         .Str(s) | .RawStr(s) => parse_ruby_to_i(s)
+        .MixedStr { text, .. } => parse_ruby_to_i(text)
         _ => fail render_err(.InvalidArguments, "for/tablerow $name must be a number")
     }
 }
@@ -1854,6 +1954,7 @@ priv fn eval_tablerow_stmt(
         }
         .Str(s) => if s.is_empty() { [] } else { [.Str(move s)] }
         .RawStr(s) => if s.is_empty() { [] } else { [.RawStr(move s)] }
+        .MixedStr { text, raw_ranges } => if text.is_empty() { [] } else { [.MixedStr { text: move text, raw_ranges: move raw_ranges }] }
         .BinaryStr { text, raw_bytes } => if text.is_empty() { [] } else { [.BinaryStr { text: move text, raw_bytes: move raw_bytes }] }
         _ => []
     }
@@ -2700,6 +2801,24 @@ priv fn range_bound_to_i64(v: Value) -> i64 fails { Error } {
                 }
             }
         }
+        .MixedStr { text, .. } => match parse_liquid_str_num(text) {
+            .Int(n) => n
+            .Float(f) => {
+                let t = f.trunc()
+                if t >= -9223372036854775808.0 && t < 9223372036854775808.0 {
+                    t.to_i64()
+                } else {
+                    fail render_err(.InvalidArguments, "The range bound $text is out of range.")
+                }
+            }
+            .BigInt(bi) => {
+                if (try { bi.to_i64_checked()? }) is .Ok(n) {
+                    n
+                } else {
+                    fail render_err(.InvalidArguments, "The range bound ${bi.to_str()} is out of range.")
+                }
+            }
+        }
         _ => 0i64
     }
 }
@@ -2740,6 +2859,12 @@ priv fn access_prop_val(v: Value, prop: str, ci: bool, track_missing: bool, mut 
             if prop == "size" { .Int(utf8_codepoint_len(s).to_i64()) }
             else if prop == "first" { utf8_first_char(s) }
             else if prop == "last" { utf8_last_char(s) }
+            else { .Nil }
+        }
+        .MixedStr { text, .. } => {
+            if prop == "size" { .Int(utf8_codepoint_len(text).to_i64()) }
+            else if prop == "first" { utf8_first_char(text) }
+            else if prop == "last" { utf8_last_char(text) }
             else { .Nil }
         }
         .BinaryStr { text, .. } => {
@@ -2800,7 +2925,7 @@ priv fn access_index_val(v: Value, idx: Value, ci: bool, track_missing: bool, mu
             let trf = TableRowFrame { idx: tr.index0, total: tr.length, row: tr.row, col: tr.col, cols: tr.cols }
             tablerowloop_prop(trf, idx.to_liquid_str())
         }
-        .Str(_) | .RawStr(_) | .BinaryStr { .. } => {
+        .Str(_) | .RawStr(_) | .MixedStr { .. } | .BinaryStr { .. } => {
             if idx.is_string() {
                 access_prop_val(v, idx.to_liquid_str(), ci, false, mut missing_prop)
             } else {
@@ -2844,7 +2969,7 @@ priv fn eval_bin_cmp(op: BinOp, a: Value, b: Value) -> bool fails { Error } {
             }
             match a {
                 .Str(s) | .RawStr(s) => s.contains(b.to_liquid_str())
-                .BinaryStr { text, .. } => text.contains(b.to_liquid_str())
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => text.contains(b.to_liquid_str())
                 .Array(xs) => {
                     if b is .Bool(false) {
                         return false
@@ -2876,6 +3001,7 @@ priv fn eval_bin_cmp(op: BinOp, a: Value, b: Value) -> bool fails { Error } {
             if b.is_strict_nil() { return false }
             match a {
                 .Str(s) | .RawStr(s) => s.starts_with(b.to_liquid_str())
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => text.starts_with(b.to_liquid_str())
                 .Array(xs) => !xs.is_empty() && value_eq(xs[0], b)
                 _ => false
             }
@@ -2884,6 +3010,7 @@ priv fn eval_bin_cmp(op: BinOp, a: Value, b: Value) -> bool fails { Error } {
             if b.is_strict_nil() { return false }
             match a {
                 .Str(s) | .RawStr(s) => s.ends_with(b.to_liquid_str())
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => text.ends_with(b.to_liquid_str())
                 .Array(xs) => !xs.is_empty() && value_eq(xs[xs.len() - 1], b)
                 _ => false
             }

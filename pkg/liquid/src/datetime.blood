@@ -612,9 +612,29 @@ priv fn append_formatted_text(
 
 /// Full Ruby/Fluid-compatible strftime formatting.
 pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
+    let r = try { format_strftime_limited(dt, fmt, tz, 0u64)? }
+    match move r {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+priv fn check_strftime_limit(size: u64, max_output_size: u64) fails { Error } {
+    if max_output_size > 0u64 && size > max_output_size {
+        fail render_err(.ResourceLimit, "The maximum template output size ($max_output_size) was exceeded")
+    }
+}
+
+/// Full Ruby/Fluid-compatible strftime formatting with incremental `max_output_size` enforcement (GHSA-pj8w-94wg-g4hv).
+priv fn format_strftime_limited(dt: DateTime, fmt: str, tz: TimeZone, max_output_size: u64) -> str fails { Error } {
     let c = dt.to_civil()
     let out = std.text.Builder.new()
-    out.reserve(fmt.len() + 16)
+    let cap = if max_output_size > 0u64 {
+        std.num.min(fmt.len() + 16u64, max_output_size + 16u64)
+    } else {
+        fmt.len() + 16u64
+    }
+    out.reserve(cap)
     let raw: [u8] = fmt
     let n = raw.len()
     let i: u64 = 0
@@ -624,12 +644,14 @@ pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
             while i < n && raw[i] != '%' {
                 i = i + 1
             }
+            check_strftime_limit(out.len() + (i - start), max_output_size)?
             out.push_str_range(fmt, start, i - start)
             continue
         }
         let start = i
         i = i + 1
         if i >= n {
+            check_strftime_limit(out.len() + 1u64, max_output_size)?
             out.push_byte('%')
             break
         }
@@ -839,6 +861,7 @@ pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
                 }
                 'L' | 'N' => {
                     let digits = if width > 0u64 { width } else if ch == 'L' { 3u64 } else { 9u64 }
+                    check_strftime_limit(out.len() + digits, max_output_size)?
                     let frac9 = format_nanos_9(dt.nanos)
                     if digits <= 9u64 {
                         out.push_str_range(frac9, 0u64, digits)
@@ -854,12 +877,14 @@ pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
                     let tb = std.text.Builder.new()
                     push_tz_offset(mut tb, dt.offset_sec, colons, false)
                     let zs = tb.finish()
+                    check_strftime_limit(out.len() + std.num.max(width, zs.len()), max_output_size)?
                     append_formatted_text(mut out, zs, false, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'Z' => {
                     let lo = change_case
                     let zw = if no_pad { 0u64 } else { width }
+                    check_strftime_limit(out.len() + zw, max_output_size)?
                     if dt.is_utc {
                         append_formatted_text(mut out, "UTC", upper && !lo, lo, pad_override, zw)
                     } else if !dt.tz_name.is_empty() {
@@ -884,41 +909,49 @@ pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
                     i = i + 1; done = true
                 }
                 'F' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%Y-%m-%d", tz)
                     append_formatted_text(mut out, sub, upper, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'T' | 'X' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%H:%M:%S", tz)
                     append_formatted_text(mut out, sub, upper, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'R' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%H:%M", tz)
                     append_formatted_text(mut out, sub, upper, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'D' | 'x' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%m/%d/%y", tz)
                     append_formatted_text(mut out, sub, upper, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'r' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%I:%M:%S %p", tz)
                     append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'c' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%a %b %e %H:%M:%S %Y", tz)
                     append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 'v' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%e-%^b-%Y", tz)
                     append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
                     i = i + 1; done = true
                 }
                 '+' => {
+                    check_strftime_limit(out.len() + width, max_output_size)?
                     let sub = dt.format_strftime("%a %b %e %H:%M:%S %Z %Y", tz)
                     append_formatted_text(mut out, sub, upper || change_case, false, pad_override, width)
                     i = i + 1; done = true
@@ -933,7 +966,9 @@ pub fn DateTime.format_strftime(dt: DateTime, fmt: str, tz: TimeZone) -> str {
             // Unterminated specifier like trailing "%-"
             out.push_str_range(fmt, start, n - start)
         }
+        check_strftime_limit(out.len(), max_output_size)?
     }
+    check_strftime_limit(out.len(), max_output_size)?
     out.finish()
 }
 

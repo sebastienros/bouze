@@ -171,6 +171,8 @@ pub enum Value {
     Float(f64),
     Str(str),
     RawStr(str),
+    /// String combining raw (unencoded) and encoded parts; `raw_ranges` stores sorted, merged `[start, end)` byte offsets that are NOT encoded.
+    MixedStr { text: str, raw_ranges: Vec<u64> },
     BinaryStr { text: str, raw_bytes: Vec<u8> },
     Date(DateTime),
     Range { start: i64, end: i64 },
@@ -212,7 +214,7 @@ pub fn Value.is_truthy(v: Value) -> bool {
 }
 
 pub fn Value.is_string(v: Value) -> bool {
-    v is .Str(_) | .RawStr(_) | .BinaryStr { .. }
+    v is .Str(_) | .RawStr(_) | .MixedStr { .. } | .BinaryStr { .. }
 }
 
 pub fn Value.is_number(v: Value) -> bool {
@@ -226,6 +228,7 @@ pub fn Value.is_integer_value(v: Value) -> bool {
 pub fn Value.as_str(v: Value) -> Option<str> {
     match v {
         .Str(s) | .RawStr(s) => .Some(s.clone())
+        .MixedStr { text, .. } => .Some(text.clone())
         .BinaryStr { text, .. } => .Some(text.clone())
         _ => .None
     }
@@ -562,6 +565,7 @@ pub fn Value.to_liquid_str(v: Value) -> str {
         .BigInt(bi) => bi.to_str()
         .Float(f) => format_ruby_f64(f)
         .Str(s) | .RawStr(s) => s.clone()
+        .MixedStr { text, .. } => text.clone()
         .BinaryStr { text, .. } => text.clone()
         .Date(dt) => dt.format_default()
         .Range { start, end } => "$start..$end"
@@ -574,13 +578,41 @@ pub fn Value.to_liquid_str(v: Value) -> str {
         }
         .Object(entries) => {
             // Ruby Hash#inspect / Liquid output of a hash: `{"a"=>1, "b"=>2}`
-            // Wait: in Golden Liquid, how do hashes render? Let's match Ruby/Fluid LiquidInspect!
             let out = std.text.Builder.new()
             write_hash_inspect(entries, mut out)
             out.finish()
         }
         .ForLoop(_) => "forloop"
         .TableRowLoop(_) => "tablerowloop"
+    }
+}
+
+/// Budget-checked `to_liquid_str` that enforces `max_output_size` before allocating large array/object stringifications (GHSA-pj8w-94wg-g4hv).
+/// Existing string values from the model are returned as-is (consistent with Fluid's `EnsureOutputSize(result, source)`).
+priv fn value_to_liquid_str_checked(v: Value, budget: Budget) -> str fails { Error } {
+    if budget.max_output_size == 0u64 {
+        return v.to_liquid_str()
+    }
+    match v {
+        .Array(items) => {
+            let out = std.text.Builder.new()
+            for item in items {
+                write_value_unencoded_checked(item, mut out, budget)?
+            }
+            budget_check_output(budget, out.len())?
+            out.finish()
+        }
+        .Object(entries) => {
+            let out = std.text.Builder.new()
+            write_hash_inspect_checked(entries, mut out, budget)?
+            budget_check_output(budget, out.len())?
+            out.finish()
+        }
+        .BigInt(bi) => {
+            check_bigint_output_size(bi, budget)?
+            bi.to_str()
+        }
+        _ => v.to_liquid_str()
     }
 }
 
@@ -592,6 +624,7 @@ priv fn write_value_unencoded(v: Value, mut out: std.text.Builder) {
         .BigInt(bi) => out.push_str(bi.to_str())
         .Float(f) => out.push_str(format_ruby_f64(f))
         .Str(s) | .RawStr(s) => out.push_str(s)
+        .MixedStr { text, .. } => out.push_str(text)
         .BinaryStr { text, .. } => out.push_str(text)
         .Date(dt) => out.push_str(dt.format_default())
         .Range { start, end } => {
@@ -609,14 +642,59 @@ priv fn write_value_unencoded(v: Value, mut out: std.text.Builder) {
     }
 }
 
-/// Ruby `Hash#inspect` format used by Liquid/Fluid when rendering a dictionary/hash directly.
-/// Move out string payload without cloning when `v` is already an owned `Str`/`RawStr`/`BinaryStr`.
-priv fn value_into_str_and_raw(move v: Value) -> (str, bool) {
-    match move v {
-        .Str(s) => (move s, false)
-        .RawStr(s) => (move s, true)
-        .BinaryStr { text, .. } => (move text, false)
-        other => (other.to_liquid_str(), false)
+priv fn write_value_unencoded_checked(v: Value, mut out: std.text.Builder, budget: Budget) fails { Error } {
+    budget_check_output(budget, out.len())?
+    match v {
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
+        .Bool(b) => {
+            let s = if b { "true" } else { "false" }
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Int(n) => {
+            out.push_i64(n)
+            budget_check_output(budget, out.len())?
+        }
+        .BigInt(bi) => {
+            check_bigint_output_size(bi, budget)?
+            let s = bi.to_str()
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Float(f) => {
+            let s = format_ruby_f64(f)
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Str(s) | .RawStr(s) => {
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .MixedStr { text, .. } => {
+            budget_check_output(budget, out.len() + text.len())?
+            out.push_str(text)
+        }
+        .BinaryStr { text, .. } => {
+            budget_check_output(budget, out.len() + text.len())?
+            out.push_str(text)
+        }
+        .Date(dt) => {
+            let s = dt.format_default()
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
+        }
+        .Range { start, end } => {
+            out.push_i64(start)
+            out.push_str("..")
+            out.push_i64(end)
+            budget_check_output(budget, out.len())?
+        }
+        .Array(items) => {
+            for item in items {
+                write_value_unencoded_checked(item, mut out, budget)?
+            }
+        }
+        .Object(entries) => write_hash_inspect_checked(entries, mut out, budget)?
     }
 }
 
@@ -625,8 +703,20 @@ priv fn value_into_liquid_str(move v: Value) -> str {
     match move v {
         .Str(s) => move s
         .RawStr(s) => move s
+        .MixedStr { text, .. } => move text
         .BinaryStr { text, .. } => move text
         other => other.to_liquid_str()
+    }
+}
+
+/// Budget-checked move into string payload (enforces `max_output_size` when converting arrays/objects/bigints).
+priv fn value_into_liquid_str_checked(move v: Value, budget: Budget) -> str fails { Error } {
+    match move v {
+        .Str(s) => move s
+        .RawStr(s) => move s
+        .MixedStr { text, .. } => move text
+        .BinaryStr { text, .. } => move text
+        other => value_to_liquid_str_checked(other, budget)?
     }
 }
 
@@ -640,6 +730,23 @@ priv fn write_hash_inspect(entries: Vec<Entry>, mut out: std.text.Builder) {
         out.push_str("=>")
         write_ruby_inspect_val(entries[i].value, mut out)
     }
+    out.push_byte('}')
+}
+
+priv fn write_hash_inspect_checked(entries: Vec<Entry>, mut out: std.text.Builder, budget: Budget) fails { Error } {
+    budget_check_output(budget, out.len() + 1u64)?
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 {
+            budget_check_output(budget, out.len() + 2u64)?
+            out.push_str(", ")
+        }
+        write_ruby_inspect_str_checked(entries[i].key, mut out, budget)?
+        budget_check_output(budget, out.len() + 2u64)?
+        out.push_str("=>")
+        write_ruby_inspect_val_checked(entries[i].value, mut out, budget)?
+    }
+    budget_check_output(budget, out.len() + 1u64)?
     out.push_byte('}')
 }
 
@@ -666,6 +773,12 @@ priv fn write_ruby_inspect_str(s: str, mut out: std.text.Builder) {
     out.push_byte('"')
 }
 
+priv fn write_ruby_inspect_str_checked(s: str, mut out: std.text.Builder, budget: Budget) fails { Error } {
+    budget_check_output(budget, out.len() + s.len() + 2u64)?
+    write_ruby_inspect_str(s, mut out)
+    budget_check_output(budget, out.len())?
+}
+
 priv fn write_ruby_inspect_val(v: Value, mut out: std.text.Builder) {
     match v {
         .Nil | .Undefined => out.push_str("nil")
@@ -676,6 +789,7 @@ priv fn write_ruby_inspect_val(v: Value, mut out: std.text.Builder) {
         .BigInt(bi) => out.push_str(bi.to_str())
         .Float(f) => out.push_str(format_ruby_f64(f))
         .Str(s) | .RawStr(s) => write_ruby_inspect_str(s, mut out)
+        .MixedStr { text, .. } => write_ruby_inspect_str(text, mut out)
         .BinaryStr { text, .. } => write_ruby_inspect_str(text, mut out)
         .Date(dt) => write_ruby_inspect_str(dt.format_default(), mut out)
         .Range { start, end } => {
@@ -697,44 +811,43 @@ priv fn write_ruby_inspect_val(v: Value, mut out: std.text.Builder) {
     }
 }
 
-/// Write a `Value` directly to the output builder with output encoding (zero temporary string allocations on hot paths).
-priv fn write_value_to(v: Value, mut out: std.text.Builder, enc: EncoderKind) {
+priv fn write_ruby_inspect_val_checked(v: Value, mut out: std.text.Builder, budget: Budget) fails { Error } {
+    budget_check_output(budget, out.len())?
     match v {
-        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
+        .Nil | .Undefined => out.push_str("nil")
+        .Empty => out.push_str("empty")
+        .Blank => out.push_str("blank")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
         .Int(n) => out.push_i64(n)
-        .BigInt(bi) => out.push_str(bi.to_str())
-        .Float(f) => {
-            let s = format_ruby_f64(f)
-            push_encoded_str(mut out, s, enc)
+        .BigInt(bi) => {
+            check_bigint_output_size(bi, budget)?
+            let s = bi.to_str()
+            budget_check_output(budget, out.len() + s.len())?
+            out.push_str(s)
         }
-        .Str(s) => push_encoded_str(mut out, s, enc)
-        .RawStr(s) => out.push_str(s)
-        .BinaryStr { text, .. } => push_encoded_str(mut out, text, enc)
-        .Date(dt) => {
-            let s = dt.format_default()
-            push_encoded_str(mut out, s, enc)
-        }
+        .Float(f) => out.push_str(format_ruby_f64(f))
+        .Str(s) | .RawStr(s) => write_ruby_inspect_str_checked(s, mut out, budget)?
+        .MixedStr { text, .. } => write_ruby_inspect_str_checked(text, mut out, budget)?
+        .BinaryStr { text, .. } => write_ruby_inspect_str_checked(text, mut out, budget)?
+        .Date(dt) => write_ruby_inspect_str_checked(dt.format_default(), mut out, budget)?
         .Range { start, end } => {
             out.push_i64(start)
             out.push_str("..")
             out.push_i64(end)
         }
         .Array(items) => {
-            for item in items {
-                write_value_to(item, mut out, enc)
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_ruby_inspect_val_checked(items[i], mut out, budget)?
             }
+            out.push_byte(']')
         }
-        .Object(entries) => {
-            if enc is .None {
-                write_hash_inspect(entries, mut out)
-            } else {
-                let tmp = std.text.Builder.new()
-                write_hash_inspect(entries, mut tmp)
-                push_encoded_str(mut out, tmp.finish(), enc)
-            }
-        }
+        .Object(entries) => write_hash_inspect_checked(entries, mut out, budget)?
+        .ForLoop(_) => out.push_str("ForLoopDrop")
+        .TableRowLoop(_) => out.push_str("TableRowLoopDrop")
     }
+    budget_check_output(budget, out.len())?
 }
 
 /// Check if a string consists only of Liquid whitespace.
@@ -791,12 +904,13 @@ priv fn value_eq(a: Value, b: Value) -> bool {
         }
         .Str(as_) | .RawStr(as_) => match b {
             .Str(bs) | .RawStr(bs) => as_ == bs
+            .MixedStr { text, .. } => as_ == text
             .BinaryStr { text, .. } => as_ == text
             _ => false
         }
-        .BinaryStr { text: at, .. } => match b {
+        .MixedStr { text: at, .. } | .BinaryStr { text: at, .. } => match b {
             .Str(bs) | .RawStr(bs) => at == bs
-            .BinaryStr { text: bt, .. } => at == bt
+            .MixedStr { text: bt, .. } | .BinaryStr { text: bt, .. } => at == bt
             _ => false
         }
         .Date(ad) => match b {
@@ -854,7 +968,7 @@ priv fn equals_empty(other: Value) -> bool {
     match other {
         .Empty => true
         .Str(s) | .RawStr(s) => s.is_empty()
-        .BinaryStr { text, .. } => text.is_empty()
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => text.is_empty()
         .Array(xs) => xs.is_empty()
         .Object(es) => es.is_empty()
         _ => false
@@ -868,7 +982,7 @@ priv fn equals_blank(other: Value) -> bool {
         .Nil | .Undefined => true
         .Bool(b) => !b
         .Str(s) | .RawStr(s) => is_blank_str(s)
-        .BinaryStr { text, .. } => is_blank_str(text)
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => is_blank_str(text)
         .Array(xs) => xs.is_empty()
         .Object(es) => es.is_empty()
         _ => false
@@ -934,7 +1048,7 @@ priv fn value_to_num(v: Value) -> Num {
         .BigInt(bi) => .BigInt(bi.clone())
         .Float(f) => .Float(f)
         .Str(s) | .RawStr(s) => parse_liquid_str_num(s)
-        .BinaryStr { text, .. } => parse_liquid_str_num(text)
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => parse_liquid_str_num(text)
         _ => .Int(0i64)
     }
 }
@@ -1206,6 +1320,18 @@ pub fn Value.to_json(v: Value) -> str {
     out.finish()
 }
 
+/// Budget-checked JSON serialization enforcing `max_output_size` incrementally (GHSA-pj8w-94wg-g4hv).
+priv fn value_to_json_checked(v: Value, budget: Budget) -> str fails { Error } {
+    if budget.max_output_size == 0u64 {
+        return v.to_json()
+    }
+    let out = std.text.Builder.new()
+    out.reserve(64)
+    write_value_json_checked(v, mut out, budget)?
+    budget_check_output(budget, out.len())?
+    out.finish()
+}
+
 priv fn write_value_json(v: Value, mut out: std.text.Builder) {
     match v {
         .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => out.push_str("null")
@@ -1225,7 +1351,7 @@ priv fn write_value_json(v: Value, mut out: std.text.Builder) {
             push_json_str_body(mut out, s)
             out.push_byte('"')
         }
-        .BinaryStr { text, .. } => {
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => {
             out.push_byte('"')
             push_json_str_body(mut out, text)
             out.push_byte('"')
@@ -1264,6 +1390,74 @@ priv fn write_value_json(v: Value, mut out: std.text.Builder) {
             out.push_byte('}')
         }
     }
+}
+
+priv fn write_value_json_checked(v: Value, mut out: std.text.Builder, budget: Budget) fails { Error } {
+    budget_check_output(budget, out.len())?
+    match v {
+        .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .BigInt(bi) => {
+            check_bigint_output_size(bi, budget)?
+            let s = bi.to_str()
+            budget_check_output(budget, out.len() + s.len() + 2u64)?
+            out.push_byte('"')
+            out.push_str(s)
+            out.push_byte('"')
+        }
+        .Float(f) => {
+            out.push_str(format_json_f64(f))
+        }
+        .Str(s) | .RawStr(s) => {
+            budget_check_output(budget, out.len() + s.len() + 2u64)?
+            out.push_byte('"')
+            push_json_str_body(mut out, s)
+            out.push_byte('"')
+        }
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => {
+            budget_check_output(budget, out.len() + text.len() + 2u64)?
+            out.push_byte('"')
+            push_json_str_body(mut out, text)
+            out.push_byte('"')
+        }
+        .Date(dt) => {
+            out.push_byte('"')
+            out.push_str(dt.format_rfc3339())
+            out.push_byte('"')
+        }
+        .Range { start, end } => {
+            out.push_byte('[')
+            let len = Value.range_len(start, end)
+            for i in 0..len {
+                if i > 0 { out.push_byte(',') }
+                out.push_i64(start + i.to_i64())
+                budget_check_output(budget, out.len())?
+            }
+            out.push_byte(']')
+        }
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_value_json_checked(items[i], mut out, budget)?
+            }
+            out.push_byte(']')
+        }
+        .Object(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                budget_check_output(budget, out.len() + entries[i].key.len() + 3u64)?
+                out.push_byte('"')
+                push_json_str_body(mut out, entries[i].key)
+                out.push_str("\":")
+                write_value_json_checked(entries[i].value, mut out, budget)?
+            }
+            out.push_byte('}')
+        }
+    }
+    budget_check_output(budget, out.len())?
 }
 
 /// Object helper methods.

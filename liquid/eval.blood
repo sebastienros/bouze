@@ -92,7 +92,7 @@ pub fn liquid_to_node(v: liquid.Value) -> Node {
         .BigInt(bi) => .Str(bi.to_str())
         .Float(f) => .Float(f)
         .Str(s) | .RawStr(s) => .Str(s.clone())
-        .BinaryStr { text, .. } => .Str(text.clone())
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => .Str(text.clone())
         .Date(dt) => .Date(DateTimeOffset.from_unix(dt.unix_sec, dt.offset_sec))
         .Array(xs) => {
             let out: Vec<Node> = Vec.with_capacity(xs.len())

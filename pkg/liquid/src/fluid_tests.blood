@@ -943,3 +943,292 @@ test "fluid: context reuse, overrides, concurrency, lazy ranges, nested loops, a
         }
     }
 }
+
+// ============================================================
+// 11. GHSA-9xw6-4w78-67jq: String filter encoding / XSS prevention
+// ============================================================
+
+priv fn render_html(src: str, mut ctx: TemplateContext) -> str fails { Error } {
+    render_with_options(parse(src)?, TemplateOptions.default().with_encoder(.Html), mut ctx)?
+}
+
+priv fn run_fluid_test_11() fails { Error } {
+    let payload = "<script>alert(1)</script>"
+    let enc_payload = "&lt;script&gt;alert(1)&lt;/script&gt;"
+
+    let ctx = TemplateContext.new()
+    ctx.set_str("safe", "<b>ok</b>")
+    ctx.set_value("raw_html", .RawStr("<b>ok</b>"))
+    ctx.set_value("raw_words", .RawStr("<b>one</b> <i>two</i> <u>three</u>"))
+    ctx.set_value("raw_pad", .RawStr("  <b>a</b>   <i>b</i>  "))
+    ctx.set_str("evil", payload)
+    ctx.set_value("raw_tag", .RawStr("<em>!</em>"))
+
+    // 1. All raw input sources x all combining filters (both direct output fast paths and chained/assign)
+    // escape / escape_once / h
+    assert render_html("{{ safe | escape | append: evil }}", mut ctx)? == "&lt;b&gt;ok&lt;/b&gt;$enc_payload"
+    assert render_html("{{ safe | escape_once | prepend: evil }}", mut ctx)? == "$enc_payload&lt;b&gt;ok&lt;/b&gt;"
+    assert render_html("{{ safe | h | replace: 'ok', evil }}", mut ctx)? == "&lt;b&gt;$enc_payload&lt;/b&gt;"
+    assert render_html("{{ safe | escape | replace_first: 'ok', evil }}", mut ctx)? == "&lt;b&gt;$enc_payload&lt;/b&gt;"
+    assert render_html("{{ safe | escape | replace_last: 'ok', evil }}", mut ctx)? == "&lt;b&gt;$enc_payload&lt;/b&gt;"
+    assert render_html("{{ safe | escape | truncate: 8, evil }}", mut ctx)? == "$enc_payload"
+    assert render_html("{{ 'a b c' | escape | truncatewords: 1, evil }}", mut ctx)? == "a$enc_payload"
+
+    // capture
+    assert render_html("{% capture c %}<b>hi</b>{% endcapture %}{{ c | append: evil }}", mut ctx)? == "<b>hi</b>$enc_payload"
+    assert render_html("{% capture c %}<b>hi</b>{% endcapture %}{{ c | prepend: evil }}", mut ctx)? == "$enc_payload<b>hi</b>"
+    assert render_html("{% capture c %}<b>hi</b>{% endcapture %}{{ c | replace: 'hi', evil }}", mut ctx)? == "<b>$enc_payload</b>"
+    assert render_html("{% capture c %}<b>one</b> two{% endcapture %}{{ c | truncate: 6, evil }}", mut ctx)? == "$enc_payload"
+    assert render_html("{% capture c %}<b>one</b> two{% endcapture %}{{ c | truncatewords: 1, evil }}", mut ctx)? == "<b>one</b>$enc_payload"
+
+    // raw filter
+    assert render_html("{{ safe | raw | append: evil }}", mut ctx)? == "<b>ok</b>$enc_payload"
+    assert render_html("{{ safe | raw | prepend: evil }}", mut ctx)? == "$enc_payload<b>ok</b>"
+    assert render_html("{{ safe | raw | replace: 'ok', evil }}", mut ctx)? == "<b>$enc_payload</b>"
+
+    // Direct RawStr model variable (exercises try_emit_borrowed_filter fast paths!)
+    assert render_html("{{ raw_html | append: evil }}", mut ctx)? == "<b>ok</b>$enc_payload"
+    assert render_html("{{ raw_html | prepend: evil }}", mut ctx)? == "$enc_payload<b>ok</b>"
+    assert render_html("{{ raw_html | truncate: 5, evil }}", mut ctx)? == "$enc_payload"
+    assert render_html("{{ raw_html | truncate: 30, evil }}", mut ctx)? == "<b>ok</b>"
+    assert render_html("{{ raw_html | truncate: 6 }}", mut ctx)? == "<b>..."
+    assert render_html("{{ raw_html | append: raw_tag }}", mut ctx)? == "<b>ok</b><em>!</em>"
+    assert render_html("{{ raw_html | prepend: raw_tag }}", mut ctx)? == "<em>!</em><b>ok</b>"
+
+    // Encoded input ALWAYS makes the entire result encoded (even with raw arg!)
+    assert render_html("{{ safe | append: raw_tag }}", mut ctx)? == "&lt;b&gt;ok&lt;/b&gt;&lt;em&gt;!&lt;/em&gt;"
+    assert render_html("{{ safe | prepend: raw_tag }}", mut ctx)? == "&lt;em&gt;!&lt;/em&gt;&lt;b&gt;ok&lt;/b&gt;"
+    assert render_html("{{ safe | truncate: 5, raw_tag }}", mut ctx)? == "&lt;em&gt;!&lt;/em&gt;"
+    assert render_html("{% assign t = safe | replace: 'ok', raw_tag %}{{ t }}", mut ctx)? == "&lt;b&gt;&lt;em&gt;!&lt;/em&gt;&lt;/b&gt;"
+
+    // 2. Parts preserved across chained filters (strip, lstrip, rstrip, squish, newlines, case, slice, remove)
+    assert render_html("{% assign m = raw_pad | append: evil %}{{ m | strip }}", mut ctx)? == "<b>a</b>   <i>b</i>  $enc_payload"
+    assert render_html("{% assign m = raw_pad | append: evil | append: '  ' %}{{ m | lstrip | rstrip }}", mut ctx)? == "<b>a</b>   <i>b</i>  $enc_payload"
+    assert render_html("{% assign m = raw_pad | append: '  ' | append: evil %}{{ m | squish }}", mut ctx)? == "<b>a</b> <i>b</i> $enc_payload"
+    assert render_html("{% assign m = raw_html | append: '\n' | append: evil %}{{ m | strip_newlines }}", mut ctx)? == "<b>ok</b>$enc_payload"
+    assert render_html("{% assign m = raw_html | append: '\n' | append: evil %}{{ m | newline_to_br }}", mut ctx)? == "<b>ok</b>&lt;br /&gt;\n$enc_payload"
+    assert render_html("{% capture c %}<b>ok</b>\n{% endcapture %}{% assign m = c | append: evil %}{{ m | newline_to_br }}", mut ctx)? == "<b>ok</b><br />\n$enc_payload"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | upcase }}", mut ctx)? == "<B>OK</B>&lt;SCRIPT&gt;ALERT(1)&lt;/SCRIPT&gt;"
+    assert render_html("{% assign m = raw_html | append: '<B>X</B>' %}{{ m | downcase }}", mut ctx)? == "<b>ok</b>&lt;b&gt;x&lt;/b&gt;"
+    assert render_html("{% assign m = raw_html | append: '<B>X</B>' %}{{ m | capitalize }}", mut ctx)? == "<b>ok</b>&lt;b&gt;x&lt;/b&gt;"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | slice: 3, 14 }}", mut ctx)? == "ok</b>&lt;script&gt;"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | remove: 'alert(1)' }}", mut ctx)? == "<b>ok</b>&lt;script&gt;&lt;/script&gt;"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | remove_first: 'ok' }}", mut ctx)? == "<b></b>$enc_payload"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | remove_last: 'script' }}", mut ctx)? == "<b>ok</b>&lt;script&gt;alert(1)&lt;/&gt;"
+    assert render_html("{% assign m = raw_words | append: ' ' | append: evil %}{{ m | truncatewords: 2, '...' }}", mut ctx)? == "<b>one</b> <i>two</i>..."
+
+    // Case filters preserve raw/encoded boundaries across multi-byte UTF-8 characters
+    let uctx = TemplateContext.new()
+    uctx.set_value("raw_u", .RawStr("ß<B>"))
+    uctx.set_str("enc_u", "<İ>")
+    assert render_html("{% assign m = raw_u | append: enc_u %}{{ m | upcase }}", mut uctx)? == "${std.text.upper("ß")}<B>&lt;${std.text.upper("İ")}&gt;"
+    assert render_html("{% assign m = raw_u | append: enc_u %}{{ m | downcase }}", mut uctx)? == "${std.text.lower("ß")}<b>&lt;${std.text.lower("İ")}&gt;"
+    assert render_html("{% assign m = raw_u | append: enc_u %}{{ m | capitalize }}", mut uctx)? == "${std.text.upper("ß")}<b>&lt;${std.text.lower("İ")}&gt;"
+
+    // Replacement crossing raw/encoded boundary encodes the replacement text safely
+    assert render_html("{% assign m = raw_html | append: '<x>' %}{{ m | replace: '</b><x>', '<y>' }}", mut ctx)? == "<b>ok&lt;y&gt;"
+    // Reusing MixedStr as an argument to another filter preserves its own raw/encoded parts
+    assert render_html("{% assign m = raw_html | append: '<x>' %}{{ raw_tag | append: m }}", mut ctx)? == "<em>!</em><b>ok</b>&lt;x&gt;"
+    assert render_html("{% assign m = raw_html | append: '<x>' %}{{ 'a' | raw | replace: 'a', m }}", mut ctx)? == "<b>ok</b>&lt;x&gt;"
+
+    // 3. Non-preserving filters must NOT leak rawness
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | split: 'k' | join: '-' }}", mut ctx)? == "&lt;b&gt;o-&lt;/b&gt;$enc_payload"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | url_encode }}", mut ctx)? == "%3Cb%3Eok%3C%2Fb%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | json }}", mut ctx)? == "&quot;&lt;b&gt;ok&lt;/b&gt;$enc_payload&quot;"
+    assert render_html("{% assign m = raw_html | append: evil %}{{ m | escape }}", mut ctx)? == "&lt;b&gt;ok&lt;/b&gt;$enc_payload"
+
+    // Custom filter receiving MixedStr must not preserve rawness when returning .Str
+    let out_custom = provide { DefaultHost } {
+        provide { TestFilters } {
+            render_with_host(
+                parse("{% assign m = raw_html | append: evil %}{{ m | wrap_brackets }}")?,
+                TemplateOptions.default().with_encoder(.Html),
+                mut ctx,
+            )?
+        }
+    }
+    assert out_custom == "[&lt;b&gt;ok&lt;/b&gt;$enc_payload]"
+}
+test "fluid: GHSA-9xw6-4w78-67jq string filter mixed raw/encoded XSS protection" {
+    let r = try { run_fluid_test_11()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 12. GHSA-6372-x95p-4w6h: Direct array output HTML encoding
+// ============================================================
+
+priv fn run_fluid_test_12() fails { Error } {
+    let ctx = TemplateContext.new()
+    ctx.set_value("items", Value.array([.Str("<b>a</b>"), .Str("<script>x</script>")]))
+    ctx.set_value("mixed", Value.array([.RawStr("<b>safe</b>"), .Str("<script>x</script>")]))
+    ctx.set_value("nested", Value.array([Value.array([.RawStr("<i>i</i>"), .Str("<x>")]), .Str("&")]))
+    ctx.set_str("csv", "<a>,<b>")
+
+    assert render_html("{{ items }}", mut ctx)? == "&lt;b&gt;a&lt;/b&gt;&lt;script&gt;x&lt;/script&gt;"
+    assert render_html("{{ csv | split: ',' }}", mut ctx)? == "&lt;a&gt;&lt;b&gt;"
+    assert render_html("{{ items | sort }}", mut ctx)? == "&lt;b&gt;a&lt;/b&gt;&lt;script&gt;x&lt;/script&gt;"
+    assert render_html("{{ items | reverse }}", mut ctx)? == "&lt;script&gt;x&lt;/script&gt;&lt;b&gt;a&lt;/b&gt;"
+    assert render_html("{{ mixed }}", mut ctx)? == "<b>safe</b>&lt;script&gt;x&lt;/script&gt;"
+    assert render_html("{{ nested }}", mut ctx)? == "<i>i</i>&lt;x&gt;&amp;"
+}
+test "fluid: GHSA-6372-x95p-4w6h direct array output HTML encoding" {
+    let r = try { run_fluid_test_12()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 13. GHSA-pj8w-94wg-g4hv: max_output_size and max_collection_size across filters
+// ============================================================
+
+priv fn render_limited(src: str, limit: u64, mut ctx: TemplateContext) -> Result<str, Error> {
+    try {
+        let opts = TemplateOptions.default().with_max_output_size(limit)
+        render_with_options(parse(src)?, opts, mut ctx)?
+    }
+}
+
+priv fn run_fluid_test_13() fails { Error } {
+    let ctx = TemplateContext.new()
+    ctx.set_str("d", "2026-07-15 12:30:45 UTC")
+
+    // 1. date filter width / fractional padding expansion blocked in BOTH assign and direct output
+    let date_attacks: Vec<str> = [
+        "%1024d%1024d",
+        "%1024L%1024L",
+        "%1024N%1024N",
+        "%1024a%1024a",
+        "%1024z%1024z",
+        "%1024c%1024c",
+        "%1024%%1024%",
+    ]
+    for fmt in date_attacks {
+        assert render_limited("{% assign s = d | date: '$fmt' %}", 1024u64, mut ctx) is .Err(_)
+        assert render_limited("{{ d | date: '$fmt' }}", 1024u64, mut ctx) is .Err(_)
+    }
+    // Exact boundary for date passes at limit, fails at limit - 1
+    assert render_limited("{% assign s = d | date: '%Y-%m-%d' %}{{ s }}", 10u64, mut ctx) == .Ok("2026-07-15")
+    assert render_limited("{% assign s = d | date: '%Y-%m-%d' %}", 9u64, mut ctx) is .Err(_)
+
+    // 2. Encoding / casing / handleize / base64 growth blocked when exceeding limit, allowed when not growing
+    let gctx = TemplateContext.new()
+    gctx.set_str("lt", "<<<<<")
+    gctx.set_str("big_ascii", repeat_str("a", 40))
+    gctx.set_str("nls", repeat_str("\n", 10))
+    gctx.set_str("pct", repeat_str("<", 10))
+    gctx.set_str("b64in", repeat_str("a", 12))
+
+    // Growing past limit fails
+    assert render_limited("{% assign y = lt | escape %}", 10u64, mut gctx) is .Err(_)
+    assert render_limited("{% assign y = lt | escape_once %}", 10u64, mut gctx) is .Err(_)
+    assert render_limited("{% assign y = pct | url_encode %}", 15u64, mut gctx) is .Err(_)
+    assert render_limited("{% assign y = nls | newline_to_br %}", 30u64, mut gctx) is .Err(_)
+    assert render_limited("{% assign y = b64in | base64_encode %}", 15u64, mut gctx) is .Err(_)
+    assert render_limited("{{ big_ascii | upcase }}", 10u64, mut gctx) is .Err(_)
+    assert render_limited("{{ big_ascii | downcase }}", 10u64, mut gctx) is .Err(_)
+    // Not growing past source length allowed in assign even when source > limit (EnsureOutputSize semantics)
+    assert render_limited("{% assign y = big_ascii | upcase %}{{ y | size }}", 10u64, mut gctx) == .Ok("40")
+    assert render_limited("{% assign y = big_ascii | downcase %}{{ y | size }}", 10u64, mut gctx) == .Ok("40")
+    assert render_limited("{% assign y = big_ascii | capitalize %}{{ y | size }}", 10u64, mut gctx) == .Ok("40")
+    assert render_limited("{% assign y = big_ascii | escape %}{{ y | size }}", 10u64, mut gctx) == .Ok("40")
+    // Exact boundary for escape ("<<<" -> 12 bytes)
+    let ectx = TemplateContext.new()
+    ectx.set_str("s", "<<<")
+    assert render_limited("{% assign y = s | escape %}{{ y }}", 12u64, mut ectx) == .Ok("&lt;&lt;&lt;")
+    assert render_limited("{% assign y = s | escape %}", 11u64, mut ectx) is .Err(_)
+
+    // 3. BigInt repeated squaring and exact digit-length boundary
+    let sq_tmpl = "{% assign n = 99999999999999999999 %}{% for i in (1..20) %}{% assign n = n | times: n %}{% endfor %}"
+    assert render_limited(sq_tmpl, 1024u64, mut ctx) is .Err(_)
+    assert render_limited("{% assign n = 99999999999999999999999999999 | plus: 1 %}{{ n }}", 30u64, mut ctx) == .Ok("100000000000000000000000000000")
+    assert render_limited("{% assign n = 99999999999999999999999999999 | plus: 1 %}", 29u64, mut ctx) is .Err(_)
+
+    // 4. Single-call amplifications: large arrays, objects, ranges, string filters
+    let big_items: Vec<Value> = []
+    let big_entries: Vec<Entry> = []
+    let chunk = repeat_str("x", 200)
+    for i in 0..50u64 {
+        big_items.push(.Str(chunk.clone()))
+        big_entries.push(Entry.str("k$i", chunk))
+    }
+    let actx = TemplateContext.new()
+    actx.set_value("items", .Array(move big_items))
+    actx.set_value("dict", .Object(move big_entries))
+    actx.set_str("short", "ab")
+    actx.set_str("pad", repeat_str("y", 2000))
+
+    assert render_limited("{% assign y = items | json %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = items | upcase %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = items | join: ',' %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = dict | json %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = dict | upcase %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{{ items }}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{{ dict }}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = (1..1000) | json %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = short | replace_first: 'a', pad %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = short | replace_last: 'b', pad %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = short | truncate: 1, pad %}", 1024u64, mut actx) is .Err(_)
+    assert render_limited("{% assign y = 'a b' | truncatewords: 1, pad %}", 1024u64, mut actx) is .Err(_)
+
+    // split enforces max_collection_size incrementally
+    let sctx = TemplateContext.new()
+    sctx.set_str("many", repeat_str("a,", 100))
+    let col_opts = TemplateOptions.default().with_max_collection_size(20u64)
+    assert (try { render_with_options(parse("{% assign parts = many | split: ',' %}")?, col_opts, mut sctx)? }) is .Err(_)
+}
+test "fluid: GHSA-pj8w-94wg-g4hv max_output_size and max_collection_size enforcement" {
+    let r = try { run_fluid_test_13()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+
+// ============================================================
+// 14. Fluid 3.0.2 compatibility (#1346 handleize, #1331 include strict, #1338 break/continue in else, #1345 render interrupts)
+// ============================================================
+
+priv fn run_fluid_test_14() fails { Error } {
+    // #1346 Shopify handleize / handle parity
+    assert render_default("{{ '100% M & Ms!!!' | handleize }}")? == "100-m-ms"
+    assert render_default("{{ '100% M & Ms!!!' | handle }}")? == "100-m-ms"
+    assert render_default("{{ 'SomeThing' | handleize }}")? == "something"
+    assert render_default("{{ \"men's\" | handleize }}")? == "mens"
+    assert render_default("{{ 'a_b' | handleize }}")? == "a_b"
+    assert render_default("{{ 'a (b) [c]' | handleize }}")? == "a-b-c"
+    assert render_default("{{ 'Crème Brûlée' | handleize }}")? == "creme-brulee"
+    assert render_default("{{ 'Æon ß œ' | handleize }}")? == "aeon-ss-oe"
+    assert render_default("{{ '  ---hello---  ' | handleize }}")? == "hello"
+
+    // #1331 include variable lookup ignores strict_variables when no variable matches partial name
+    let inc_opts = TemplateOptions.default().with_strict_variables(true)
+    inc_opts.preparse_partial("greeting.liquid", "hello")?
+    let inc_ctx = TemplateContext.new()
+    assert render_with_options(parse("{% include 'greeting' %}")?, inc_opts, mut inc_ctx)? == "hello"
+
+    // #1338 break and continue in else branch of for, unless, and if
+    assert render_default("{% for i in (1..3) %}{% for j in empty %}{% else %}{% if i == 2 %}{% break %}{% endif %}{{ i }}{% endfor %}{% endfor %}")? == "1"
+    assert render_default("{% for i in (1..3) %}{% for j in empty %}{% else %}{% if i == 2 %}{% continue %}{% endif %}{{ i }}{% endfor %}{% endfor %}")? == "13"
+    assert render_default("{% for i in (1..3) %}{% unless i < 2 %}{% break %}{% else %}{{ i }}{% endunless %}{% endfor %}")? == "1"
+    assert render_default("{% for i in (1..3) %}{% if i == 1 %}a{% else %}{% break %}{% endif %}{% endfor %}")? == "a"
+
+    // #1345 render isolates pending interrupts from parent loop
+    let ren_opts = TemplateOptions.default()
+    ren_opts.preparse_partial("brk.liquid", "R{% break %}X")?
+    let ren_ctx = TemplateContext.new()
+    assert render_with_options(parse("{% for i in (1..3) %}{{ i }}{% render 'brk' %}{% endfor %}")?, ren_opts, mut ren_ctx)? == "1R2R3R"
+}
+test "fluid: 3.0.2 compatibility (handleize, include strict_variables, else break/continue, render interrupts)" {
+    let r = try { run_fluid_test_14()? }
+    if r is .Err(e) {
+        let _ = dbg(e.format())
+        assert false
+    }
+}
+

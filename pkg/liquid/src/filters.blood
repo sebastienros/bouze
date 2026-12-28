@@ -39,6 +39,51 @@ priv fn budget_check_output(b: Budget, size: u64) fails { Error } {
     }
 }
 
+/// Ensures that a filter doesn't make a string grow beyond `max_output_size`.
+/// A result no longer than its source is always allowed (model strings may exceed `max_output_size`).
+@inline(always)
+priv fn budget_check_growth(b: Budget, result_len: u64, source_len: u64) fails { Error } {
+    if result_len > source_len {
+        budget_check_output(b, result_len)?
+    }
+}
+
+/// Check that a `BigInt`'s decimal string representation fits within `max_output_size` before formatting it.
+priv fn check_bigint_output_size(bi: std.bigint.BigInt, b: Budget) fails { Error } {
+    if b.max_output_size == 0u64 {
+        return
+    }
+    let bits = bi.bit_len()
+    let sign_extra: u64 = if bi.is_neg() { 1u64 } else { 0u64 }
+    let min_digits: u64 = if bits <= 1u64 {
+        1u64
+    } else {
+        ((bits - 1u64) * 301029995u64) / 1000000000u64 + 1u64
+    }
+    if min_digits + sign_extra > b.max_output_size {
+        fail render_err(.ResourceLimit, "The maximum template output size (${b.max_output_size}) was exceeded")
+    }
+    let max_digits: u64 = (bits * 301030000u64) / 1000000000u64 + 2u64
+    if max_digits + sign_extra > b.max_output_size {
+        budget_check_output(b, bi.to_str().len())?
+    }
+}
+
+priv fn num_to_value_checked(move n: Num, b: Budget) -> Value fails { Error } {
+    match move n {
+        .Int(v) => .Int(v)
+        .BigInt(bi) => {
+            if (try { bi.to_i64_checked()? }) is .Ok(v) {
+                .Int(v)
+            } else {
+                check_bigint_output_size(bi, b)?
+                .BigInt(move bi)
+            }
+        }
+        .Float(f) => .Float(f)
+    }
+}
+
 @inline(always)
 priv fn budget_check_collection(b: Budget, size: u64) fails { Error } {
     if b.max_collection_size > 0u64 && size > b.max_collection_size {
@@ -108,14 +153,14 @@ priv fn apply_builtin_filter(
             match value_to_num(input) {
                 .Int(v) => {
                     if v == -9223372036854775807i64 - 1i64 {
-                        .BigInt(std.bigint.BigInt.from_i64(v).abs())
+                        num_to_value_checked(.BigInt(std.bigint.BigInt.from_i64(v).abs()), budget)?
                     } else if v < 0i64 {
                         .Int(-v)
                     } else {
                         .Int(v)
                     }
                 }
-                .BigInt(bi) => num_to_value(.BigInt(bi.abs()))
+                .BigInt(bi) => num_to_value_checked(.BigInt(bi.abs()), budget)?
                 .Float(f) => .Float(f.abs())
             }
         }
@@ -124,9 +169,9 @@ priv fn apply_builtin_filter(
             let a = value_to_num(input)
             let b = value_to_num(arg_at(args, 0))
             if cmp_liquid_num(a, b) is .Less {
-                num_to_value(move b)
+                num_to_value_checked(move b, budget)?
             } else {
-                num_to_value(move a)
+                num_to_value_checked(move a, budget)?
             }
         }
         .AtMost => {
@@ -134,50 +179,50 @@ priv fn apply_builtin_filter(
             let a = value_to_num(input)
             let b = value_to_num(arg_at(args, 0))
             if cmp_liquid_num(a, b) is .Greater {
-                num_to_value(move b)
+                num_to_value_checked(move b, budget)?
             } else {
-                num_to_value(move a)
+                num_to_value_checked(move a, budget)?
             }
         }
         .Ceil => {
             check_arity(name, args, 0, 0)?
             match value_to_num(input) {
                 .Int(v) => .Int(v)
-                .BigInt(bi) => num_to_value(.BigInt(move bi))
-                .Float(f) => f64_to_int_val(f.ceil())?
+                .BigInt(bi) => num_to_value_checked(.BigInt(move bi), budget)?
+                .Float(f) => f64_to_int_val(f.ceil(), budget)?
             }
         }
         .Floor => {
             check_arity(name, args, 0, 0)?
             match value_to_num(input) {
                 .Int(v) => .Int(v)
-                .BigInt(bi) => num_to_value(.BigInt(move bi))
-                .Float(f) => f64_to_int_val(f.floor())?
+                .BigInt(bi) => num_to_value_checked(.BigInt(move bi), budget)?
+                .Float(f) => f64_to_int_val(f.floor(), budget)?
             }
         }
         .Plus => {
             check_arity(name, args, 1, 1)?
-            num_add(value_to_num(input), value_to_num(arg_at(args, 0)))?
+            num_add(value_to_num(input), value_to_num(arg_at(args, 0)), budget)?
         }
         .Minus => {
             check_arity(name, args, 1, 1)?
-            num_sub(value_to_num(input), value_to_num(arg_at(args, 0)))?
+            num_sub(value_to_num(input), value_to_num(arg_at(args, 0)), budget)?
         }
         .Times => {
             check_arity(name, args, 1, 1)?
-            num_mul(value_to_num(input), value_to_num(arg_at(args, 0)))?
+            num_mul(value_to_num(input), value_to_num(arg_at(args, 0)), budget)?
         }
         .DividedBy => {
             check_arity(name, args, 1, 1)?
-            num_div(value_to_num(input), value_to_num(arg_at(args, 0)))?
+            num_div(value_to_num(input), value_to_num(arg_at(args, 0)), budget)?
         }
         .Modulo => {
             check_arity(name, args, 1, 1)?
-            num_mod(value_to_num(input), value_to_num(arg_at(args, 0)))?
+            num_mod(value_to_num(input), value_to_num(arg_at(args, 0)), budget)?
         }
         .Round => {
             check_arity(name, args, 0, 1)?
-            filter_round(input, args)?
+            filter_round(input, args, budget)?
         }
 
         // ==================== ARRAY FILTERS ====================
@@ -194,7 +239,7 @@ priv fn apply_builtin_filter(
                     }
                 }
                 .Str(s) | .RawStr(s) => utf8_first_char(s)
-                .BinaryStr { text, .. } => utf8_first_char(text)
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => utf8_first_char(text)
                 _ => .Nil
             }
         }
@@ -204,7 +249,7 @@ priv fn apply_builtin_filter(
                 .Range { end, .. } => .Int(end)
                 .Array(xs) => if xs.is_empty() { .Nil } else { xs[xs.len() - 1].clone() }
                 .Str(s) | .RawStr(s) => utf8_last_char(s)
-                .BinaryStr { text, .. } => utf8_last_char(text)
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => utf8_last_char(text)
                 _ => .Nil
             }
         }
@@ -212,7 +257,7 @@ priv fn apply_builtin_filter(
             check_arity(name, args, 0, 0)?
             match input {
                 .Str(s) | .RawStr(s) => .Int(utf8_codepoint_len(s).to_i64())
-                .BinaryStr { text, .. } => .Int(utf8_codepoint_len(text).to_i64())
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => .Int(utf8_codepoint_len(text).to_i64())
                 .Array(xs) => .Int(xs.len().to_i64())
                 .Range { start, end } => .Int(Value.range_len(start, end).to_i64())
                 .Object(es) => .Int(es.len().to_i64())
@@ -304,23 +349,29 @@ priv fn apply_builtin_filter(
         // ==================== STRING FILTERS ====================
         .Append => {
             check_arity(name, args, 1, 1)?
-            let (left, is_raw) = value_into_str_and_raw(move input)
-            let right = arg_at(args, 0).to_liquid_str()
+            let left = value_to_liquid_str_checked(input, budget)?
+            let right_arg = arg_at(args, 0)
+            let right = value_to_liquid_str_checked(right_arg, budget)?
             budget.check_output(left.len() + right.len())?
-            wrap_raw_flag(is_raw, "$left$right")
+            let left_len = left.len()
+            let right_len = right.len()
+            create_replaced_once_val("$left$right", input, left_len, left_len, 0u64, right_arg, right_len)
         }
         .Prepend => {
             check_arity(name, args, 1, 1)?
-            let left = arg_at(args, 0).to_liquid_str()
-            let (right, is_raw) = value_into_str_and_raw(move input)
+            let left_arg = arg_at(args, 0)
+            let left = value_to_liquid_str_checked(left_arg, budget)?
+            let right = value_to_liquid_str_checked(input, budget)?
             budget.check_output(left.len() + right.len())?
-            wrap_raw_flag(is_raw, "$left$right")
+            let left_len = left.len()
+            let right_len = right.len()
+            create_replaced_once_val("$left$right", input, right_len, 0u64, 0u64, left_arg, left_len)
         }
         .Capitalize => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
+            let s = value_to_liquid_str_checked(input, budget)?
             if s.is_empty() {
-                return wrap_raw_flag(is_raw, "")
+                return create_str_val("", input)
             }
             let dec = std.text.decode_char(s, 0u64)
             let flen = if dec.len == 0u64 { 1u64 } else { dec.len }
@@ -347,47 +398,59 @@ priv fn apply_builtin_filter(
                     }
                 }
             }
-            wrap_raw_flag(is_raw, out.finish())
+            let res = out.finish()
+            budget_check_growth(budget, res.len(), s.len())?
+            create_case_val(move res, input, s, flen, false)
         }
         .Downcase => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, fast_lower_owned(move s))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let res = fast_lower_str(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            create_case_val(move res, input, s, 0u64, false)
         }
         .Upcase => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, fast_upper_owned(move s))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let res = fast_upper_str(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            create_case_val(move res, input, s, 0u64, true)
         }
         .Strip => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, trim_liquid_ws_owned(move s, true, true))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let (start, end) = trim_liquid_ws_bounds(s, true, true)
+            let trimmed = if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+            create_substring_val(move trimmed, input, start)
         }
         .LStrip => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, trim_liquid_ws_owned(move s, true, false))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let (start, end) = trim_liquid_ws_bounds(s, true, false)
+            let trimmed = if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+            create_substring_val(move trimmed, input, start)
         }
         .RStrip => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, trim_liquid_ws_owned(move s, false, true))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let (start, end) = trim_liquid_ws_bounds(s, false, true)
+            let trimmed = if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+            create_substring_val(move trimmed, input, start)
         }
         .Squish => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            wrap_raw_flag(is_raw, squish_str(s))
+            let s = value_to_liquid_str_checked(input, budget)?
+            squish_val(s, input)
         }
         .StripNewlines => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
+            let s = value_to_liquid_str_checked(input, budget)?
             let cleaned = s.replace("\r\n", "").replace("\n", "").replace("\r", "")
-            wrap_raw_flag(is_raw, move cleaned)
+            create_newlines_val(move cleaned, input, s, 0u64, true)
         }
         .NewlineToBr => {
             check_arity(name, args, 0, 0)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
+            let s = value_to_liquid_str_checked(input, budget)?
             let raw: [u8] = s
             let n = raw.len()
             let out_len = n
@@ -405,7 +468,7 @@ priv fn apply_builtin_filter(
             }
             budget.check_output(out_len)?
             let replaced = s.replace("\r\n", "\n").replace("\n", "<br />\n")
-            wrap_raw_flag(is_raw, move replaced)
+            create_newlines_val(move replaced, input, s, 7u64, false)
         }
         .Split => {
             check_arity(name, args, 1, 1)?
@@ -413,95 +476,143 @@ priv fn apply_builtin_filter(
         }
         .Remove => {
             check_arity(name, args, 1, 1)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let sub = arg_at(args, 0).to_liquid_str()
+            let sub = value_to_liquid_str_checked(arg_at(args, 0), budget)?
             if sub.is_empty() {
-                wrap_raw_flag(is_raw, move s)
-            } else {
-                wrap_raw_flag(is_raw, s.replace(sub, ""))
+                return unchanged_str_val(move input, budget)?
             }
+            let s = value_to_liquid_str_checked(input, budget)?
+            replace_all_liquid_val(input, s, sub, .Nil, "", mut budget)?
         }
         .RemoveFirst => {
             check_arity(name, args, 1, 1)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let sub = arg_at(args, 0).to_liquid_str()
-            wrap_raw_flag(is_raw, replace_first_plain(s, sub, ""))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let sub = value_to_liquid_str_checked(arg_at(args, 0), budget)?
+            if sub.is_empty() {
+                return unchanged_str_val(move input, budget)?
+            }
+            if (try { s.find(sub)? }) is .Ok(idx) {
+                let before = s[0..idx]
+                let after = s[idx + sub.len()..s.len()]
+                create_replaced_once_val("$before$after", input, s.len(), idx, sub.len(), .Nil, 0u64)
+            } else {
+                unchanged_str_val(move input, budget)?
+            }
         }
         .RemoveLast => {
             check_arity(name, args, 1, 1)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let sub = arg_at(args, 0).to_liquid_str()
-            wrap_raw_flag(is_raw, replace_last_plain(s, sub, ""))
+            let s = value_to_liquid_str_checked(input, budget)?
+            let sub = value_to_liquid_str_checked(arg_at(args, 0), budget)?
+            if sub.is_empty() {
+                return unchanged_str_val(move input, budget)?
+            }
+            if (try { s.rfind(sub)? }) is .Ok(idx) {
+                let before = s[0..idx]
+                let after = s[idx + sub.len()..s.len()]
+                create_replaced_once_val("$before$after", input, s.len(), idx, sub.len(), .Nil, 0u64)
+            } else {
+                unchanged_str_val(move input, budget)?
+            }
         }
         .Replace => {
             check_arity(name, args, 1, 2)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let from = arg_at(args, 0).to_liquid_str()
-            let to = if args.len() > 1 { arg_at(args, 1).to_liquid_str() } else { "" }
-            let res = replace_all_liquid(s, from, to, mut budget)?
-            wrap_raw_flag(is_raw, move res)
+            let s = value_to_liquid_str_checked(input, budget)?
+            let from = value_to_liquid_str_checked(arg_at(args, 0), budget)?
+            let to_arg = if args.len() > 1 { arg_at(args, 1) } else { Value.Nil }
+            let to = if args.len() > 1 { value_to_liquid_str_checked(to_arg, budget)? } else { "" }
+            replace_all_liquid_val(input, s, from, to_arg, to, mut budget)?
         }
         .ReplaceFirst => {
             check_arity(name, args, 1, 2)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let from = arg_at(args, 0).to_liquid_str()
-            let to = if args.len() > 1 { arg_at(args, 1).to_liquid_str() } else { "" }
-            let res = replace_first_plain(s, from, to)
-            budget.check_output(res.len())?
-            wrap_raw_flag(is_raw, move res)
+            let s = value_to_liquid_str_checked(input, budget)?
+            let from = value_to_liquid_str_checked(arg_at(args, 0), budget)?
+            let to_arg = if args.len() > 1 { arg_at(args, 1) } else { Value.Nil }
+            let to = if args.len() > 1 { value_to_liquid_str_checked(to_arg, budget)? } else { "" }
+            if from.is_empty() {
+                budget.check_output(s.len() + to.len())?
+                create_replaced_once_val("$to$s", input, s.len(), 0u64, 0u64, to_arg, to.len())
+            } else if (try { s.find(from)? }) is .Ok(idx) {
+                budget.check_output(s.len() - from.len() + to.len())?
+                let before = s[0..idx]
+                let after = s[idx + from.len()..s.len()]
+                create_replaced_once_val("$before$to$after", input, s.len(), idx, from.len(), to_arg, to.len())
+            } else {
+                unchanged_str_val(move input, budget)?
+            }
         }
         .ReplaceLast => {
             check_arity(name, args, 2, 2)?
-            let (s, is_raw) = value_into_str_and_raw(move input)
-            let from = arg_at(args, 0).to_liquid_str()
-            let to = arg_at(args, 1).to_liquid_str()
-            let res = replace_last_plain(s, from, to)
-            budget.check_output(res.len())?
-            wrap_raw_flag(is_raw, move res)
+            let s = value_to_liquid_str_checked(input, budget)?
+            let from = value_to_liquid_str_checked(arg_at(args, 0), budget)?
+            let to_arg = arg_at(args, 1)
+            let to = value_to_liquid_str_checked(to_arg, budget)?
+            if from.is_empty() {
+                budget.check_output(s.len() + to.len())?
+                let slen = s.len()
+                create_replaced_once_val("$s$to", input, slen, slen, 0u64, to_arg, to.len())
+            } else if (try { s.rfind(from)? }) is .Ok(idx) {
+                budget.check_output(s.len() - from.len() + to.len())?
+                let before = s[0..idx]
+                let after = s[idx + from.len()..s.len()]
+                create_replaced_once_val("$before$to$after", input, s.len(), idx, from.len(), to_arg, to.len())
+            } else {
+                unchanged_str_val(move input, budget)?
+            }
         }
         .Truncate => {
             check_arity(name, args, 0, 2)?
-            filter_truncate(move input, args)?
+            filter_truncate(move input, args, budget)?
         }
         .TruncateWords => {
             check_arity(name, args, 0, 2)?
-            filter_truncatewords(move input, args)?
+            filter_truncatewords(move input, args, mut budget)?
         }
         .StripHtml => {
             check_arity(name, args, 0, 0)?
-            .Str(strip_html_liquid(value_into_liquid_str(move input)))
+            .Str(strip_html_liquid(value_into_liquid_str_checked(move input, budget)?))
         }
         .Escape => {
             check_arity(name, args, 0, 0)?
             if input.is_strict_nil() {
                 return .Nil
             }
-            .RawStr(xml_encode(value_into_liquid_str(move input)))
+            let s = value_into_liquid_str_checked(move input, budget)?
+            let res = xml_encode(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            .RawStr(move res)
         }
         .EscapeOnce => {
             check_arity(name, args, 0, 0)?
             if input.is_strict_nil() {
                 return .Nil
             }
-            .RawStr(escape_once_liquid(value_into_liquid_str(move input)))
+            let s = value_into_liquid_str_checked(move input, budget)?
+            let res = escape_once_liquid(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            .RawStr(move res)
         }
         .Handleize => {
             check_arity(name, args, 0, 0)?
-            .Str(handleize_str(value_into_liquid_str(move input)))
+            let s = value_into_liquid_str_checked(move input, budget)?
+            let res = handleize_str(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            .Str(move res)
         }
         .UrlEncode => {
             check_arity(name, args, 0, 0)?
             if input.is_strict_nil() {
                 return .Nil
             }
-            .Str(cgi_url_encode(value_into_liquid_str(move input)))
+            let s = value_into_liquid_str_checked(move input, budget)?
+            let res = cgi_url_encode(s)
+            budget_check_growth(budget, res.len(), s.len())?
+            .Str(move res)
         }
         .UrlDecode => {
             check_arity(name, args, 0, 0)?
             if input.is_strict_nil() {
                 return .Nil
             }
-            .Str(cgi_url_decode(value_into_liquid_str(move input)))
+            .Str(cgi_url_decode(value_into_liquid_str_checked(move input, budget)?))
         }
         .Base64Encode => {
             check_arity(name, args, 0, 0)?
@@ -513,11 +624,11 @@ priv fn apply_builtin_filter(
         }
         .Base64Decode => {
             check_arity(name, args, 0, 0)?
-            filter_base64_decode(input, false)?
+            filter_base64_decode(input, false, budget)?
         }
         .Base64UrlSafeDecode => {
             check_arity(name, args, 0, 0)?
-            filter_base64_decode(input, true)?
+            filter_base64_decode(input, true, budget)?
         }
 
         // ==================== MISC FILTERS ====================
@@ -531,7 +642,7 @@ priv fn apply_builtin_filter(
                 .Nil | .Undefined | .Empty | .Blank => true
                 .Bool(b) => !b && !allow_false
                 .Str(s) | .RawStr(s) => s.is_empty()
-                .BinaryStr { text, .. } => text.is_empty()
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => text.is_empty()
                 .Array(xs) => xs.is_empty()
                 .Object(es) => es.is_empty()
                 _ => false
@@ -544,15 +655,15 @@ priv fn apply_builtin_filter(
         }
         .Raw => {
             check_arity(name, args, 0, 0)?
-            .RawStr(value_into_liquid_str(move input))
+            .RawStr(value_into_liquid_str_checked(move input, budget)?)
         }
         .Json => {
             check_arity(name, args, 0, 0)?
-            .Str(input.to_json())
+            .Str(value_to_json_checked(input, budget)?)
         }
         .Date => {
             check_arity(name, args, 0, 1)?
-            filter_date(move input, args, tz, now_sec)
+            filter_date(move input, args, tz, now_sec, budget)?
         }
         .TimeZone => {
             check_arity(name, args, 1, 1)?
@@ -562,9 +673,275 @@ priv fn apply_builtin_filter(
     }
 }
 
+/// Records which byte ranges of a string built by a filter are raw (not encoded),
+/// mirroring Fluid's `RawRangesBuilder` (GHSA-9xw6-4w78-67jq).
+priv struct RawRangesBuilder {
+    pub ranges: Vec<u64>,
+    pub position: u64,
+}
+
+priv fn RawRangesBuilder.new() -> RawRangesBuilder {
+    RawRangesBuilder { ranges: [], position: 0u64 }
+}
+
+priv fn RawRangesBuilder.add_encoded(mut b: RawRangesBuilder, length: u64) {
+    b.position = b.position + length
+}
+
+priv fn RawRangesBuilder.add_raw_at(mut b: RawRangesBuilder, start: u64, length: u64) {
+    if length == 0u64 {
+        return
+    }
+    let n = b.ranges.len()
+    if n > 0u64 && b.ranges[n - 1u64] == start {
+        b.ranges[n - 1u64] = start + length
+        return
+    }
+    b.ranges.push(start)
+    b.ranges.push(start + length)
+}
+
+priv fn RawRangesBuilder.add_raw(mut b: RawRangesBuilder, length: u64) {
+    let pos = b.position
+    b.add_raw_at(pos, length)
+    b.position = pos + length
+}
+
+/// Add a byte slice `[start, start + length)` from `source`, preserving its raw/encoded status.
+priv fn RawRangesBuilder.add_from(mut b: RawRangesBuilder, source: Value, start: u64, length: u64) {
+    match source {
+        .RawStr(_) => {
+            b.add_raw(length)
+        }
+        .MixedStr { raw_ranges, .. } => {
+            let pair_count = raw_ranges.len() / 2u64
+            let lo: u64 = 0u64
+            let hi = pair_count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if raw_ranges[mid * 2u64 + 1u64] <= start {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            let end = start + length
+            let pos = b.position
+            let i = lo * 2u64
+            while i < raw_ranges.len() && raw_ranges[i] < end {
+                let rs = if raw_ranges[i] > start { raw_ranges[i] } else { start }
+                let re = if raw_ranges[i + 1u64] < end { raw_ranges[i + 1u64] } else { end }
+                if re > rs {
+                    b.add_raw_at(pos + (rs - start), re - rs)
+                }
+                i = i + 2u64
+            }
+            b.position = pos + length
+        }
+        _ => {
+            b.add_encoded(length)
+        }
+    }
+}
+
+/// Add text written in place of `[start, start + length)` of `source`; raw iff the entire replaced slice was raw.
+priv fn RawRangesBuilder.add_replacement(mut b: RawRangesBuilder, source: Value, start: u64, length: u64, replacement_length: u64) {
+    if length == 0u64 {
+        b.add_encoded(replacement_length)
+        return
+    }
+    let is_all_raw = match source {
+        .RawStr(_) => true
+        .MixedStr { raw_ranges, .. } => {
+            let end = start + length
+            let covered = false
+            let i: u64 = 0u64
+            while i < raw_ranges.len() {
+                if raw_ranges[i] <= start && raw_ranges[i + 1u64] >= end {
+                    covered = true
+                    break
+                }
+                if raw_ranges[i] > start {
+                    break
+                }
+                i = i + 2u64
+            }
+            covered
+        }
+        _ => false
+    }
+    if is_all_raw {
+        b.add_raw(replacement_length)
+    } else {
+        b.add_encoded(replacement_length)
+    }
+}
+
+/// Finalize into `.Str`, `.RawStr`, or `.MixedStr`. Defaults to fully encoded if ranges don't match `text.len()`.
+priv fn RawRangesBuilder.to_value(move b: RawRangesBuilder, move text: str) -> Value {
+    if b.ranges.is_empty() || b.position != text.len() {
+        return .Str(move text)
+    }
+    if b.ranges.len() == 2u64 && b.ranges[0] == 0u64 && b.ranges[1] == text.len() {
+        return .RawStr(move text)
+    }
+    .MixedStr { text: move text, raw_ranges: move b.ranges }
+}
+
 @inline(always)
-priv fn wrap_raw_flag(is_raw: bool, move s: str) -> Value {
-    if is_raw { .RawStr(move s) } else { .Str(move s) }
+priv fn is_mixed_val(v: Value) -> bool {
+    v is .MixedStr { .. }
+}
+
+/// Whether combining `input` with `arg` requires tracking mixed raw/encoded ranges.
+/// Mirrors Fluid's `StringFilters.HasMixedEncoding` (GHSA-9xw6-4w78-67jq):
+/// an encoded input always makes the whole result encoded, regardless of the argument.
+@inline(always)
+priv fn has_mixed_encoding(input: Value, arg: Value, arg_len: u64) -> bool {
+    match input {
+        .MixedStr { .. } => true
+        .RawStr(_) => arg_len > 0u64 && !(arg is .RawStr(_))
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn create_str_val(move s: str, input: Value) -> Value {
+    if input is .RawStr(_) { .RawStr(move s) } else { .Str(move s) }
+}
+
+priv fn unchanged_str_val(move input: Value, budget: Budget) -> Value fails { Error } {
+    match move input {
+        .Str(s) => .Str(move s)
+        .RawStr(s) => .RawStr(move s)
+        .MixedStr { text, raw_ranges } => .MixedStr { text: move text, raw_ranges: move raw_ranges }
+        other => .Str(value_into_liquid_str_checked(move other, budget)?)
+    }
+}
+
+/// Build the result of a filter that replaces `[index, index + removed_len)` of `input` with `arg`.
+priv fn create_replaced_once_val(
+    move value: str,
+    input: Value,
+    input_len: u64,
+    index: u64,
+    removed_len: u64,
+    arg: Value,
+    arg_len: u64,
+) -> Value {
+    if !has_mixed_encoding(input, arg, arg_len) {
+        return create_str_val(move value, input)
+    }
+    let ranges = RawRangesBuilder.new()
+    ranges.add_from(input, 0u64, index)
+    ranges.add_from(arg, 0u64, arg_len)
+    ranges.add_from(input, index + removed_len, input_len - index - removed_len)
+    ranges.to_value(move value)
+}
+
+/// Build the result of a filter that returns a substring of `input` starting at byte offset `start`.
+priv fn create_substring_val(move value: str, input: Value, start: u64) -> Value {
+    if !is_mixed_val(input) {
+        return create_str_val(move value, input)
+    }
+    let ranges = RawRangesBuilder.new()
+    ranges.add_from(input, start, value.len())
+    ranges.to_value(move value)
+}
+
+/// Build the result of `strip_newlines` (`nl_repl_len == 0, strip_lone_cr == true`) or `newline_to_br` (`nl_repl_len == 7, strip_lone_cr == false`).
+priv fn create_newlines_val(
+    move value: str,
+    input: Value,
+    input_text: str,
+    nl_repl_len: u64,
+    strip_lone_cr: bool,
+) -> Value {
+    if !is_mixed_val(input) {
+        return create_str_val(move value, input)
+    }
+    let ranges = RawRangesBuilder.new()
+    let raw: [u8] = input_text
+    let n = raw.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '\r' && i + 1u64 < n && raw[i + 1u64] == '\n' {
+            ranges.add_from(input, last, i - last)
+            ranges.add_replacement(input, i, 2u64, nl_repl_len)
+            i = i + 2u64
+            last = i
+        } else if raw[i] == '\n' {
+            ranges.add_from(input, last, i - last)
+            ranges.add_replacement(input, i, 1u64, nl_repl_len)
+            i = i + 1u64
+            last = i
+        } else if strip_lone_cr && raw[i] == '\r' {
+            ranges.add_from(input, last, i - last)
+            ranges.add_replacement(input, i, 1u64, nl_repl_len)
+            i = i + 1u64
+            last = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    ranges.add_from(input, last, n - last)
+    ranges.to_value(move value)
+}
+
+/// Build the result of `upcase`, `downcase`, or `capitalize` preserving mixed raw/encoded ranges even when byte lengths change.
+priv fn create_case_val(
+    move value: str,
+    input: Value,
+    input_text: str,
+    first_len: u64,
+    to_upper: bool,
+) -> Value {
+    let .MixedStr { raw_ranges, .. } = input else {
+        return create_str_val(move value, input)
+    }
+    let ranges = RawRangesBuilder.new()
+    let pos: u64 = first_len
+    if first_len > 0u64 {
+        let first_conv = std.text.upper(input_text[0..first_len])
+        ranges.add_replacement(input, 0u64, first_len, first_conv.len())
+    }
+    for i in 0..(raw_ranges.len() + 1u64) {
+        let end = if i < raw_ranges.len() { raw_ranges[i] } else { input_text.len() }
+        if end > pos {
+            let conv_len = if to_upper {
+                std.text.upper(input_text[pos..end]).len()
+            } else {
+                std.text.lower(input_text[pos..end]).len()
+            }
+            ranges.add_replacement(input, pos, end - pos, conv_len)
+            pos = end
+        }
+    }
+    ranges.to_value(move value)
+}
+
+priv fn fast_upper_str(s: str) -> str from {} {
+    let raw: [u8] = s
+    let has_lower = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 128u8 {
+            return std.text.upper(s)
+        }
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+        }
+    }
+    if !has_lower {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
 }
 
 priv fn fast_lower_str(s: str) -> str from {} {
@@ -590,57 +967,11 @@ priv fn fast_lower_str(s: str) -> str from {} {
     out.to_str() ?? s.clone()
 }
 
-priv fn fast_lower_owned(move s: str) -> str {
-    let raw: [u8] = s
-    let has_upper = false
-    for i in 0..raw.len() {
-        let b = raw[i]
-        if b >= 128u8 {
-            return std.text.lower(s)
-        }
-        if b >= 'A' && b <= 'Z' {
-            has_upper = true
-        }
-    }
-    if !has_upper {
-        return move s
-    }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = raw[i]
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? move s
-}
-
-priv fn fast_upper_owned(move s: str) -> str {
-    let raw: [u8] = s
-    let has_lower = false
-    for i in 0..raw.len() {
-        let b = raw[i]
-        if b >= 128u8 {
-            return std.text.upper(s)
-        }
-        if b >= 'a' && b <= 'z' {
-            has_lower = true
-        }
-    }
-    if !has_lower {
-        return move s
-    }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0..raw.len() {
-        let b = raw[i]
-        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? move s
-}
-
 // ============================================================
 // Math helpers
 // ============================================================
 
-priv fn f64_to_int_val(f: f64) -> Value fails { Error } {
+priv fn f64_to_int_val(f: f64, budget: Budget) -> Value fails { Error } {
     if std.f64.is_nan(f) {
         fail render_err(.InvalidOperation, "The result is not a number.")
     }
@@ -650,7 +981,7 @@ priv fn f64_to_int_val(f: f64) -> Value fails { Error } {
     if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
         .Int(f.to_i64())
     } else {
-        num_to_value(.BigInt(f64_int_to_bigint(f)))
+        num_to_value_checked(.BigInt(f64_int_to_bigint(f)), budget)?
     }
 }
 
@@ -679,7 +1010,7 @@ priv fn clean_decimal_f64(x: f64) -> f64 {
     round_half_away_f64(scaled) / factor
 }
 
-priv fn num_add(a: Num, b: Num) -> Value fails { Error } {
+priv fn num_add(a: Num, b: Num, budget: Budget) -> Value fails { Error } {
     if num_is_float(a) || num_is_float(b) {
         let r = check_float_not_nan(num_to_f64(a) + num_to_f64(b))?
         return .Float(clean_decimal_f64(r))
@@ -692,13 +1023,13 @@ priv fn num_add(a: Num, b: Num) -> Value fails { Error } {
             }
             let bx = std.bigint.BigInt.from_i64(x)
             let by = std.bigint.BigInt.from_i64(y)
-            num_to_value(.BigInt(bx.add(by)))
+            num_to_value_checked(.BigInt(bx.add(by)), budget)?
         }
-        (la, lb) => num_to_value(.BigInt(num_to_bigint(la).add(num_to_bigint(lb))))
+        (la, lb) => num_to_value_checked(.BigInt(num_to_bigint(la).add(num_to_bigint(lb))), budget)?
     }
 }
 
-priv fn num_sub(a: Num, b: Num) -> Value fails { Error } {
+priv fn num_sub(a: Num, b: Num, budget: Budget) -> Value fails { Error } {
     if num_is_float(a) || num_is_float(b) {
         let r = check_float_not_nan(num_to_f64(a) - num_to_f64(b))?
         return .Float(clean_decimal_f64(r))
@@ -711,13 +1042,13 @@ priv fn num_sub(a: Num, b: Num) -> Value fails { Error } {
             }
             let bx = std.bigint.BigInt.from_i64(x)
             let by = std.bigint.BigInt.from_i64(y)
-            num_to_value(.BigInt(bx.sub(by)))
+            num_to_value_checked(.BigInt(bx.sub(by)), budget)?
         }
-        (la, lb) => num_to_value(.BigInt(num_to_bigint(la).sub(num_to_bigint(lb))))
+        (la, lb) => num_to_value_checked(.BigInt(num_to_bigint(la).sub(num_to_bigint(lb))), budget)?
     }
 }
 
-priv fn num_mul(a: Num, b: Num) -> Value fails { Error } {
+priv fn num_mul(a: Num, b: Num, budget: Budget) -> Value fails { Error } {
     if num_is_float(a) || num_is_float(b) {
         let r = check_float_not_nan(num_to_f64(a) * num_to_f64(b))?
         return .Float(clean_decimal_f64(r))
@@ -730,13 +1061,30 @@ priv fn num_mul(a: Num, b: Num) -> Value fails { Error } {
             }
             let bx = std.bigint.BigInt.from_i64(x)
             let by = std.bigint.BigInt.from_i64(y)
-            num_to_value(.BigInt(bx.mul(by)))
+            num_to_value_checked(.BigInt(bx.mul(by)), budget)?
         }
-        (la, lb) => num_to_value(.BigInt(num_to_bigint(la).mul(num_to_bigint(lb))))
+        (la, lb) => {
+            let ba = num_to_bigint(la)
+            let bb = num_to_bigint(lb)
+            // Check estimated product digit count BEFORE multiplying huge BigInts (GHSA-pj8w-94wg-g4hv).
+            if budget.max_output_size > 0u64 && !ba.is_zero() && !bb.is_zero() {
+                let est_bits = ba.bit_len() + bb.bit_len() - 1u64
+                let min_digits: u64 = if est_bits <= 1u64 {
+                    1u64
+                } else {
+                    ((est_bits - 1u64) * 301029995u64) / 1000000000u64 + 1u64
+                }
+                let sign_extra: u64 = if ba.is_neg() != bb.is_neg() { 1u64 } else { 0u64 }
+                if min_digits + sign_extra > budget.max_output_size {
+                    fail render_err(.ResourceLimit, "The maximum template output size (${budget.max_output_size}) was exceeded")
+                }
+            }
+            num_to_value_checked(.BigInt(ba.mul(bb)), budget)?
+        }
     }
 }
 
-priv fn num_div(a: Num, b: Num) -> Value fails { Error } {
+priv fn num_div(a: Num, b: Num, budget: Budget) -> Value fails { Error } {
     if num_is_zero(b) {
         fail render_err(.DivideByZero, "divided by 0")
     }
@@ -748,7 +1096,7 @@ priv fn num_div(a: Num, b: Num) -> Value fails { Error } {
         (.Int(x), .Int(y)) => {
             if x == -9223372036854775807i64 - 1i64 && y == -1i64 {
                 let bx = std.bigint.BigInt.from_i64(x)
-                return .BigInt(bx.neg())
+                return num_to_value_checked(.BigInt(bx.neg()), budget)?
             }
             .Int(floor_div_i64(x, y))
         }
@@ -763,12 +1111,12 @@ priv fn num_div(a: Num, b: Num) -> Value fails { Error } {
             } else {
                 move q
             }
-            num_to_value(.BigInt(move res))
+            num_to_value_checked(.BigInt(move res), budget)?
         }
     }
 }
 
-priv fn num_mod(a: Num, b: Num) -> Value fails { Error } {
+priv fn num_mod(a: Num, b: Num, budget: Budget) -> Value fails { Error } {
     if num_is_zero(b) {
         fail render_err(.DivideByZero, "divided by 0")
     }
@@ -801,7 +1149,7 @@ priv fn num_mod(a: Num, b: Num) -> Value fails { Error } {
             } else {
                 move r
             }
-            num_to_value(.BigInt(move res))
+            num_to_value_checked(.BigInt(move res), budget)?
         }
     }
 }
@@ -814,7 +1162,7 @@ priv fn round_half_away_f64(x: f64) -> f64 {
     }
 }
 
-priv fn filter_round(input: Value, args: [FilterArgValue]) -> Value fails { Error } {
+priv fn filter_round(input: Value, args: [FilterArgValue], budget: Budget) -> Value fails { Error } {
     let num = value_to_num(input)
     let digits: i64 = if args.is_empty() {
         0i64
@@ -834,8 +1182,8 @@ priv fn filter_round(input: Value, args: [FilterArgValue]) -> Value fails { Erro
     if digits == 0i64 {
         match num {
             .Int(v) => .Int(v)
-            .BigInt(bi) => num_to_value(.BigInt(move bi))
-            .Float(f) => f64_to_int_val(round_half_away_f64(f))?
+            .BigInt(bi) => num_to_value_checked(.BigInt(move bi), budget)?
+            .Float(f) => f64_to_int_val(round_half_away_f64(f), budget)?
         }
     } else if digits < 0i64 {
         let exp: u64 = if digits <= -1000000i64 { 1000000u64 } else { (-digits).to_u64() }
@@ -853,6 +1201,10 @@ priv fn filter_round(input: Value, args: [FilterArgValue]) -> Value fails { Erro
             }
         }
         let abs_bi = bi.abs()
+        let max_digits: u64 = (abs_bi.bit_len() * 301030000u64) / 1000000000u64 + 2u64
+        if exp > max_digits {
+            return .Int(0i64)
+        }
         let abs_str = abs_bi.to_str()
         if exp > abs_str.len() {
             return .Int(0i64)
@@ -867,12 +1219,12 @@ priv fn filter_round(input: Value, args: [FilterArgValue]) -> Value fails { Erro
         }
         let mag = q2.mul(factor)
         let signed = if bi.is_neg() { mag.neg() } else { move mag }
-        num_to_value(.BigInt(move signed))
+        num_to_value_checked(.BigInt(move signed), budget)?
     } else {
         // Like Ruby/Liquid: rounding an integer with positive digits keeps it an integer (`0 | round: 2 == 0`)
         match num {
             .Int(v) => return .Int(v)
-            .BigInt(bi) => return num_to_value(.BigInt(move bi))
+            .BigInt(bi) => return num_to_value_checked(.BigInt(move bi), budget)?
             .Float(f) => {
                 if digits > 15i64 {
                     return .Float(f)
@@ -931,7 +1283,7 @@ priv fn flatten_array_rec(xs: Vec<Value>, mut out: Vec<Value>, mut budget: Budge
 
 priv fn is_indexable_item(item: Value) -> bool {
     match item {
-        .Object(_) | .Str(_) | .RawStr(_) | .BinaryStr { .. } | .Int(_) | .BigInt(_) | .Array(_) => true
+        .Object(_) | .Str(_) | .RawStr(_) | .MixedStr { .. } | .BinaryStr { .. } | .Int(_) | .BigInt(_) | .Array(_) => true
         _ => false
     }
 }
@@ -947,7 +1299,7 @@ priv fn get_item_property(item: Value, property: Value, case_insensitive: bool) 
             item.obj_get(key, case_insensitive) ?? .Nil
         }
         .Str(s) | .RawStr(s) => get_str_property(s, property)?
-        .BinaryStr { text, .. } => get_str_property(text, property)?
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => get_str_property(text, property)?
         .Int(n) => get_int_bit_property(n, property)?
         .BigInt(bi) => get_bigint_bit_property(bi, property)?
         .Array(xs) => {
@@ -1037,7 +1389,7 @@ priv fn get_bigint_bit_property(bi: std.bigint.BigInt, property: Value) -> Value
 priv fn get_range_property(item: Value, start: i64, end: i64) -> Value {
     match item {
         .Str(s) | .RawStr(s) => get_str_range_slice(s, start, end)
-        .BinaryStr { text, .. } => get_str_range_slice(text, start, end)
+        .MixedStr { text, .. } | .BinaryStr { text, .. } => get_str_range_slice(text, start, end)
         _ => .Nil
     }
 }
@@ -1061,7 +1413,7 @@ priv fn get_str_range_slice(s: str, start_in: i64, end_in: i64) -> Value {
 }
 
 priv fn filter_join(input: Value, args: [FilterArgValue], mut budget: Budget) -> Value fails { Error } {
-    let sep = if args.is_empty() { " " } else { arg_at(args, 0).to_liquid_str() }
+    let sep = if args.is_empty() { " " } else { value_to_liquid_str_checked(arg_at(args, 0), budget)? }
     match input {
         .Nil | .Undefined | .Empty | .Blank => .Str("")
         .Array(_) | .Range { .. } => {
@@ -1069,16 +1421,19 @@ priv fn filter_join(input: Value, args: [FilterArgValue], mut budget: Budget) ->
             let out = std.text.Builder.new()
             for i in 0..items.len() {
                 if i > 0 {
+                    budget.check_output(out.len() + sep.len())?
                     out.push_str(sep)
                 }
                 if !items[i].is_strict_nil() {
-                    out.push_str(items[i].to_liquid_str())
+                    let s = value_to_liquid_str_checked(items[i], budget)?
+                    budget.check_output(out.len() + s.len())?
+                    out.push_str(s)
                 }
                 budget.check_output(out.len())?
             }
             .Str(out.finish())
         }
-        other => .Str(other.to_liquid_str())
+        other => .Str(value_to_liquid_str_checked(other, budget)?)
     }
 }
 
@@ -1269,7 +1624,7 @@ priv fn filter_sort(input: Value, args: [FilterArgValue], case_sensitive: bool, 
                     .Array(_) | .Range { .. } => has_arr = true
                     .Object(_) => has_obj = true
                     .Int(_) | .BigInt(_) | .Float(_) => has_num = true
-                    .Str(_) | .RawStr(_) | .BinaryStr { .. } => has_str = true
+                    .Str(_) | .RawStr(_) | .MixedStr { .. } | .BinaryStr { .. } => has_str = true
                     _ => {}
                 }
             }
@@ -1350,7 +1705,7 @@ priv fn filter_sum(input: Value, args: [FilterArgValue], ci: bool, mut budget: B
             continue
         }
         let n = value_to_num(v)
-        acc = num_add(value_to_num(acc), n)?
+        acc = num_add(value_to_num(acc), n, budget)?
     }
     move acc
 }
@@ -1392,9 +1747,9 @@ priv fn filter_slice(input: Value, args: [FilterArgValue], mut budget: Budget) -
         }
         _ => {
             // Like Liquid, Range and non-array inputs use their string representation (`1..5`)
-            let s = input.to_liquid_str()
+            let s = value_to_liquid_str_checked(input, budget)?
             if length <= 0i64 {
-                return .Str("")
+                return create_str_val("", input)
             }
             let cp_len = utf8_codepoint_len(s).to_i64()
             let start = if offset < 0i64 {
@@ -1403,13 +1758,13 @@ priv fn filter_slice(input: Value, args: [FilterArgValue], mut budget: Budget) -
                 offset
             }
             if start < 0i64 || start >= cp_len {
-                return .Str("")
+                return create_str_val("", input)
             }
             let avail = cp_len - start
             let take = if length >= avail { avail } else { length }
             let b0 = utf8_cp_byte_offset(s, start.to_u64())
             let b1 = utf8_cp_byte_offset(s, (start + take).to_u64())
-            .Str(s[b0..b1].clone())
+            create_substring_val(s[b0..b1].clone(), input, b0)
         }
     }
 }
@@ -1423,6 +1778,13 @@ priv fn value_to_strict_int(v: Value, ctx_name: str) -> i64 fails { Error } {
                 n
             } else {
                 fail render_err(.InvalidArguments, "$ctx_name: invalid integer '$s'")
+            }
+        }
+        .MixedStr { text, .. } => {
+            if parse_strict_int(text) is .Some(n) {
+                n
+            } else {
+                fail render_err(.InvalidArguments, "$ctx_name: invalid integer '$text'")
             }
         }
         .Nil | .Undefined => fail render_err(.InvalidArguments, "$ctx_name: invalid integer (nil)")
@@ -1471,45 +1833,55 @@ priv fn trim_liquid_ws_bounds(s: str, left: bool, right: bool) -> (u64, u64) {
     (start, end)
 }
 
-priv fn trim_liquid_ws_owned(move s: str, left: bool, right: bool) -> str {
-    let (start, end) = trim_liquid_ws_bounds(s, left, right)
-    if start == 0u64 && end == s.len() {
-        move s
-    } else {
-        s[start..end].clone()
-    }
-}
-
-priv fn squish_str(s: str) -> str {
+priv fn squish_val(s: str, input: Value) -> Value {
+    let mixed = is_mixed_val(input)
+    let ranges = RawRangesBuilder.new()
     let out = std.text.Builder.new()
     out.reserve(s.len())
     let n = s.len()
     let i: u64 = 0
     let in_ws = false
     let emitted = false
+    let ws_start: u64 = 0u64
+    let ws_end: u64 = 0u64
     while i < n {
         let dec = std.text.decode_char(s, i)
         let w = if dec.len == 0u64 { 1u64 } else { dec.len }
         if is_liquid_ws_scalar(dec.c) {
             if emitted {
+                if !in_ws {
+                    ws_start = i
+                }
                 in_ws = true
+                ws_end = i + w
             }
         } else {
             if in_ws {
                 out.push_byte(' ')
+                if mixed {
+                    ranges.add_replacement(input, ws_start, ws_end - ws_start, 1u64)
+                }
                 in_ws = false
             }
             out.push_str_range(s, i, w)
+            if mixed {
+                ranges.add_from(input, i, w)
+            }
             emitted = true
         }
         i = i + w
     }
-    out.finish()
+    let res = out.finish()
+    if mixed {
+        ranges.to_value(move res)
+    } else {
+        create_str_val(move res, input)
+    }
 }
 
 priv fn filter_split(move input: Value, sep_val: Value, mut budget: Budget) -> Value fails { Error } {
-    let s = value_into_liquid_str(move input)
-    let sep = sep_val.to_liquid_str()
+    let s = value_into_liquid_str_checked(move input, budget)?
+    let sep = value_to_liquid_str_checked(sep_val, budget)?
     if s.is_empty() {
         return .Array([])
     }
@@ -1545,21 +1917,56 @@ priv fn filter_split(move input: Value, sep_val: Value, mut budget: Budget) -> V
         }
         return .Array(move out)
     }
-    let parts = s.split(sep)
-    // Like Ruby's `String#split(sep)`, strip trailing empty segments!
-    let end = parts.len()
-    while end > 0 && parts[end - 1].is_empty() {
-        end = end - 1
-    }
-    budget.check_collection(end)?
-    let out: Vec<Value> = Vec.with_capacity(end)
-    for i in 0..end {
-        out.push(.Str(parts[i].clone()))
+    // Incremental scan with trailing-empty stripping so max_collection_size is enforced BEFORE allocating huge arrays.
+    let out: Vec<Value> = []
+    let pos: u64 = 0u64
+    let trailing_empties: u64 = 0u64
+    while pos <= s.len() {
+        if (try { s.find_from(sep, pos)? }) is .Ok(found) {
+            let seg_len = found - pos
+            if seg_len == 0u64 {
+                trailing_empties = trailing_empties + 1u64
+            } else {
+                if trailing_empties > 0u64 {
+                    budget.check_collection(out.len() + trailing_empties + 1u64)?
+                    for _ in 0..trailing_empties {
+                        out.push(.Str(""))
+                    }
+                    trailing_empties = 0u64
+                } else {
+                    budget.check_collection(out.len() + 1u64)?
+                }
+                out.push(.Str(s[pos..found].clone()))
+            }
+            pos = found + sep.len()
+        } else {
+            let seg_len = s.len() - pos
+            if seg_len > 0u64 {
+                if trailing_empties > 0u64 {
+                    budget.check_collection(out.len() + trailing_empties + 1u64)?
+                    for _ in 0..trailing_empties {
+                        out.push(.Str(""))
+                    }
+                } else {
+                    budget.check_collection(out.len() + 1u64)?
+                }
+                out.push(.Str(s[pos..s.len()].clone()))
+            }
+            break
+        }
     }
     .Array(move out)
 }
 
-priv fn replace_all_liquid(s: str, from: str, to: str, mut budget: Budget) -> str fails { Error } {
+priv fn replace_all_liquid_val(
+    input: Value,
+    s: str,
+    from: str,
+    to_arg: Value,
+    to: str,
+    mut budget: Budget,
+) -> Value fails { Error } {
+    let mixed = has_mixed_encoding(input, to_arg, to.len())
     if from.is_empty() {
         // Ruby `gsub("", to)` inserts `to` before each code point and at the end
         let cp_count = utf8_codepoint_len(s)
@@ -1572,102 +1979,127 @@ priv fn replace_all_liquid(s: str, from: str, to: str, mut budget: Budget) -> st
             budget.check_output(s.len() + insertions * to.len())?
         }
         let out = std.text.Builder.new()
+        let ranges = RawRangesBuilder.new()
         let i: u64 = 0
         out.push_str(to)
+        if mixed {
+            ranges.add_from(to_arg, 0u64, to.len())
+        }
         while i < s.len() {
             let dec = std.text.decode_char(s, i)
             let w = if dec.len == 0u64 { 1u64 } else { dec.len }
             out.push_str_range(s, i, w)
             out.push_str(to)
+            if mixed {
+                ranges.add_from(input, i, w)
+                ranges.add_from(to_arg, 0u64, to.len())
+            }
             budget.check_output(out.len())?
             i = i + w
         }
-        return out.finish()
+        let res = out.finish()
+        return if mixed { ranges.to_value(move res) } else { create_str_val(move res, input) }
     }
     let out = std.text.Builder.new()
+    let ranges = RawRangesBuilder.new()
     let pos: u64 = 0
+    let any_match = false
     while pos < s.len() {
         if (try { s.find_from(from, pos)? }) is .Ok(found) {
+            any_match = true
             budget.check_output(out.len() + (found - pos) + to.len())?
             out.push_str_range(s, pos, found - pos)
             out.push_str(to)
+            if mixed {
+                ranges.add_from(input, pos, found - pos)
+                ranges.add_from(to_arg, 0u64, to.len())
+            }
             pos = found + from.len()
         } else {
+            if !any_match {
+                return unchanged_str_val(input.clone(), budget)?
+            }
             budget.check_output(out.len() + (s.len() - pos))?
             out.push_str_range(s, pos, s.len() - pos)
+            if mixed {
+                ranges.add_from(input, pos, s.len() - pos)
+            }
             break
         }
     }
-    out.finish()
-}
-
-priv fn replace_first_plain(s: str, from: str, to: str) -> str {
-    if from.is_empty() {
-        return "$to$s"
+    if !any_match {
+        return unchanged_str_val(input.clone(), budget)?
     }
-    if (try { s.find(from)? }) is .Ok(idx) {
-        let before = s[0..idx]
-        let after = s[idx + from.len()..s.len()]
-        "$before$to$after"
+    let res = out.finish()
+    if mixed {
+        ranges.to_value(move res)
     } else {
-        s.clone()
+        create_str_val(move res, input)
     }
 }
 
-priv fn replace_last_plain(s: str, from: str, to: str) -> str {
-    if from.is_empty() {
-        return "$s$to"
-    }
-    if (try { s.rfind(from)? }) is .Ok(idx) {
-        let before = s[0..idx]
-        let after = s[idx + from.len()..s.len()]
-        "$before$to$after"
-    } else {
-        s.clone()
-    }
-}
-
-priv fn filter_truncate(move input: Value, args: [FilterArgValue]) -> Value fails { Error } {
-    let (s, is_raw) = value_into_str_and_raw(move input)
+priv fn filter_truncate(move input: Value, args: [FilterArgValue], budget: Budget) -> Value fails { Error } {
+    let s = value_to_liquid_str_checked(input, budget)?
     let max_len: i64 = if args.is_empty() {
         50i64
     } else {
         value_to_strict_int(args[0].value, "truncate")?
     }
-    let ell = if args.len() > 1 { args[1].value.to_liquid_str() } else { "..." }
+    // Default "..." is a constant literal (raw when input is raw); an explicit 2nd argument keeps its own raw/encoded state.
+    let ell_arg: Value = if args.len() > 1 { args[1].value.clone() } else { .RawStr("...") }
+    let ell = if args.len() > 1 {
+        if ell_arg.is_strict_nil() { "" } else { value_to_liquid_str_checked(ell_arg, budget)? }
+    } else {
+        "..."
+    }
     let s_cps = utf8_codepoint_len(s).to_i64()
     if s_cps <= max_len {
-        return wrap_raw_flag(is_raw, move s)
+        return unchanged_str_val(move input, budget)?
     }
     let ell_cps = utf8_codepoint_len(ell).to_i64()
     let keep: u64 = if max_len <= ell_cps { 0u64 } else { (max_len - ell_cps).to_u64() }
     let byte_cut = utf8_cp_byte_offset(s, keep)
+    budget.check_output(byte_cut + ell.len())?
     let head = s[0..byte_cut]
-    wrap_raw_flag(is_raw, "$head$ell")
+    let slen = s.len()
+    let ell_len = ell.len()
+    create_replaced_once_val("$head$ell", input, slen, byte_cut, slen - byte_cut, ell_arg, ell_len)
 }
 
-priv fn filter_truncatewords(move input: Value, args: [FilterArgValue]) -> Value fails { Error } {
-    let (s, is_raw) = value_into_str_and_raw(move input)
+priv fn filter_truncatewords(move input: Value, args: [FilterArgValue], mut budget: Budget) -> Value fails { Error } {
+    let s = value_to_liquid_str_checked(input, budget)?
     let max_w: i64 = if args.is_empty() {
         15i64
     } else {
         value_to_strict_int(args[0].value, "truncatewords")?
     }
     let eff_w: u64 = if max_w <= 1i64 { 1u64 } else { max_w.to_u64() }
-    let ell = if args.len() > 1 { args[1].value.to_liquid_str() } else { "..." }
+    let ell_arg: Value = if args.len() > 1 { args[1].value.clone() } else { .RawStr("...") }
+    let ell = if args.len() > 1 {
+        if ell_arg.is_strict_nil() { "" } else { value_to_liquid_str_checked(ell_arg, budget)? }
+    } else {
+        "..."
+    }
 
     // Match Ruby's `input.split(" ", words + 1)`: scan up to `eff_w` words;
     // if anything (including trailing whitespace) remains after the `eff_w`-th word, truncate!
-    let words: Vec<str> = []
+    let mixed = has_mixed_encoding(input, ell_arg, ell.len())
+    let word_starts: Vec<u64> = []
+    let word_ends: Vec<u64> = []
+    let prev_ws_starts: Vec<u64> = []
+    let prev_ws_lens: Vec<u64> = []
+    let result_len: u64 = 0u64
     let i: u64 = 0
     let n = s.len()
     let truncated = false
     while i < n {
+        let ws_start = i
         while i < n {
             let dec = std.text.decode_char(s, i)
             if dec.len == 0u64 || !is_liquid_ws_scalar(dec.c) { break }
             i = i + dec.len
         }
+        let ws_len = i - ws_start
         if i >= n { break }
         let start = i
         while i < n {
@@ -1675,8 +2107,15 @@ priv fn filter_truncatewords(move input: Value, args: [FilterArgValue]) -> Value
             if dec.len == 0u64 || is_liquid_ws_scalar(dec.c) { break }
             i = i + dec.len
         }
-        words.push(s[start..i].clone())
-        if words.len() == eff_w {
+        let wlen = i - start
+        budget.check_collection(word_starts.len() + 1u64)?
+        result_len = result_len + wlen + (if !word_starts.is_empty() { 1u64 } else { 0u64 })
+        budget.check_output(result_len)?
+        word_starts.push(start)
+        word_ends.push(i)
+        prev_ws_starts.push(ws_start)
+        prev_ws_lens.push(ws_len)
+        if word_starts.len() == eff_w {
             if i < n {
                 truncated = true
             }
@@ -1685,15 +2124,32 @@ priv fn filter_truncatewords(move input: Value, args: [FilterArgValue]) -> Value
     }
 
     if !truncated {
-        return wrap_raw_flag(is_raw, move s)
+        return unchanged_str_val(move input, budget)?
     }
+    budget.check_output(result_len + ell.len())?
     let out = std.text.Builder.new()
+    out.reserve(result_len + ell.len())
+    let ranges = RawRangesBuilder.new()
     for k in 0..eff_w {
-        if k > 0 { out.push_byte(' ') }
-        out.push_str(words[k])
+        if k > 0 {
+            out.push_byte(' ')
+            if mixed {
+                ranges.add_replacement(input, prev_ws_starts[k], prev_ws_lens[k], 1u64)
+            }
+        }
+        let ws = word_starts[k]
+        let we = word_ends[k]
+        out.push_str_range(s, ws, we - ws)
+        if mixed {
+            ranges.add_from(input, ws, we - ws)
+        }
     }
     out.push_str(ell)
-    wrap_raw_flag(is_raw, out.finish())
+    if mixed {
+        ranges.add_from(ell_arg, 0u64, ell.len())
+        return ranges.to_value(out.finish())
+    }
+    create_str_val(out.finish(), input)
 }
 
 priv fn strip_html_liquid(html: str) -> str {
@@ -1882,7 +2338,7 @@ priv fn filter_base64_encode(input: Value, alphabet: std.enc.Base64, mut budget:
     let raw_bytes: Vec<u8> = match input {
         .BinaryStr { raw_bytes, .. } => raw_bytes.clone()
         _ => {
-            let s = input.to_liquid_str()
+            let s = value_to_liquid_str_checked(input, budget)?
             if s.is_empty() {
                 return .Str("")
             }
@@ -1897,18 +2353,16 @@ priv fn filter_base64_encode(input: Value, alphabet: std.enc.Base64, mut budget:
     .Str(std.enc.base64_str(raw_bytes, alphabet))
 }
 
-priv fn filter_base64_decode(input: Value, url_safe: bool) -> Value fails { Error } {
+priv fn filter_base64_decode(input: Value, url_safe: bool, budget: Budget) -> Value fails { Error } {
     if url_safe && !(input.is_string() || input.is_strict_nil()) {
         fail render_err(.BadBase64, "base64_url_safe_decode expects a string")
     }
-    let s = input.to_liquid_str()
+    let s = value_to_liquid_str_checked(input, budget)?
     if s.is_empty() {
         return .Str("")
     }
     let raw: [u8] = s
     if url_safe {
-        // Url-safe decode: normalize '-' -> '+', '_' -> '/', accept optional padding; invalid -> empty string (Fluid) or error?
-        // Wait: check Golden Liquid for invalid base64_url_safe_decode vs base64_decode!
         let r = try { std.enc.base64_decode_vec_with(raw, std.enc.Base64.Url, std.enc.Base64Mode.Lenient)? }
         match move r {
             .Ok(decoded) => bytes_to_decoded_value(move decoded)
@@ -1932,63 +2386,163 @@ priv fn bytes_to_decoded_value(move decoded: Vec<u8>) -> Value {
     }
 }
 
-priv fn handleize_str(s: str) -> str {
-    let out = std.text.Builder.new()
-    out.reserve(s.len())
-    let prev_dash = true
-    for ch in s.chars() {
-        if ch < 128u32 {
-            let b = ch.to_u8()
-            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-                out.push_byte(b)
-                prev_dash = false
-            } else if b >= 'A' && b <= 'Z' {
-                out.push_byte(b + 32u8)
-                prev_dash = false
-            } else if b == '\'' || b == '"' {
-                // apostrophes/quotes dropped
-            } else {
-                if !prev_dash && !out.is_empty() {
-                    out.push_byte('-')
-                    prev_dash = true
-                }
-            }
-        } else {
-            if !prev_dash && !out.is_empty() {
-                out.push_byte('-')
-                prev_dash = true
-            }
-        }
-    }
-    let res = out.finish()
-    if res.ends_with("-") {
-        res[0..res.len() - 1].clone()
-    } else {
-        move res
+/// Latin transliteration table matching Shopify / Fluid 3.0.2 `ShopifyHandle` (#1346).
+priv fn handleize_transliterate(cp: u32) -> str {
+    match cp {
+        0xE0u32 | 0xE1u32 | 0xE2u32 | 0xE3u32 | 0xE4u32 | 0xE5u32 | 0x101u32 | 0x103u32 | 0x105u32 => "a"
+        0xE6u32 => "ae"
+        0xE7u32 | 0x107u32 | 0x109u32 | 0x10Bu32 | 0x10Du32 => "c"
+        0xF0u32 | 0x10Fu32 | 0x111u32 => "d"
+        0xE8u32 | 0xE9u32 | 0xEAu32 | 0xEBu32 | 0x113u32 | 0x115u32 | 0x117u32 | 0x119u32 | 0x11Bu32 => "e"
+        0x11Du32 | 0x11Fu32 | 0x121u32 | 0x123u32 => "g"
+        0x125u32 | 0x127u32 => "h"
+        0xECu32 | 0xEDu32 | 0xEEu32 | 0xEFu32 | 0x129u32 | 0x12Bu32 | 0x12Du32 | 0x12Fu32 | 0x131u32 => "i"
+        0x133u32 => "ij"
+        0x135u32 => "j"
+        0x137u32 | 0x138u32 => "k"
+        0x13Au32 | 0x13Cu32 | 0x13Eu32 | 0x140u32 | 0x142u32 => "l"
+        0xF1u32 | 0x144u32 | 0x146u32 | 0x148u32 | 0x149u32 => "n"
+        0x14Bu32 => "ng"
+        0xF2u32 | 0xF3u32 | 0xF4u32 | 0xF5u32 | 0xF6u32 | 0xF8u32 | 0x14Du32 | 0x14Fu32 | 0x151u32 => "o"
+        0x153u32 => "oe"
+        0x155u32 | 0x157u32 | 0x159u32 => "r"
+        0x15Bu32 | 0x15Du32 | 0x15Fu32 | 0x161u32 => "s"
+        0xDFu32 => "ss"
+        0x163u32 | 0x165u32 | 0x167u32 => "t"
+        0xFEu32 => "th"
+        0xF9u32 | 0xFAu32 | 0xFBu32 | 0xFCu32 | 0x169u32 | 0x16Bu32 | 0x16Du32 | 0x16Fu32 | 0x171u32 | 0x173u32 => "u"
+        0x175u32 => "w"
+        0xFDu32 | 0xFFu32 | 0x177u32 => "y"
+        0x17Au32 | 0x17Cu32 | 0x17Eu32 => "z"
+        _ => ""
     }
 }
 
-priv fn filter_date(move input: Value, args: [FilterArgValue], tz: TimeZone, now_sec: i64) -> Value {
+priv fn handleize_is_non_ascii_kept(cp: u32) -> bool {
+    // Latin Extended, Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari, CJK, Hangul, Hiragana/Katakana, etc.
+    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0x02FFu32) {
+        return true
+    }
+    if (cp >= 0x0370u32 && cp <= 0x1FFFu32) || (cp >= 0x3040u32 && cp <= 0x31FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x9FFFu32) || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32) || (cp >= 0xFF10u32 && cp <= 0xFF19u32)
+        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32) || (cp >= 0xFF41u32 && cp <= 0xFF5Au32)
+        || (cp >= 0xFF66u32 && cp <= 0xFFDCu32) || cp == 0xFF3Fu32 {
+        return true
+    }
+    // Zero-width joiners, copyright/registered/trademark, emojis & Shopify OtherKeptRanges
+    if cp == 0xA9u32 || cp == 0xAEu32 || cp == 0x200Cu32 || cp == 0x200Du32
+        || cp == 0x203Cu32 || cp == 0x2049u32 || cp == 0x2122u32 || cp == 0x2139u32
+        || (cp >= 0x2194u32 && cp <= 0x2199u32) || (cp >= 0x21A9u32 && cp <= 0x21AAu32)
+        || (cp >= 0x231Au32 && cp <= 0x231Bu32) || cp == 0x2328u32 || cp == 0x23CFu32
+        || (cp >= 0x23E9u32 && cp <= 0x23F3u32) || (cp >= 0x23F8u32 && cp <= 0x23FAu32)
+        || (cp >= 0x24B6u32 && cp <= 0x24E9u32) || (cp >= 0x25AAu32 && cp <= 0x25ABu32)
+        || cp == 0x25B6u32 || cp == 0x25C0u32 || (cp >= 0x25FBu32 && cp <= 0x25FEu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32) || (cp >= 0x2934u32 && cp <= 0x2935u32)
+        || (cp >= 0x2B05u32 && cp <= 0x2B07u32) || (cp >= 0x2B1Bu32 && cp <= 0x2B1Cu32)
+        || cp == 0x2B50u32 || cp == 0x2B55u32 || cp == 0x3030u32 || cp == 0x303Du32
+        || cp == 0x3297u32 || cp == 0x3299u32
+        || (cp >= 0x1F004u32 && cp <= 0x1F9FFu32) {
+        return true
+    }
+    false
+}
+
+/// Shopify / Fluid 3.0.2 `handle` / `handleize` implementation (#1346).
+priv fn handleize_str(s: str) -> str {
+    let raw_in: [u8] = s
+    let has_non_ascii = false
+    for i in 0..raw_in.len() {
+        if raw_in[i] >= 128u8 {
+            has_non_ascii = true
+            break
+        }
+    }
+    let src = if has_non_ascii { std.text.lower(s) } else { s.clone() }
+    let out = std.text.Builder.new()
+    out.reserve(src.len())
+    let separate = false
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dec = std.text.decode_char(src, i)
+        let w = if dec.len == 0u64 { 1u64 } else { dec.len }
+        let cp = dec.c
+        // Removed without separating words: "men's" -> "mens", "a (b)" -> "a-b"
+        if cp == 0x27u32 || cp == 0x22u32 || cp == 0x28u32 || cp == 0x29u32 || cp == 0x5Bu32 || cp == 0x5Du32 {
+            i = i + w
+            continue
+        }
+        // Combining diacritical marks (NFD accented letters like e + U+0301): drop after base letter
+        if cp >= 0x0300u32 && cp <= 0x036Fu32 {
+            i = i + w
+            continue
+        }
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+                if separate {
+                    out.push_byte('-')
+                    separate = false
+                }
+                out.push_byte(b)
+            } else if b >= 'A' && b <= 'Z' {
+                if separate {
+                    out.push_byte('-')
+                    separate = false
+                }
+                out.push_byte(b + 32u8)
+            } else {
+                if !out.is_empty() {
+                    separate = true
+                }
+            }
+        } else {
+            let tr = handleize_transliterate(cp)
+            if !tr.is_empty() {
+                if separate {
+                    out.push_byte('-')
+                    separate = false
+                }
+                out.push_str(tr)
+            } else if handleize_is_non_ascii_kept(cp) {
+                if separate {
+                    out.push_byte('-')
+                    separate = false
+                }
+                out.push_str_range(src, i, w)
+            } else {
+                if !out.is_empty() {
+                    separate = true
+                }
+            }
+        }
+        i = i + w
+    }
+    out.finish()
+}
+
+priv fn filter_date(move input: Value, args: [FilterArgValue], tz: TimeZone, now_sec: i64, budget: Budget) -> Value fails { Error } {
     if input.is_strict_nil() {
         return .Str("")
     }
     if args.is_empty() {
         return match move input {
             .Date(dt) => .Str(dt.format_default())
-            other => .Str(value_into_liquid_str(move other))
+            other => .Str(value_into_liquid_str_checked(move other, budget)?)
         }
     }
     if args[0].value.is_strict_nil() {
         return match move input {
             .Date(dt) => .Str(dt.format_default())
-            other => .Str(value_into_liquid_str(move other))
+            other => .Str(value_into_liquid_str_checked(move other, budget)?)
         }
     }
-    let fmt = args[0].value.to_liquid_str()
+    let fmt = value_to_liquid_str_checked(args[0].value, budget)?
     if fmt.is_empty() {
         return match move input {
             .Date(dt) => .Str(dt.format_default())
-            other => .Str(value_into_liquid_str(move other))
+            other => .Str(value_into_liquid_str_checked(move other, budget)?)
         }
     }
 
@@ -1997,12 +2551,13 @@ priv fn filter_date(move input: Value, args: [FilterArgValue], tz: TimeZone, now
         .Int(sec) => .Some(DateTime.from_unix_with_tz(sec, tz))
         .Float(f) => .Some(DateTime.from_unix_with_tz(f.trunc().to_i64(), tz))
         .Str(s) | .RawStr(s) => parse_liquid_date(s, tz, now_sec)
-        _ => parse_liquid_date(input.to_liquid_str(), tz, now_sec)
+        .MixedStr { text, .. } => parse_liquid_date(text, tz, now_sec)
+        _ => parse_liquid_date(value_to_liquid_str_checked(input, budget)?, tz, now_sec)
     }
 
     match dt_opt {
-        .Some(dt) => .Str(dt.format_strftime(fmt, tz))
-        .None => .Str(value_into_liquid_str(move input))
+        .Some(dt) => .Str(format_strftime_limited(dt, fmt, tz, budget.max_output_size)?)
+        .None => .Str(value_into_liquid_str_checked(move input, budget)?)
     }
 }
 
@@ -2011,6 +2566,7 @@ priv fn filter_time_zone(input: Value, tz_arg: Value, cur_tz: TimeZone, now_sec:
         .Date(dt) => .Some(dt.clone())
         .Int(sec) => .Some(DateTime.from_unix_with_tz(sec, cur_tz))
         .Str(s) | .RawStr(s) => parse_liquid_date(s, cur_tz, now_sec)
+        .MixedStr { text, .. } => parse_liquid_date(text, cur_tz, now_sec)
         _ => parse_liquid_date(input.to_liquid_str(), cur_tz, now_sec)
     }
     let .Some(dt) = dt_opt else {
@@ -2031,22 +2587,27 @@ priv fn emit_str_with_enc(s: str, is_raw: bool, enc: EncoderKind, mut out: std.t
 }
 
 /// Single-pass early-exit UTF-8 truncate straight into `out` (scans at most `max_len + 1` codepoints).
+/// Uses independent `is_raw` (for input) and `ell_is_raw` (for ellipsis) to prevent GHSA-9xw6-4w78-67jq XSS.
 priv fn emit_truncated(
     s: str,
     is_raw: bool,
     max_len: i64,
     ell: str,
+    ell_is_raw: bool,
     enc: EncoderKind,
     mut out: std.text.Builder,
-) needs { OutputEncoder } {
+    budget: Budget,
+) needs { OutputEncoder } fails { Error } {
     if max_len < 0i64 {
         if !ell.is_empty() {
-            emit_str_with_enc(ell, is_raw, enc, mut out)
+            budget_check_output(budget, out.len() + ell.len())?
+            emit_str_with_enc(ell, ell_is_raw, enc, mut out)
         }
         return
     }
     let max_u = max_len.to_u64()
     if s.len() <= max_u {
+        budget_check_output(budget, out.len() + s.len())?
         emit_str_with_enc(s, is_raw, enc, mut out)
         return
     }
@@ -2069,14 +2630,16 @@ priv fn emit_truncated(
         }
     }
     if !exceeded {
+        budget_check_output(budget, out.len() + s.len())?
         emit_str_with_enc(s, is_raw, enc, mut out)
         return
     }
+    budget_check_output(budget, out.len() + cut_byte + ell.len())?
     if cut_byte > 0u64 {
         emit_str_with_enc(s[0..cut_byte], is_raw, enc, mut out)
     }
     if !ell.is_empty() {
-        emit_str_with_enc(ell, is_raw, enc, mut out)
+        emit_str_with_enc(ell, ell_is_raw, enc, mut out)
     }
 }
 
@@ -2093,6 +2656,9 @@ priv fn try_emit_borrowed_filter(
     mut out: std.text.Builder,
     mut budget: Budget,
 ) -> bool needs { OutputEncoder } fails { Error } {
+    if v is .MixedStr { .. } {
+        return false
+    }
     let argc = args.len()
     match builtin {
         .Truncate => {
@@ -2107,14 +2673,17 @@ priv fn try_emit_borrowed_filter(
                     }
                     if argc > 1u64 {
                         match args[1].value {
-                            .Str(es) | .RawStr(es) => emit_truncated(s, is_raw, max_len, es, enc, mut out)
+                            .MixedStr { .. } => return false
+                            .Nil | .Undefined => emit_truncated(s, is_raw, max_len, "", false, enc, mut out, budget)?
+                            .Str(es) => emit_truncated(s, is_raw, max_len, es, false, enc, mut out, budget)?
+                            .RawStr(es) => emit_truncated(s, is_raw, max_len, es, is_raw, enc, mut out, budget)?
                             _ => {
-                                let es = args[1].value.to_liquid_str()
-                                emit_truncated(s, is_raw, max_len, es, enc, mut out)
+                                let es = value_to_liquid_str_checked(args[1].value, budget)?
+                                emit_truncated(s, is_raw, max_len, es, false, enc, mut out, budget)?
                             }
                         }
                     } else {
-                        emit_truncated(s, is_raw, max_len, "...", enc, mut out)
+                        emit_truncated(s, is_raw, max_len, "...", is_raw, enc, mut out, budget)?
                     }
                     true
                 }
@@ -2126,7 +2695,9 @@ priv fn try_emit_borrowed_filter(
             match v {
                 .Nil | .Undefined => true
                 .Str(s) | .RawStr(s) => {
+                    let before = out.len()
                     push_xml_encoded(mut out, s)
+                    budget_check_growth(budget, out.len() - before, s.len())?
                     true
                 }
                 _ => false
@@ -2136,6 +2707,7 @@ priv fn try_emit_borrowed_filter(
             if argc != 0u64 { return false }
             match v {
                 .Str(s) | .RawStr(s) => {
+                    budget_check_output(budget, out.len() + s.len())?
                     out.push_str(s)
                     true
                 }
@@ -2176,6 +2748,7 @@ priv fn try_emit_borrowed_filter(
                         return true
                     }
                     let lowered = if has_non_ascii { std.text.lower(s) } else { fast_lower_str(s) }
+                    budget_check_growth(budget, lowered.len(), s.len())?
                     emit_str_with_enc(lowered, is_raw, enc, mut out)
                     true
                 }
@@ -2200,6 +2773,7 @@ priv fn try_emit_borrowed_filter(
                         return true
                     }
                     let uppered = if has_non_ascii { std.text.upper(s) } else { ascii_upper_str(s) }
+                    budget_check_growth(budget, uppered.len(), s.len())?
                     emit_str_with_enc(uppered, is_raw, enc, mut out)
                     true
                 }
@@ -2212,8 +2786,16 @@ priv fn try_emit_borrowed_filter(
             match v {
                 .Str(left) | .RawStr(left) => {
                     match args[0].value {
-                        .Str(right) | .RawStr(right) => {
+                        .Str(right) => {
                             budget.check_output(left.len() + right.len())?
+                            budget.check_output(out.len() + left.len() + right.len())?
+                            emit_str_with_enc(left, is_raw, enc, mut out)
+                            emit_str_with_enc(right, false, enc, mut out)
+                            true
+                        }
+                        .RawStr(right) => {
+                            budget.check_output(left.len() + right.len())?
+                            budget.check_output(out.len() + left.len() + right.len())?
                             emit_str_with_enc(left, is_raw, enc, mut out)
                             emit_str_with_enc(right, is_raw, enc, mut out)
                             true
@@ -2230,8 +2812,16 @@ priv fn try_emit_borrowed_filter(
             match v {
                 .Str(right) | .RawStr(right) => {
                     match args[0].value {
-                        .Str(left) | .RawStr(left) => {
+                        .Str(left) => {
                             budget.check_output(left.len() + right.len())?
+                            budget.check_output(out.len() + left.len() + right.len())?
+                            emit_str_with_enc(left, false, enc, mut out)
+                            emit_str_with_enc(right, is_raw, enc, mut out)
+                            true
+                        }
+                        .RawStr(left) => {
+                            budget.check_output(left.len() + right.len())?
+                            budget.check_output(out.len() + left.len() + right.len())?
                             emit_str_with_enc(left, is_raw, enc, mut out)
                             emit_str_with_enc(right, is_raw, enc, mut out)
                             true
@@ -2246,7 +2836,7 @@ priv fn try_emit_borrowed_filter(
             if argc != 0u64 { return false }
             let sz: i64 = match v {
                 .Str(s) | .RawStr(s) => utf8_codepoint_len(s).to_i64()
-                .BinaryStr { text, .. } => utf8_codepoint_len(text).to_i64()
+                .MixedStr { text, .. } | .BinaryStr { text, .. } => utf8_codepoint_len(text).to_i64()
                 .Array(xs) => xs.len().to_i64()
                 .Range { start, end } => {
                     let len = Value.range_len(start, end)
@@ -2275,7 +2865,7 @@ priv fn try_emit_borrowed_filter(
             }
             match dt_opt {
                 .Some(dt) => {
-                    let formatted = dt.format_strftime(fmt, tz)
+                    let formatted = format_strftime_limited(dt, fmt, tz, budget.max_output_size)?
                     emit_str_with_enc(formatted, false, enc, mut out)
                     true
                 }
