@@ -1,6 +1,6 @@
 ---
 title: Getting started
-description: Install Bouze v0.1.0 from prebuilt native binaries on Linux or macOS, verify it runs, and build your first site.
+description: Install Bouze from prebuilt native binaries on Linux, macOS, or Windows, verify it runs, and build your first site.
 ---
 
 Bouze ships as a single **4.5 MiB** native executable with zero runtime dependencies (no Blood compiler, no .NET, no Node.js, and no ICU library required).
@@ -10,25 +10,32 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/sebastie
 - **Linux x86-64** (`linux-x64`, glibc, `x86-64-baseline`)
 - **Linux ARM64** (`linux-arm64`, glibc)
 - **macOS Apple silicon** (`osx-arm64`)
+- **Windows x86-64** (`win-x64`)
 
 ## Install the prebuilt binary
 
-The install script downloads the `v0.1.0` archive for your platform, verifies its SHA-256 digest against `SHA256SUMS.txt`, extracts `bouze` into `~/.bouze/<version>`, links `~/.bouze/bin`, and adds it to your shell `PATH`:
+The install scripts download the archive for your platform, verify its SHA-256 digest against `SHA256SUMS.txt`, extract `bouze` into `~/.bouze/<version>` (`%LOCALAPPDATA%\bouze\<version>` on Windows), link `bin` to the active version, and add it to your `PATH`:
 
 ::::tabs[Install]
-:::tab[Latest release]
+:::tab[Linux / macOS]
 ```sh
 curl -fsSL https://github.com/sebastienros/bouze/releases/latest/download/install.sh | sh
 ```
 :::
-:::tab[Pin v0.1.0]
+:::tab[Windows (PowerShell)]
+```powershell
+irm https://github.com/sebastienros/bouze/releases/latest/download/install.ps1 | iex
+```
+:::
+:::tab[Pin version]
 ```sh
 curl -fsSL https://github.com/sebastienros/bouze/releases/download/v0.1.0/install.sh | sh -s -- --version 0.1.0
 ```
 :::
 :::tab[Direct archive]
 ```sh
-# Replace linux-x64 with linux-arm64 or osx-arm64 as needed
+# Linux / macOS: replace linux-x64 with linux-arm64 or osx-arm64 as needed
+# Windows: download bouze-<version>-win-x64.zip and verify against SHA256SUMS.txt
 curl -fsSLO https://github.com/sebastienros/bouze/releases/download/v0.1.0/bouze-0.1.0-linux-x64.tar.gz
 curl -fsSLO https://github.com/sebastienros/bouze/releases/download/v0.1.0/SHA256SUMS.txt
 grep bouze-0.1.0-linux-x64.tar.gz SHA256SUMS.txt | sha256sum -c -
@@ -47,15 +54,15 @@ bouze --version
 
 ### Installer options
 
-Pass options after `sh -s --` when piping from `curl`:
+Pass options after `sh -s --` when piping `install.sh` from `curl` (or pass `-Version`, `-InstallDir`, `-NoModifyPath`, `-Uninstall` to `install.ps1` on Windows):
 
-| Option | Meaning |
+| Option (`install.sh` / `install.ps1`) | Meaning |
 | --- | --- |
-| `--version <version>` | Install a specific version (for example `0.1.0` or `v0.1.0`). Defaults to the latest release. |
-| `--install-dir <dir>` | Installation directory (default: `$BOUZE_INSTALL_DIR` or `~/.bouze`). |
-| `--no-modify-path` | Do not edit your shell profile (`~/.bashrc`, `~/.zshrc`, `~/.profile`, or fish `conf.d`). |
-| `--uninstall` | Remove Bouze versions, the `bin` link, and the `PATH` line added by the installer. |
-| `-h`, `--help` | Print installer usage and exit. |
+| `--version <version>` / `-Version <version>` | Install a specific version (for example `0.1.0` or `v0.1.0`). Defaults to the latest release. |
+| `--install-dir <dir>` / `-InstallDir <dir>` | Installation directory (default: `$BOUZE_INSTALL_DIR`, `~/.bouze`, or `%LOCALAPPDATA%\bouze`). |
+| `--no-modify-path` / `-NoModifyPath` | Do not edit your shell profile or user `PATH`. |
+| `--uninstall` / `-Uninstall` | Remove Bouze versions, the `bin` link, and the `PATH` entry added by the installer. |
+| `-h`, `--help` | Print `install.sh` usage and exit (use `Get-Help ./install.ps1` on Windows). |
 
 ## Create a minimal site
 
@@ -111,7 +118,7 @@ bouze serve -s my-site --port 8080
 ```
 
 :::tip[Inspect the default workflow]
-Run `bouze -s my-site --print-workflow` to print the exact YAML workflow Bouze inferred for your site. Save that output as `douze.yml` whenever you want to customize individual steps.
+Run `bouze -s my-site --print-workflow` to print the exact YAML workflow Bouze inferred for your site. Save that output as `bouze.yml` whenever you want to customize individual steps.
 :::
 
 ## Build from source

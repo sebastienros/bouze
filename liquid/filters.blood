@@ -478,7 +478,7 @@ priv fn render_feed_filter(
     let limit = fnamed_i64(args, "limit", 20i64)
     let root = resolve_site_url(scopes, meta, fallback, ctx)
     if root.is_empty() {
-        fail err("a feed needs absolute urls: set 'site.url' in douze.yml or 'url' in _data/site.yml")
+        fail err("a feed needs absolute urls: set 'site.url' in bouze.yml or 'url' in _data/site.yml")
     }
 
     let site_title = if scopes.resolve_dotted(meta, "site.title", fallback) is .Some(.Str(t)) { t } else { "" }

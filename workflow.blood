@@ -146,7 +146,7 @@ pub struct LoadedWorkflow {
     pub workflow: WorkflowDefinition,
 }
 
-/// Known built-in step IDs (used for both workflow loading and `check-code` douze.yml validation).
+/// Known built-in step IDs (used for both workflow loading and `check-code` bouze.yml validation).
 pub fn is_known_builtin_step(uses: str) -> bool {
     match uses {
         "data" | "frontmatter" | "parse" | "dotnet-api" | "api-pages" | "markdown"
@@ -194,7 +194,7 @@ priv fn read_str_or_list(n: Node, field: str, step: str) -> Vec<str> fails { Bou
     }
 }
 
-/// Load and validate a `douze.yml` workflow document.
+/// Load and validate a `bouze.yml` (or `douze.yml`) workflow document.
 pub fn load_workflow_yaml(text: str, source_file: str) -> LoadedWorkflow fails { BouzeError } {
     let root = parse_yaml(text)?
     let site = SiteOptions.default()
@@ -449,7 +449,7 @@ priv fn parse_steps_section(val: Node, mut steps: Vec<StepDefinition>) fails { B
     }
 }
 
-/// Build the default Douze workflow for a site without `douze.yml` (matches `DefaultWorkflow.cs`).
+/// Build the default Bouze workflow for a site without `bouze.yml` (or `douze.yml`).
 pub fn default_workflow(site: SiteOptions) -> WorkflowDefinition {
     let content = if site.content_folder == "/" { "" } else { site.content_folder[1..site.content_folder.len()].clone() }
     let data = if site.data_folder == "/" { "" } else { site.data_folder[1..site.data_folder.len()].clone() }
@@ -648,9 +648,9 @@ priv fn push_yaml_str_list(xs: Vec<str>, mut out: std.bytes.Bytes) {
     }
 }
 
-test "load docs douze.yml workflow" {
+test "load docs bouze.yml workflow" {
     let sample_yml = "site:\n  url: https://example.com\nsteps:\n  a:\n    inputs: \"_data/**\"\n    uses: data\n    with:\n      scope: site\n  b:\n    needs: a\n    uses: write\n"
-    let loaded = load_workflow_yaml(sample_yml, "douze.yml")?
+    let loaded = load_workflow_yaml(sample_yml, "bouze.yml")?
     assert loaded.site.url == "https://example.com"
     assert loaded.workflow.steps.len() == 2
     let order = topo_sort_steps(loaded.workflow)?

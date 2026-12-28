@@ -1,15 +1,15 @@
 ---
 title: Markdown
-description: CommonMark, GFM, diagrams, charts, MathML, alerts, custom asides, and synced tabs — all rendered live by Bouze.
+description: CommonMark, GFM tables, alerts, custom asides, synced tabs, footnotes, relative link rewriting, and live examples rendered by Bouze.
 ---
 
-Bouze renders Markdown through Blood's native `md` package combined with Douze's preprocessing extensions (`markdown/render.blood`). Every example on this page is rendered live during the build of this site.
+Bouze renders Markdown through Blood's native `md` package combined with built-in preprocessing extensions (`markdown/render.blood`). Every example on this page is rendered live during the build of this site.
 
 ## Configuration
 
-Configure extensions under the top-level `markdown:` key in `douze.yml`:
+Configure extensions under the top-level `markdown:` key in `bouze.yml`:
 
-```yaml
+```yaml title="bouze.yml"
 markdown:
   extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers]
   aside:
@@ -23,6 +23,8 @@ markdown:
     output: assets/math
 ```
 
+See [Configuration: `markdown`](../reference/configuration.md#markdown) and the [`markdown` step reference](../reference/steps/markdown.md) for all options.
+
 ## Alerts and custom asides
 
 Bouze supports both GitHub-style alert blockquotes (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) and fenced custom containers (`:::note[Title]`):
@@ -34,12 +36,14 @@ Bouze supports both GitHub-style alert blockquotes (`> [!NOTE]`, `[!TIP]`, `[!IM
 Use `:::tip[Title]`, `:::note`, `:::caution`, or `:::danger` when you want custom headings or multiple blocks inside a callout.
 :::
 
+Customize the HTML element (`tag`), base CSS class (`class`), allowed `kinds`, and default `titles` under `markdown.aside` in `bouze.yml`.
+
 ## Synced tabs
 
-Wrap tab panels in `::::tabs[GroupName]` and `:::tab[Label]`. Bouze emits `tabs.css` and `tabs.js` only when at least one page actually uses tabs:
+Wrap tab panels in `::::tabs[GroupName]` and `:::tab[Label]` (use more colons on the outer `::::tabs` container than on the inner `:::tab` panels). Bouze emits `tabs.css` and `tabs.js` into `markdown.tabs.output` only when at least one page actually uses tabs:
 
 ::::tabs[Package]
-:::tab[douze.yml]
+:::tab[bouze.yml]
 ```yaml
 site:
   url: https://sebastienros.github.io
@@ -60,59 +64,25 @@ tags = ["blood", "ssg"]
 :::
 ::::
 
-## Mermaid diagrams
+Tabs with the same group name stay synchronized across pages in `localStorage`.
 
-Enable `mermaid: true` to render `mermaid` code fences directly to inline SVG at build time using Blood's pure-Blood `mermaid` package — no headless browser or Node.js required:
+## Relative links to pages and assets
 
-```mermaid
-flowchart LR
-    A[Markdown & Data] --> B[frontmatter]
-    B --> C[liquid]
-    C --> D[markdown]
-    D --> E[highlight]
-    E --> F[layout]
-    F --> G[write]
+When an upstream [`collect`](../reference/steps/collect.md) step runs after [`permalink`](../reference/steps/permalink.md), you can link directly to sibling `.md` files and co-located assets using relative paths:
+
+```markdown
+Read the [Workflows guide](workflows.md#step-fields) or inspect [built-in steps](../reference/steps/index.md).
 ```
 
-## Graphviz diagrams
+Bouze rewrites relative `href`, `src`, and `poster` URLs to their resolved output URLs (preserving `?query` and `#fragment` suffixes) so links work both in source viewers like GitHub and on the built website.
 
-Enable `graphviz: true` to lay out `dot` or `graphviz` fences as inline SVG directly in Blood (`markdown/graphviz.blood`):
+## Diagrams, charts, and math
 
-```dot
-digraph workflow {
-    rankdir=LR;
-    pages -> permalink;
-    permalink -> render;
-    render -> markdown;
-    markdown -> layout;
-    layout -> write;
-}
-```
+Bouze renders Mermaid diagrams, Graphviz DOT graphs, declarative YAML charts, and LaTeX-to-MathML equations directly at build time with zero Node.js or client-side JavaScript. See [Diagrams & math](diagrams-and-math.md) for live rendered examples and configuration.
 
-## Declarative YAML charts
+## Code fences and syntax highlighting
 
-Enable `charts: true` to render declarative YAML `chart` fences (`bar`, `line`, or `area`) to crisp inline SVG (`markdown/charts.blood`):
-
-```chart
-type: bar
-title: Build time for 16,000 docs pages (seconds, lower is better)
-labels: [Bouze, Douze C#, Hugo]
-series:
-  - name: Seconds
-    values: [2.22, 6.95, 25.77]
-```
-
-## LaTeX math to MathML
-
-Enable `math:` to compile inline `$...$` and display `$$...$$` formulas to standard HTML MathML at build time via Blood's `math.tex` package — zero client-side JavaScript needed.
-
-Inline math such as $E = mc^2$ and $O(N \log N)$ renders alongside prose, and display equations sit on their own centered block:
-
-$$
-T_{\text{parallel}}(N, p) \approx \frac{T_{\text{serial}}(N)}{p} + T_{\text{reduce}}
-$$
-
-When a site uses math, Bouze automatically emits `math.0257f140.css` and the bundled STIX Two Math font into `math.output`.
+Fenced code blocks preserve info-string metadata (`title="..."`, line ranges `{1,3-5}`, `ins={2}`, `del={3}`, `collapse={4-8}`, `showLineNumbers`) for the TextMate [`highlight`](../reference/steps/highlight.md) step. See [Syntax highlighting](syntax-highlighting.md) for examples.
 
 ## Tables, task lists, and footnotes
 
@@ -120,11 +90,11 @@ Standard GitHub Flavored Markdown features work out of the box:
 
 - [x] CommonMark + GFM pipe tables and autolinks
 - [x] Task lists and footnotes[^1]
-- [x] Automatic heading IDs and `toc` metadata via `uses: headings`
-- [x] Dual light/dark syntax highlighting via `uses: highlight`
+- [x] Automatic heading IDs and `toc` metadata via [`uses: headings`](../reference/steps/headings.md)
+- [x] Dual light/dark TextMate syntax highlighting via [`uses: highlight`](../reference/steps/highlight.md)
 
 [^1]: Footnote definitions are collected cleanly at the bottom of the rendered article.
 
-## Code validation with `check-code`
+## Validation with `check-markdown` and `check-code`
 
-Add `uses: check-markdown` before `markdown` and `uses: check-code` after `headings` to verify every unclosed code fence and parse every `json`, `yaml`, `toml`, and `douze.yml` fence on every build. Add `nocheck` to a fence's info string if a snippet is intentionally incomplete.
+Add [`uses: check-markdown`](../reference/steps/check-markdown.md) before `markdown` to catch unclosed fenced code blocks, and [`uses: check-code`](../reference/steps/check-code.md) after `markdown` (before `highlight`) to validate every `json`, `yaml`/`yml`, and `toml` fence on every build. Add `nocheck` to a fence's info string if a snippet is intentionally incomplete.

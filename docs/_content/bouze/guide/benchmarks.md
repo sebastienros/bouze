@@ -3,7 +3,7 @@ title: Benchmarks
 description: Measured build speed, CPU scaling, memory usage, and binary size — Bouze vs. Douze (C# Native AOT) vs. Hugo.
 ---
 
-Bouze was benchmarked directly against [Douze](https://github.com/sebastienros/douze) (C# .NET 11 Native AOT with Satori GC) and Hugo `0.168.0+extended` on the same two benchmark suites shipped in the Douze repository.
+Bouze was benchmarked directly against [Douze](https://github.com/sebastienros/douze) (C# .NET 11 Native AOT with Satori GC) and Hugo `0.168.0+extended` on the same two benchmark suites (Zach Leatherman's Markdown blog benchmark and a docs-heavy benchmark).
 
 ## Hardware and methodology
 
@@ -100,4 +100,4 @@ Documentation pages combining Markdown prose, tables, headings + TOC extraction,
 ## Caveats and fair comparison notes
 
 > [!NOTE]
-> Syntax highlighting accounts for much of the difference in Benchmark 2: Douze C# runs full TextMate (`tm-grammars`) tokenization via Tint, Hugo runs Chroma, and Bouze uses Blood's lightweight built-in `syntax` tokenizer. Douze C# also ships an incremental disk cache (`BuildCache`) for sub-second rebuilds on subsequent runs, whereas Bouze currently runs full parallel builds from source every time.
+> The numbers above were captured on `v0.1.0`, when Bouze used a lightweight built-in syntax tokenizer while Douze C# ran full TextMate (`tm-grammars`) tokenization and Hugo ran Chroma. Subsequent commits on `main` replaced Bouze's lightweight highlighter with a full pure-Blood TextMate grammar and theme engine (`tm-grammars` + `tm-themes`), which trades some binary size and highlighting time for full VS Code grammar fidelity. Douze C# also ships an incremental disk cache (`BuildCache`) for sub-second rebuilds on subsequent runs, whereas Bouze runs full parallel builds from source every time.

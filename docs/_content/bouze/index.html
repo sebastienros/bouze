@@ -1,6 +1,6 @@
 ---
 title: Bouze
-description: A pure-Blood rewrite of Douze — one 4.5 MiB parallel native binary that turns Markdown, Liquid, and data into a static site.
+description: A pure-Blood, parallel static site generator — one 4.5 MiB native binary that turns Markdown, Liquid, and data into a static site.
 layout: base.html
 body_class: home
 search: false
@@ -9,8 +9,8 @@ search: false
   <section class="hero">
     <div class="hero__copy">
       <p class="eyebrow"><span class="eyebrow__dot"></span>v0.1.0 · Pure Blood · 4.5 MiB native binary · Zero C/FFI</p>
-      <h1 class="hero__title">Douze, rewritten in Blood. <em>4.5 MiB. Every core.</em></h1>
-      <p class="hero__lede">Bouze is a pure-Blood implementation of <a href="{{ meta.douze_repo }}">Douze</a>. Same <code>douze.yml</code> workflows, same Liquid templates and Markdown extensions, compiled to a single 4.5 MiB native executable powered by Blood's work-stealing thread pool.</p>
+      <h1 class="hero__title">Static sites, compiled in Blood. <em>4.5 MiB. Every core.</em></h1>
+      <p class="hero__lede">Bouze is a workflow-driven static site generator written in pure Blood. Declarative <code>bouze.yml</code> pipelines, Liquid templates, TextMate highlighting, and Markdown extensions — compiled to a single 4.5 MiB native executable powered by Blood's work-stealing thread pool.</p>
       <div class="hero__actions">
         <a class="button button--primary" href="{{ meta.base }}guide/getting-started/">Install v0.1.0</a>
         <a class="button button--ghost" href="{{ meta.base }}guide/benchmarks/">See benchmarks</a>
@@ -53,15 +53,15 @@ search: false
 
   <section class="twelve" aria-labelledby="features-title">
     <header class="section-head">
-      <p class="section-head__kicker">Blood + Douze</p>
+      <p class="section-head__kicker">Pure Blood</p>
       <h2 id="features-title">Small binary, full workflow engine</h2>
     </header>
     <ol class="twelve__grid">
-      <li><span class="n">01</span><h3>4.5 MiB native binary</h3><p>Compiles to a single stripped 4.54 MiB native executable with zero C/FFI dependencies — 13x smaller than Hugo and 19x smaller than C# Native AOT.</p><a href="{{ meta.base }}guide/benchmarks/">Size &amp; speed</a></li>
-      <li><span class="n">02</span><h3>Parallel across every core</h3><p>Uses Blood's <code>std.tasks.PoolTasks</code> work-stealing pool for disk reads, frontmatter, Markdown, headings, highlighting, layouts, search, and file writes.</p><a href="{{ meta.base }}guide/performance/">Parallelism</a></li>
-      <li><span class="n">03</span><h3>Drop-in Douze workflows</h3><p>Reads the same <code>douze.yml</code> DAGs and inferred default workflow. Switch between Douze and Bouze without rewriting templates or front matter.</p><a href="{{ meta.base }}guide/workflows/">Workflows</a></li>
+      <li><span class="n">01</span><h3>4.5 MiB native binary</h3><p>Compiles to a single stripped native executable with zero C/FFI dependencies — 13x smaller than Hugo and 19x smaller than C# Native AOT.</p><a href="{{ meta.base }}guide/benchmarks/">Size &amp; speed</a></li>
+      <li><span class="n">02</span><h3>Parallel across every core</h3><p>Uses Blood's <code>std.tasks.PoolTasks</code> work-stealing pool for disk reads, front matter, Markdown, headings, highlighting, layouts, search, and file writes.</p><a href="{{ meta.base }}guide/performance/">Parallelism</a></li>
+      <li><span class="n">03</span><h3>Declarative DAG workflows</h3><p>Describe your build pipeline in <code>bouze.yml</code>, or start with zero configuration and let Bouze infer the default workflow automatically.</p><a href="{{ meta.base }}guide/workflows/">Workflows</a></li>
       <li><span class="n">04</span><h3>Markdown, diagrams &amp; math</h3><p>CommonMark + GFM tables, alerts, custom asides, synced tabs, footnotes, Mermaid SVGs, Graphviz DOT, YAML charts, and LaTeX to MathML built in.</p><a href="{{ meta.base }}guide/markdown/">Markdown</a></li>
-      <li><span class="n">05</span><h3>Full Liquid engine</h3><p>Pre-parsed layouts and includes, zero-copy scope walks, Markdown fence protection, and Douze's navigation, taxonomy, date, and feed filters.</p><a href="{{ meta.base }}guide/liquid/">Liquid</a></li>
+      <li><span class="n">05</span><h3>Full Liquid &amp; TextMate</h3><p>Pre-parsed layouts and includes, zero-copy scope walks, built-in navigation, taxonomy, and feed filters, plus bundled TextMate syntax highlighting.</p><a href="{{ meta.base }}guide/liquid/">Liquid</a></li>
       <li><span class="n">06</span><h3>Checks, search &amp; dev server</h3><p>Built-in MiniSearch indexing, link and anchor checking, YAML/JSON/TOML code validation, sitemaps, redirects, and <code>bouze serve</code> over <code>std.sys.Net</code>.</p><a href="{{ meta.base }}reference/steps/">All 19 steps</a></li>
     </ol>
   </section>
@@ -70,11 +70,11 @@ search: false
     <div class="flow__copy">
       <p class="section-head__kicker">Dogfooded</p>
       <h2 id="flow-title">This site is built by Bouze</h2>
-      <p>Every push to <code>main</code> compiles <code>bouze</code> from Blood source on GitHub Actions, builds <code>docs/</code> with the workflow on the right (<a href="{{ meta.repo }}/blob/main/docs/douze.yml">docs/douze.yml</a>), checks every link and code sample, indexes search, and deploys to GitHub Pages.</p>
+      <p>Every push to <code>main</code> compiles <code>bouze</code> from Blood source on GitHub Actions, builds <code>docs/</code> with the workflow on the right (<a href="{{ meta.repo }}/blob/main/docs/bouze.yml">docs/bouze.yml</a>), checks every link and code sample, indexes search, and deploys to GitHub Pages.</p>
       <a class="button button--ghost" href="{{ meta.base }}guide/github-pages/">How this site deploys</a>
     </div>
     <div class="flow__code">
-{% raw %}<pre data-lang="yaml" data-meta="title=&quot;docs/douze.yml&quot;"><code class="language-yaml">steps:
+{% raw %}<pre data-lang="yaml" data-meta="title=&quot;docs/bouze.yml&quot;"><code class="language-yaml">steps:
   pages:
     inputs: "_content/**"
     uses: frontmatter
@@ -118,7 +118,7 @@ search: false
     <header class="section-head">
       <p class="section-head__kicker">Benchmarks</p>
       <h2 id="numbers-title">Measured side by side against Douze and Hugo</h2>
-      <p>Both benchmarks from the Douze repository — Zach Leatherman's Markdown benchmark (250–4,000 posts) and the docs-heavy scenario (1,000–16,000 pages) — on the same 4-core Linux machine.</p>
+      <p>Two benchmark suites — Zach Leatherman's Markdown blog (250–4,000 posts) and a docs-heavy site (1,000–16,000 pages) — measured on the same 4-core Linux machine.</p>
     </header>
     {% include "home-benchmark.html" %}
     <a class="button button--ghost" href="{{ meta.base }}guide/benchmarks/">All benchmark results &amp; caveats</a>
@@ -126,10 +126,10 @@ search: false
 
   <section class="cta">
     <h2>One 4.5 MiB binary. Zero runtime dependencies.</h2>
-    <p>Install the prebuilt <code>v0.1.0</code> binary for Linux or macOS in seconds — no Blood compiler, .NET, or Node.js required.</p>
+    <p>Install the prebuilt binary for Linux, macOS, or Windows in seconds — no Blood compiler, .NET, or Node.js required.</p>
     <a class="button button--primary" href="{{ meta.base }}guide/getting-started/">Install Bouze v0.1.0</a>
   </section>
 </main>
 <footer class="site-footer">
-  <p>Bouze is a pure-Blood implementation of <a href="{{ meta.douze_repo }}">Douze</a>. This site is built with Bouze from <a href="{{ meta.repo }}/tree/main/docs">docs/</a>.</p>
+  <p>Bouze is a pure-Blood static site generator. This site is built with Bouze from <a href="{{ meta.repo }}/tree/main/docs">docs/</a>.</p>
 </footer>

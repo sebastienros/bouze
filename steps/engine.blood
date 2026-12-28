@@ -7,19 +7,31 @@ pub struct BuildSummary {
     pub output_dir: str,
 }
 
+/// Resolve the workflow file path: explicit `-w`/`--workflow`, else `<source>/bouze.yml`, else `<source>/douze.yml`.
+pub fn resolve_workflow_file(source_dir: str, explicit_file: str) -> str needs { std.sys.Fs } {
+    if !explicit_file.is_empty() {
+        return explicit_file.clone()
+    }
+    let bouze_candidate = std.path.join(source_dir, "bouze.yml")
+    let has_bouze = try { std.sys.Fs.exists(bouze_candidate)? } catch { _ => false }
+    if has_bouze {
+        return bouze_candidate
+    }
+    let douze_candidate = std.path.join(source_dir, "douze.yml")
+    let has_douze = try { std.sys.Fs.exists(douze_candidate)? } catch { _ => false }
+    if has_douze {
+        return douze_candidate
+    }
+    ""
+}
+
 /// Execute a full Bouze build for the given `BuildOptions`.
 pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { BouzeError } {
     let total_timer = std.time.Timer.start()
     let source_dir = opts.source_dir.clone()
 
-    // 1. Load workflow file (`-w` or `<source>/douze.yml`) or DefaultWorkflow
-    let wf_path = if !opts.workflow_file.is_empty() {
-        opts.workflow_file.clone()
-    } else {
-        let candidate = std.path.join(source_dir, "douze.yml")
-        let exists = try { std.sys.Fs.exists(candidate)? } catch { _ => false }
-        if exists { candidate } else { "" }
-    }
+    // 1. Load workflow file (`-w`, `<source>/bouze.yml`, or `<source>/douze.yml`) or DefaultWorkflow
+    let wf_path = resolve_workflow_file(source_dir, opts.workflow_file)
 
     let loaded = if !wf_path.is_empty() {
         let yaml_text = try { std.sys.Fs.read_text(wf_path)? } catch {

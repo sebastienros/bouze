@@ -178,6 +178,86 @@ def write_blood_file(out_path: str, zip_bytes: bytes):
         f.write("}\n")
 
 
+def patch_markdown_toml_support(entries: dict[str, bytes], manifest: dict):
+    """Extend tm-grammars' Markdown grammar with TOML front matter (`+++`) and `toml` fenced code blocks."""
+    md_key = "grammars/markdown.json"
+    if md_key not in entries:
+        return
+    md = json.loads(entries[md_key])
+    repo = md.setdefault("repository", {})
+
+    repo["frontMatterToml"] = {
+        "applyEndPatternLast": 1,
+        "begin": r"\A(?=(\+{3,}))",
+        "end": r"^ {0,3}\1\+*[ \t]*$",
+        "endCaptures": {
+            "0": {"name": "punctuation.definition.end.frontmatter"},
+        },
+        "patterns": [
+            {
+                "begin": r"\A(\+{3,})(.*)$",
+                "beginCaptures": {
+                    "1": {"name": "punctuation.definition.begin.frontmatter"},
+                    "2": {"name": "comment.frontmatter"},
+                },
+                "contentName": "meta.embedded.block.frontmatter.toml",
+                "patterns": [
+                    {"include": "source.toml"},
+                ],
+                "while": r"^(?! {0,3}\1\+*[ \t]*$)",
+            }
+        ],
+    }
+
+    top_patterns = md.setdefault("patterns", [])
+    fm_toml_inc = {"include": "#frontMatterToml"}
+    if fm_toml_inc not in top_patterns:
+        insert_at = 0
+        for idx, pat in enumerate(top_patterns):
+            if pat == {"include": "#frontMatter"}:
+                insert_at = idx + 1
+                break
+        top_patterns.insert(insert_at, fm_toml_inc)
+
+    repo["fenced_code_block_toml"] = {
+        "begin": r"(^|\G)(\s*)(`{3,}|~{3,})\s*(?i:(toml)((\s+|[,:?{])[^`]*)?$)",
+        "beginCaptures": {
+            "3": {"name": "punctuation.definition.markdown"},
+            "4": {"name": "fenced_code.block.language.markdown"},
+            "5": {"name": "fenced_code.block.language.attributes.markdown"},
+        },
+        "end": r"(^|\G)(\2|\s{0,3})(\3)\s*$",
+        "endCaptures": {
+            "3": {"name": "punctuation.definition.markdown"},
+        },
+        "name": "markup.fenced_code.block.markdown",
+        "contentName": "meta.embedded.block.toml",
+        "patterns": [
+            {"include": "source.toml"},
+        ],
+    }
+
+    fcb = repo.get("fenced_code_block")
+    if isinstance(fcb, dict) and isinstance(fcb.get("patterns"), list):
+        fcb_pats = fcb["patterns"]
+        toml_inc = {"include": "#fenced_code_block_toml"}
+        if toml_inc not in fcb_pats:
+            unk_inc = {"include": "#fenced_code_block_unknown"}
+            if unk_inc in fcb_pats:
+                fcb_pats.insert(fcb_pats.index(unk_inc), toml_inc)
+            else:
+                fcb_pats.append(toml_inc)
+
+    entries[md_key] = json.dumps(md, separators=(",", ":")).encode("utf-8")
+
+    for g in manifest["tm-grammars"]["lists"]["grammars"]:
+        if g.get("name") == "markdown":
+            embedded = g.setdefault("embedded", [])
+            if "toml" not in embedded:
+                embedded.append("toml")
+            break
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--from-zip", help="Existing Douze textmate.zip to reuse instead of fetching npm tarballs")
@@ -219,6 +299,8 @@ def main():
             "aliases": ["blood-lang"],
         })
         grammars.sort(key=lambda g: g["name"])
+
+    patch_markdown_toml_support(entries, manifest)
 
     entries["manifest.json"] = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
     zip_bytes = build_zip_bytes(entries)

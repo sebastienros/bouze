@@ -74,7 +74,7 @@ priv fn check_one_markdown_file(f: VirtualFile, match_set: GlobSet) fails { Bouz
     }
 }
 
-/// `uses: check-code`: validates code blocks in HTML pages (JSON, YAML, TOML, and `douze.yml` workflow schemas).
+/// `uses: check-code`: validates code blocks in HTML pages (JSON, YAML, TOML, and `bouze.yml` workflow schemas).
 pub fn run_check_code_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,

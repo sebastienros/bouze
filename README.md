@@ -6,7 +6,7 @@
 [![HOL Blood scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fblood%2Fawesome-bouze)](https://hol.org/registry/blood-lang/awesome-bouze/trust)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A pure-[Blood](https://github.com/anomalyco/blood) rewrite of [Douze](https://github.com/sebastienros/douze) (static site generator) using the same `douze.yml` workflow format and matching Douze's output.
+A pure-[Blood](https://github.com/anomalyco/blood) rewrite of [Douze](https://github.com/sebastienros/douze) (static site generator) using `bouze.yml` (and also accepting `douze.yml`) workflow files and matching Douze's output.
 
 **Documentation:** [sebastienros.github.io/bouze](https://sebastienros.github.io/bouze/) (built with `bouze` itself from [`docs/`](docs/)).
 
@@ -16,7 +16,9 @@ Zero C/FFI dependencies — compiled to a single native executable built entirel
 
 ## Install
 
-Prebuilt native binaries are published on [GitHub Releases](https://github.com/sebastienros/bouze/releases) for Linux (`linux-x64`, `linux-arm64`) and macOS Apple silicon (`osx-arm64`).
+Prebuilt native binaries are published on [GitHub Releases](https://github.com/sebastienros/bouze/releases) for Linux (`linux-x64`, `linux-arm64`), macOS Apple silicon (`osx-arm64`), and Windows x64 (`win-x64`).
+
+**Linux & macOS:**
 
 ```sh
 # Install the latest release into ~/.bouze/bin (verifies SHA-256)
@@ -24,6 +26,13 @@ curl -fsSL https://github.com/sebastienros/bouze/releases/latest/download/instal
 
 # Or pin v0.1.0 explicitly
 curl -fsSL https://github.com/sebastienros/bouze/releases/download/v0.1.0/install.sh | sh -s -- --version 0.1.0
+```
+
+**Windows (PowerShell):**
+
+```powershell
+# Install the latest release into %LOCALAPPDATA%\bouze\bin (verifies SHA-256)
+irm https://github.com/sebastienros/bouze/releases/latest/download/install.ps1 | iex
 ```
 
 Verify the installation and build a site:
@@ -64,8 +73,8 @@ Or run `./scripts/build.sh --docs` to execute all checks, build `./bouze`, and b
 
 ## Implemented Features
 
-- **Workflow engine:** `douze.yml` loader/validator, inferred `DefaultWorkflow`, DAG topological sort, multi-core parallel step execution (`std.tasks.PoolTasks` with `-p`/`--parallelism`), consumer-counted buffer release, glob matching (`**`, `*`, `?`, `{a,b}`, `[a-z]`, `!negation`), and `ScopeSet` precedence (own -> folder chain -> site -> settings with object completion -> fallback -> default).
-- **Liquid template engine:** full tokenizer/parser/evaluator (`{{ }}`, `{% %}`, whitespace trim, `raw`, `comment`, `liquid`, `assign`, `capture`, `if`/`elsif`/`else`/`unless`, `case`/`when`, `for` + `forloop`, `include`/`render`), pre-parsed include/layout caches, Markdown `FenceTable` protection, content-type output encoding, and Douze filters (`slug`, `raw`, `json`, `date`, `date_to_xmlschema`, `date_to_rfc822`, `toc`, `previous_item`, `next_item`, `nav_active`, `nav_prev_next`, `nav_breadcrumbs`, `nav_flatten`, `nav_section`, `group_by`, `term`, `excerpt`, `reading_time`, `feed`, etc.).
-- **Markdown + Douze extensions:** CommonMark + GFM tables/tasklists/autolinks, custom containers & asides (`:::note`, `:::tip`, `:::caution`, `:::danger`), GitHub alerts (`> [!NOTE]`), `::::tabs`/`:::tab`, footnotes, inline/display LaTeX -> MathML (`$...$`, `$$...$$`, ```` ```math ````), Mermaid -> SVG, Graphviz DOT -> SVG, YAML charts -> SVG, code fence metadata preservation, and relative link/asset rewriting via `collections:sources`.
+- **Workflow engine:** `bouze.yml` (also accepts `douze.yml`) loader/validator, inferred `DefaultWorkflow`, DAG topological sort, multi-core parallel step execution (`std.tasks.PoolTasks` with `-p`/`--parallelism`), consumer-counted buffer release, glob matching (`**`, `*`, `?`, `{a,b}`, `[a-z]`, `!negation`), and `ScopeSet` precedence (own -> folder chain -> site -> settings with object completion -> fallback -> default).
+- **Liquid template engine:** full tokenizer/parser/evaluator (`{{ }}`, `{% %}`, whitespace trim, `raw`, `comment`, `liquid`, `assign`, `capture`, `if`/`elsif`/`else`/`unless`, `case`/`when`, `for` + `forloop`, `include`/`render`), pre-parsed include/layout caches, Markdown `FenceTable` protection, content-type output encoding, and built-in site filters (`slug`, `raw`, `json`, `date`, `date_to_xmlschema`, `date_to_rfc822`, `toc`, `previous_item`, `next_item`, `nav_active`, `nav_prev_next`, `nav_breadcrumbs`, `nav_flatten`, `nav_section`, `group_by`, `term`, `excerpt`, `reading_time`, `feed`, etc.).
+- **Markdown + built-in extensions:** CommonMark + GFM tables/tasklists/autolinks, custom containers & asides (`:::note`, `:::tip`, `:::caution`, `:::danger`), GitHub alerts (`> [!NOTE]`), `::::tabs`/`:::tab`, footnotes, inline/display LaTeX -> MathML (`$...$`, `$$...$$`, ```` ```math ````), Mermaid -> SVG, Graphviz DOT -> SVG, YAML charts -> SVG, code fence metadata preservation, and relative link/asset rewriting via `collections:sources`.
 - **Built-in steps (19):** `data`, `frontmatter`, `git`, `permalink`, `collect`, `paginate`, `liquid`, `check-markdown`, `markdown`, `headings`, `check-code`, `highlight`, `layout`, `links`, `redirects`, `check-links`, `minisearch`, `sitemap`, `write`.
 - **Built-in HTTP dev server:** `serve` subcommand (`--port`, `--host`, `--drafts`/`--no-drafts`) serving generated output over `std.sys.Net`.

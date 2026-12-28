@@ -8,16 +8,41 @@
       items:
         - /bouze/guide/
         - /bouze/guide/getting-started/
+        - /bouze/guide/project-structure/
         - /bouze/guide/workflows/
-    - label: Authoring
+    - label: Authoring & routing
       items:
+        - /bouze/guide/pages/
+        - /bouze/guide/routing/
+        - /bouze/guide/navigation/
+        - /bouze/guide/layouts/
         - /bouze/guide/markdown/
+        - /bouze/guide/diagrams-and-math/
+        - /bouze/guide/syntax-highlighting/
         - /bouze/guide/liquid/
-    - label: Performance & deployment
+    - label: Data, collections & blogs
+      items:
+        - /bouze/guide/data/
+        - /bouze/guide/collections/
+        - /bouze/guide/pagination/
+        - /bouze/guide/blog/
+    - label: Performance, deployment & help
       items:
         - /bouze/guide/performance/
         - /bouze/guide/benchmarks/
         - /bouze/guide/github-pages/
+        - /bouze/guide/troubleshooting/
+    - label: How-to recipes
+      collapsed: true
+      items:
+        - /bouze/recipes/
+        - /bouze/recipes/rss/
+        - /bouze/recipes/sitemap/
+        - /bouze/recipes/redirects/
+        - /bouze/recipes/search/
+        - /bouze/recipes/reading-time/
+        - /bouze/recipes/modified-time/
+        - /bouze/recipes/output-paths/
 
 - label: Reference
   href: /bouze/reference/
@@ -26,5 +51,29 @@
       items:
         - /bouze/reference/
         - /bouze/reference/cli/
-        - /bouze/reference/steps/
+        - /bouze/reference/configuration/
+        - /bouze/reference/template-data/
+        - /bouze/reference/liquid/
         - /bouze/reference/architecture/
+    - label: Built-in steps
+      items:
+        - /bouze/reference/steps/
+        - { label: data, link: /bouze/reference/steps/data/ }
+        - { label: frontmatter, link: /bouze/reference/steps/frontmatter/ }
+        - { label: git, link: /bouze/reference/steps/git/ }
+        - { label: permalink, link: /bouze/reference/steps/permalink/ }
+        - { label: collect, link: /bouze/reference/steps/collect/ }
+        - { label: paginate, link: /bouze/reference/steps/paginate/ }
+        - { label: liquid, link: /bouze/reference/steps/liquid/ }
+        - { label: check-markdown, link: /bouze/reference/steps/check-markdown/ }
+        - { label: markdown, link: /bouze/reference/steps/markdown/ }
+        - { label: headings, link: /bouze/reference/steps/headings/ }
+        - { label: check-code, link: /bouze/reference/steps/check-code/ }
+        - { label: highlight, link: /bouze/reference/steps/highlight/ }
+        - { label: layout, link: /bouze/reference/steps/layout/ }
+        - { label: links, link: /bouze/reference/steps/links/ }
+        - { label: redirects, link: /bouze/reference/steps/redirects/ }
+        - { label: check-links, link: /bouze/reference/steps/check-links/ }
+        - { label: minisearch, link: /bouze/reference/steps/minisearch/ }
+        - { label: sitemap, link: /bouze/reference/steps/sitemap/ }
+        - { label: write, link: /bouze/reference/steps/write/ }

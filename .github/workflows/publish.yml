@@ -1,8 +1,8 @@
 name: Release
 
-# A v* tag builds ready-to-consume native binaries for Linux (x64, arm64) and macOS (arm64),
-# tests the install.sh script against the built archives, and publishes a GitHub Release with
-# the archives, install.sh, and SHA256SUMS.txt.
+# A v* tag builds ready-to-consume native binaries for Linux (x64, arm64), macOS (arm64), and
+# Windows (x64), tests install.sh and install.ps1 against the built archives, and publishes a
+# GitHub Release with the archives, install scripts, and SHA256SUMS.txt.
 # Running the workflow manually is a dry run that builds and tests everything without releasing.
 
 permissions:
@@ -53,6 +53,7 @@ jobs:
         - { os: ubuntu-24.04, rid: linux-x64 }
         - { os: ubuntu-24.04-arm, rid: linux-arm64 }
         - { os: macos-latest, rid: osx-arm64 }
+        - { os: windows-latest, rid: win-x64 }
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -69,6 +70,7 @@ jobs:
         path: |
           ~/.cache/blood
           ~/Library/Caches/blood
+          ~/AppData/Local/blood/cache
         key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
         restore-keys: |
           blood-${{ runner.os }}-${{ runner.arch }}-
@@ -90,9 +92,15 @@ jobs:
         RID: ${{ matrix.rid }}
       run: |
         set -euo pipefail
-        blood build -o ./bouze
-        chmod +x ./bouze
-        ./bouze --version
+        case "$RID" in
+          win-*) BIN="bouze.exe" ;;
+          *)     BIN="bouze" ;;
+        esac
+        blood build -o "./${BIN}"
+        if [ "$BIN" = "bouze" ]; then
+          chmod +x "./${BIN}"
+        fi
+        "./${BIN}" --version
 
         # Guard against accidentally raising the x86-64 ISA baseline above x86-64-v1.
         if [ "$RID" = "linux-x64" ]; then
@@ -105,27 +113,39 @@ jobs:
         fi
 
         # Smoke-test the native binary by building this repository's documentation site.
-        ./bouze -s docs -o /tmp/docs-smoke --no-cache --plain
-        test -f /tmp/docs-smoke/bouze/index.html
-        test -f /tmp/docs-smoke/bouze/search/index.json
-        rm -rf /tmp/docs-smoke
+        SMOKE_DIR="docs-smoke"
+        rm -rf "$SMOKE_DIR"
+        "./${BIN}" -s docs -o "$SMOKE_DIR" --no-cache --plain
+        test -f "$SMOKE_DIR/bouze/index.html"
+        test -f "$SMOKE_DIR/bouze/search/index.json"
+        rm -rf "$SMOKE_DIR"
 
         STAGE="bouze-${VERSION}-${RID}"
         mkdir -p "dist/$STAGE"
-        cp ./bouze "dist/$STAGE/bouze"
+        cp "./${BIN}" "dist/$STAGE/${BIN}"
         cp LICENSE README.md "dist/$STAGE/"
-        chmod 755 "dist/$STAGE/bouze"
-        tar -czf "dist/${STAGE}.tar.gz" -C dist "$STAGE"
-        ls -lh "dist/${STAGE}.tar.gz"
+        case "$RID" in
+          win-*)
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${STAGE}' -DestinationPath 'dist/${STAGE}.zip' -Force"
+            ls -lh "dist/${STAGE}.zip"
+            ;;
+          *)
+            chmod 755 "dist/$STAGE/${BIN}"
+            tar -czf "dist/${STAGE}.tar.gz" -C dist "$STAGE"
+            ls -lh "dist/${STAGE}.tar.gz"
+            ;;
+        esac
 
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: release-${{ matrix.rid }}
-        path: dist/bouze-*.tar.gz
+        path: |
+          dist/bouze-*.tar.gz
+          dist/bouze-*.zip
         retention-days: 7
 
   test-install:
-    name: test install.sh (${{ matrix.rid }})
+    name: test installer (${{ matrix.rid }})
     needs: [version, package]
     strategy:
       fail-fast: true
@@ -133,6 +153,7 @@ jobs:
         include:
         - { os: ubuntu-24.04, rid: linux-x64 }
         - { os: macos-latest, rid: osx-arm64 }
+        - { os: windows-latest, rid: win-x64 }
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -146,6 +167,7 @@ jobs:
         path: release
 
     - name: Verify install.sh installs, runs, and uninstalls bouze
+      if: runner.os != 'Windows'
       shell: bash
       env:
         VERSION: ${{ needs.version.outputs.version }}
@@ -172,6 +194,48 @@ jobs:
         test ! -e "$TMP_DIR/bouze/bin/bouze"
         rm -rf "$TMP_DIR"
 
+    - name: Verify install.ps1 installs, runs, and uninstalls bouze
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        VERSION: ${{ needs.version.outputs.version }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $lines = Get-ChildItem -LiteralPath release -Filter 'bouze-*.zip' | ForEach-Object {
+          $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($_.Name)"
+        }
+        [IO.File]::WriteAllLines((Join-Path (Resolve-Path release).Path 'SHA256SUMS.txt'), [string[]] $lines)
+
+        $server = Start-Process -FilePath python -ArgumentList @('-m', 'http.server', '18765', '--bind', '127.0.0.1', '--directory', 'release') -PassThru -NoNewWindow
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("bouze-test-" + [Guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Path $tmpDir | Out-Null
+        try {
+          Start-Sleep -Seconds 2
+          $installDir = Join-Path $tmpDir 'bouze'
+          ./install.ps1 -Version $env:VERSION -BaseUrl 'http://127.0.0.1:18765' -InstallDir $installDir -NoModifyPath
+          $exe = Join-Path $installDir 'bin\bouze.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "bouze.exe --version failed with $LASTEXITCODE" }
+          $siteDir = Join-Path $tmpDir 'site'
+          & $exe -s docs -o $siteDir --no-cache --plain
+          if ($LASTEXITCODE -ne 0) { throw "bouze.exe docs build failed with $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath (Join-Path $siteDir 'bouze\index.html'))) {
+            throw 'docs build did not produce bouze/index.html'
+          }
+
+          ./install.ps1 -Uninstall -InstallDir $installDir
+          if (Test-Path -LiteralPath $exe) {
+            throw "$exe still exists after uninstall"
+          }
+        }
+        finally {
+          if ($server -and -not $server.HasExited) {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+          Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
   release:
     if: github.event_name == 'push'
     needs: [version, package, test-install]
@@ -188,13 +252,14 @@ jobs:
         path: release
         merge-multiple: true
 
-    - name: Bundle install.sh and generate SHA256SUMS.txt
+    - name: Bundle install scripts and generate SHA256SUMS.txt
       shell: bash
       run: |
         set -euo pipefail
         cp install.sh release/install.sh
+        cp install.ps1 release/install.ps1
         chmod 755 release/install.sh
-        (cd release && sha256sum bouze-*.tar.gz install.sh > SHA256SUMS.txt)
+        (cd release && sha256sum bouze-*.tar.gz bouze-*.zip install.sh install.ps1 > SHA256SUMS.txt)
         ls -lh release
         cat release/SHA256SUMS.txt
 
@@ -214,6 +279,11 @@ jobs:
         sh install.sh --version ${VERSION}
         \`\`\`
 
+        **Windows (x64, PowerShell):**
+        \`\`\`powershell
+        & ([scriptblock]::Create((irm https://github.com/sebastienros/bouze/releases/download/v${VERSION}/install.ps1))) -Version ${VERSION}
+        \`\`\`
+
         Or download a platform archive below, verify it against \`SHA256SUMS.txt\`, and put \`bouze\` on your \`PATH\`.
 
         | Platform | Archive |
@@ -221,6 +291,7 @@ jobs:
         | Linux x86-64 (glibc) | \`bouze-${VERSION}-linux-x64.tar.gz\` |
         | Linux ARM64 (glibc) | \`bouze-${VERSION}-linux-arm64.tar.gz\` |
         | macOS Apple silicon | \`bouze-${VERSION}-osx-arm64.tar.gz\` |
+        | Windows x86-64 | \`bouze-${VERSION}-win-x64.zip\` |
 
         Documentation: https://sebastienros.github.io/bouze/
         EOF

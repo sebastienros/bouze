@@ -131,14 +131,14 @@ test "headings step deduplicates ids and builds toc tree" {
 test "highlight step produces code figures, preserves custom pre, and generates code.css" {
     provide { std.tasks.PoolTasks } {
         let def = test_step("highlight", "highlight", parse_yaml("stylesheet: assets/code.css")?)
-        let html = "<pre class=\"terminal__body\"><code>keep me</code></pre>\n<pre><code class=\"language-yaml\" data-meta=\"title=&quot;douze.yml&quot;\">site:\n  url: https://example.com\n</code></pre>"
+        let html = "<pre class=\"terminal__body\"><code>keep me</code></pre>\n<pre><code class=\"language-yaml\" data-meta=\"title=&quot;bouze.yml&quot;\">site:\n  url: https://example.com\n</code></pre>"
         let f = VirtualFile.from_text("/index.html", "", html, Metadata.new("/"), .None)
         let res = run_highlight_step(def, [move f])?
         assert res.files.len() == 2u64
         let page = res.files[0].text
         assert page.contains("<pre class=\"terminal__body\"><code>keep me</code></pre>")
         assert page.contains("<figure class=\"code code-code has-title\" data-language=\"yaml\">")
-        assert page.contains("<figcaption class=\"code-title\">douze.yml</figcaption>")
+        assert page.contains("<figcaption class=\"code-title\">bouze.yml</figcaption>")
         assert page.contains("<span class=\"indent\">  </span>")
         assert page.contains("data-code=\"site:&#xA;  url: https://example.com\"")
         let css = res.files[1].text
@@ -361,6 +361,80 @@ test "highlight step loads custom grammars and themes from disk via with.grammar
         assert page.contains("style=\"--0:#FF00FF;--0fs:italic;--0fw:bold\">magic</span>")
         assert css.contains("--code-background: #101010")
         assert css.contains("--code-foreground: #eeeeee")
+    }
+}
+
+test "workflow discovery prefers bouze.yml, falls back to douze.yml, and honors explicit -w" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-wf-test")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content")?
+        std.sys.write_text("$root/_content/index.md", "---\ntitle: Home\n---\nHello\n")?
+
+        // 1. Neither bouze.yml nor douze.yml -> empty (default workflow)
+        assert resolve_workflow_file(root, "") == ""
+
+        // 2. Only douze.yml present -> CLI accepts douze.yml
+        std.sys.write_text("$root/douze.yml", "site:\n  output: out_douze\n")?
+        let douze_path = std.path.join(root, "douze.yml")
+        assert resolve_workflow_file(root, "") == douze_path
+        let opts_douze = BuildOptions.default()
+        opts_douze.source_dir = root.clone()
+        opts_douze.quiet = true
+        let sum_douze = run_build(opts_douze)?
+        assert sum_douze.output_dir == std.path.join(root, "out_douze")
+        assert std.sys.Fs.exists(std.path.join(sum_douze.output_dir, "index.html"))?
+
+        // 3. Both bouze.yml and douze.yml present -> bouze.yml takes precedence
+        std.sys.write_text("$root/bouze.yml", "site:\n  output: out_bouze\n")?
+        let bouze_path = std.path.join(root, "bouze.yml")
+        assert resolve_workflow_file(root, "") == bouze_path
+        let opts_bouze = BuildOptions.default()
+        opts_bouze.source_dir = root.clone()
+        opts_bouze.quiet = true
+        let sum_bouze = run_build(opts_bouze)?
+        assert sum_bouze.output_dir == std.path.join(root, "out_bouze")
+        assert std.sys.Fs.exists(std.path.join(sum_bouze.output_dir, "index.html"))?
+
+        // 4. Explicit -w douze.yml overrides bouze.yml
+        assert resolve_workflow_file(root, douze_path) == douze_path
+        let opts_explicit = BuildOptions.default()
+        opts_explicit.source_dir = root.clone()
+        opts_explicit.workflow_file = douze_path.clone()
+        opts_explicit.quiet = true
+        let sum_explicit = run_build(opts_explicit)?
+        assert sum_explicit.output_dir == std.path.join(root, "out_douze")
+    }
+}
+
+test "textmate highlights standalone TOML, Markdown +++ TOML front matter, and embedded toml fences" {
+    provide { std.tasks.PoolTasks } {
+        let def = test_step("highlight", "highlight", parse_yaml("themes: [github-light, github-dark]\nmin-contrast: 0")?)
+        let toml_code = "# config\n[package]\nname = \"bouze\"\ndate = 2026-04-15\nenabled = true\n"
+        let md_fm = "+++\ntitle = \"Getting started\"\ndate = 2026-04-15\ntags = [\"guide\", \"install\"]\nlayout = \"doc.html\"\n+++\n\n# Heading\n"
+        let md_fence = "```toml\ntitle = \"Hello\"\ncount = 42\n```\n"
+        let html = "<pre><code class=\"language-toml\">${html_encode(toml_code)}</code></pre><pre><code class=\"language-markdown\">${html_encode(md_fm)}</code></pre><pre><code class=\"language-markdown\">${html_encode(md_fence)}</code></pre>"
+        let f = VirtualFile.from_text("/toml.html", "", html, Metadata.new("/"), .None)
+        let res = run_highlight_step(def, [move f])?
+        let page = res.files[0].text
+
+        // Standalone TOML: comment, section header, string, date, boolean
+        assert page.contains("data-language=\"toml\"")
+        assert page.contains("style=\"--0:#6A737D;--1:#6A737D\"># config</span>")
+        assert page.contains("style=\"--0:#6F42C1;--1:#B392F0\">package</span>")
+        assert page.contains("style=\"--0:#032F62;--1:#9ECBFF\">&quot;bouze&quot;</span>")
+        assert page.contains("style=\"--0:#005CC5;--1:#79B8FF\">true</span>")
+
+        // Markdown +++ TOML front matter: strings & dates highlighted as TOML, followed by Markdown heading
+        assert page.contains("style=\"--0:#032F62;--1:#9ECBFF\">&quot;Getting started&quot;</span>")
+        assert page.contains("style=\"--0:#005CC5;--1:#79B8FF\">2026-04-15</span>")
+        assert page.contains("style=\"--0:#032F62;--1:#9ECBFF\">&quot;doc.html&quot;</span>")
+        assert page.contains("style=\"--0:#005CC5;--0fw:bold;--1:#79B8FF;--1fw:bold\"># Heading</span>")
+
+        // Embedded ```toml fence inside Markdown
+        assert page.contains("style=\"--0:#032F62;--1:#9ECBFF\">&quot;Hello&quot;</span>")
+        assert page.contains("style=\"--0:#005CC5;--1:#79B8FF\">42</span>")
     }
 }
 

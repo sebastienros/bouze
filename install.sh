@@ -125,7 +125,8 @@ detect_rid() {
     case "$(uname -s)" in
         Linux) os=linux ;;
         Darwin) os=osx ;;
-        *) fail "unsupported operating system $(uname -s): bouze ships prebuilt binaries for Linux (x64, arm64) and macOS (arm64)" ;;
+        MINGW*|MSYS*|CYGWIN*) fail "use install.ps1 on Windows (win-x64): irm https://github.com/$REPO/releases/latest/download/install.ps1 | iex" ;;
+        *) fail "unsupported operating system $(uname -s): bouze ships prebuilt binaries for Linux (x64, arm64), macOS (arm64), and Windows (x64 via install.ps1)" ;;
     esac
     case "$(uname -m)" in
         x86_64|amd64) arch=x64 ;;

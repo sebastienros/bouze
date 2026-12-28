@@ -87,4 +87,4 @@ In your repository's **Settings → Pages**:
 
 1. Set **Source** to **GitHub Actions** (`build_type: workflow`).
 2. Enable **Enforce HTTPS** (`https_enforced: true`).
-3. Keep `check-markdown`, `check-code`, and `check-links` enabled in `douze.yml` — broken links or invalid code blocks fail CI before anything is deployed.
+3. Keep `check-markdown`, `check-code`, and `check-links` enabled in `bouze.yml` — broken links or invalid code blocks fail CI before anything is deployed.
