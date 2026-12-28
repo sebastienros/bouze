@@ -35,8 +35,6 @@ pub fn parse(src: str) -> Template fails { Error } {
 pub fn parse_with(src: str, options: ParserOptions) -> Template fails { Error } {
     if !has_liquid_syntax(src) {
         let tmpl = Template.plain_text(src)
-        tmpl.parser_trimming = options.trimming
-        tmpl.parser_greedy = options.greedy
         if options.track_statement_locations && !src.is_empty() {
             tmpl.locations.push(SourceSpan { offset: 0u64, length: src.len(), line: 1u64, col: 1u64 })
         }
@@ -52,15 +50,8 @@ pub fn parse_with(src: str, options: ParserOptions) -> Template fails { Error } 
         fail parse_err("unexpected tag '{% $stop %}'", 1u64, 1u64)
     }
     let blank = stmts_are_blank(stmts)
-    Template {
-        source: src.clone(),
-        stmts: move stmts,
-        is_blank: blank,
-        has_liquid: true,
-        locations: move locations,
-        parser_trimming: options.trimming,
-        parser_greedy: options.greedy,
-    }
+    let has_cont = stmts_use_for_continue(stmts)
+    make_template(src, move stmts, blank, true, move locations, has_cont)
 }
 
 priv fn is_ws_byte(b: u8) -> bool {
@@ -539,6 +530,52 @@ priv fn stmts_are_blank(stmts: Vec<Stmt>) -> bool {
         }
     }
     true
+}
+
+priv fn stmt_uses_for_continue(s: Stmt) -> bool {
+    match s {
+        .For { offset, body, else_body, .. } => {
+            if offset is .Continue { return true }
+            stmts_use_for_continue(body) || stmts_use_for_continue(else_body)
+        }
+        .If { branches, else_body, .. } => {
+            for br in branches {
+                if stmts_use_for_continue(br.body) { return true }
+            }
+            stmts_use_for_continue(else_body)
+        }
+        .Unless { elsif_branches, body, else_body, .. } => {
+            if stmts_use_for_continue(body) || stmts_use_for_continue(else_body) { return true }
+            for br in elsif_branches {
+                if stmts_use_for_continue(br.body) { return true }
+            }
+            false
+        }
+        .Case { blocks, .. } => {
+            for blk in blocks {
+                match blk {
+                    .When { body, .. } => if stmts_use_for_continue(body) { return true }
+                    .Else { body } => if stmts_use_for_continue(body) { return true }
+                }
+            }
+            false
+        }
+        .Capture { body, .. } | .TableRow { body, .. } | .IfChanged { body } => {
+            stmts_use_for_continue(body)
+        }
+        // An include shares the parent's for_offsets cursor, so conservatively enable tracking if any include exists
+        .Include { .. } => true
+        _ => false
+    }
+}
+
+priv fn stmts_use_for_continue(stmts: Vec<Stmt>) -> bool {
+    for s in stmts {
+        if stmt_uses_for_continue(s) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn contains_str(xs: Vec<str>, target: str) -> bool {
@@ -1254,7 +1291,7 @@ priv fn parse_primary(
             // Bracketed root lookup: `{{ [something] }}` or `{{ ['a'].b }}`
             let steps: Vec<IndexStep> = []
             parse_member_steps(toks, mut p, line, col, opts, depth + 1, mut steps)?
-            .Var { root: "", steps: move steps, all_static_props: false }
+            .Var { root: "", static_props: [], steps: move steps, all_static_props: false }
         }
         .Ident(name) => {
             let id = name.clone()
@@ -1268,10 +1305,45 @@ priv fn parse_primary(
                 if id == "nil" || id == "null" { return .LitNil }
                 if id == "empty" { return .LitEmpty }
                 if id == "blank" { return .LitBlank }
+                return .Var { root: move id, static_props: [], steps: [], all_static_props: true }
             }
+            let sprops: Vec<str> = []
             let steps: Vec<IndexStep> = []
-            let all_static = parse_member_steps(toks, mut p, line, col, opts, depth + 1, mut steps)?
-            .Var { root: move id, steps: move steps, all_static_props: all_static }
+            let all_static = true
+            loop {
+                if toks[p].tok is .Dot {
+                    p = p + 1
+                    match toks[p].tok {
+                        .Ident(prop) => {
+                            if all_static {
+                                sprops.push(prop.clone())
+                            } else {
+                                steps.push(.Prop(prop.clone()))
+                            }
+                            p = p + 1
+                        }
+                        _ => fail parse_err("expected property name after '.'", line, col)
+                    }
+                } else if toks[p].tok is .LBracket {
+                    if all_static {
+                        all_static = false
+                        for sp in move sprops {
+                            steps.push(.Prop(move sp))
+                        }
+                        sprops = []
+                    }
+                    p = p + 1
+                    let idx_expr = parse_primary(toks, mut p, line, col, opts, depth + 1, false)?
+                    if !(toks[p].tok is .RBracket) {
+                        fail parse_err("expected ']'", line, col)
+                    }
+                    p = p + 1
+                    steps.push(.ExprIndex(Box.new(move idx_expr)))
+                } else {
+                    break
+                }
+            }
+            .Var { root: move id, static_props: move sprops, steps: move steps, all_static_props: all_static }
         }
         _ => fail parse_err("unexpected token in Liquid expression", line, col)
     }

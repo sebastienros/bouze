@@ -229,7 +229,7 @@ pub fn ScopeSet.resolve_dotted(sc: ScopeSet, meta: Metadata, dotted: str, fallba
 }
 
 /// Walk a read-borrowed `Node` down a list of property names, cloning ONLY the final value.
-priv fn walk_node_props(node: Node, props: Vec<str>, idx: u64) -> Option<Node> {
+priv fn walk_node_props(node: Node, props: [str], idx: u64) -> Option<Node> {
     if idx >= props.len() {
         return .Some(node.clone())
     }
@@ -269,7 +269,7 @@ priv fn walk_node_props(node: Node, props: Vec<str>, idx: u64) -> Option<Node> {
 }
 
 /// Zero-copy borrowed property chain lookup in `ScopeSet`: avoids cloning intermediate objects/arrays (e.g. `collections`).
-pub fn ScopeSet.resolve_props_borrowed(sc: ScopeSet, meta: Metadata, root: str, props: Vec<str>, fallback: Option<Node>) -> Option<Node> {
+pub fn ScopeSet.resolve_props_borrowed(sc: ScopeSet, meta: Metadata, root: str, props: [str], fallback: Option<Node>) -> Option<Node> {
     // 1. Own metadata
     if meta.own is .Obj(entries) {
         for e in entries {

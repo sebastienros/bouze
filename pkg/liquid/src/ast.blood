@@ -11,7 +11,7 @@ pub struct SourceSpan {
 
 /// Built-in filters resolved to an integer enum at parse time for O(1) jump-table dispatch.
 @derive(Copy, Eq, Show)
-pub enum BuiltinFilter {
+priv enum BuiltinFilter {
     Custom,
     // Math
     Abs,
@@ -83,7 +83,7 @@ pub enum BuiltinFilter {
     TimeZone,
 }
 
-pub fn resolve_builtin_filter(name: str) -> BuiltinFilter {
+priv fn resolve_builtin_filter(name: str) -> BuiltinFilter {
     match name {
         "abs" => .Abs
         "at_least" => .AtLeast
@@ -153,25 +153,25 @@ pub fn resolve_builtin_filter(name: str) -> BuiltinFilter {
     }
 }
 
-pub enum IndexStep {
+priv enum IndexStep {
     Prop(str),
     IntProp(i64),
     ExprIndex(Box<Expr>),
 }
 
-pub struct FilterArg {
+priv struct FilterArg {
     pub name: str,
     pub value: Expr,
 }
 
-pub struct FilterCall {
+priv struct FilterCall {
     pub name: str,
     pub builtin: BuiltinFilter,
     pub args: Vec<FilterArg>,
 }
 
 @derive(Copy, Eq, Show)
-pub enum BinOp {
+priv enum BinOp {
     Eq,
     Ne,
     Lt,
@@ -185,7 +185,7 @@ pub enum BinOp {
     Or,
 }
 
-pub enum Expr {
+priv enum Expr {
     LitNil,
     LitBool(bool),
     LitInt(i64),
@@ -194,43 +194,45 @@ pub enum Expr {
     LitStr(str),
     LitEmpty,
     LitBlank,
-    /// Variable path: `root` is identifier name (empty when starting with bracketed root like `[something]`).
-    Var { root: str, steps: Vec<IndexStep>, all_static_props: bool },
+    /// Variable path:
+    /// - Static dotted chains (`a.b.c`): `all_static_props == true`, property names stored in `static_props` (`steps` empty).
+    /// - Dynamic chains (`[x]`, `a[b].c`): `all_static_props == false`, steps stored in `steps`.
+    Var { root: str, static_props: Vec<str>, steps: Vec<IndexStep>, all_static_props: bool },
     Range { start: Box<Expr>, end: Box<Expr> },
     Filter { input: Box<Expr>, calls: Vec<FilterCall> },
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
     Not(Box<Expr>),
 }
 
-pub struct IfBranch {
+priv struct IfBranch {
     pub cond: Expr,
     pub body: Vec<Stmt>,
 }
 
-pub enum CaseBlock {
+priv enum CaseBlock {
     When { values: Vec<Expr>, body: Vec<Stmt> },
     Else { body: Vec<Stmt> },
 }
 
-pub struct NamedArg {
+priv struct NamedArg {
     pub name: str,
     pub value: Expr,
 }
 
-pub enum OffsetSpec {
+priv enum OffsetSpec {
     None,
     Continue,
     Expr(Expr),
 }
 
-pub const ADJ_LEFT_TAG: u8 = 1u8
-pub const ADJ_LEFT_OUT: u8 = 2u8
-pub const ADJ_LEFT_FORCE: u8 = 4u8
-pub const ADJ_RIGHT_TAG: u8 = 8u8
-pub const ADJ_RIGHT_OUT: u8 = 16u8
-pub const ADJ_RIGHT_FORCE: u8 = 32u8
+priv const ADJ_LEFT_TAG: u8 = 1u8
+priv const ADJ_LEFT_OUT: u8 = 2u8
+priv const ADJ_LEFT_FORCE: u8 = 4u8
+priv const ADJ_RIGHT_TAG: u8 = 8u8
+priv const ADJ_RIGHT_OUT: u8 = 16u8
+priv const ADJ_RIGHT_FORCE: u8 = 32u8
 
-pub enum Stmt {
+priv enum Stmt {
     /// Zero-copy slice `[start..end)` into `Template.source` (with adjacency flags for render-time trimming).
     TextSpan { start: u64, end: u64, is_blank: bool, adj: u8 },
     /// Comment / doc / no-op statement (`is_blank = false` for non-empty `{% doc %}`).
@@ -303,16 +305,36 @@ pub enum Stmt {
     },
 }
 
-/// Immutable parsed Liquid template AST. Parse once, render many times (zero-copy literal spans into `source`).
+/// Immutable parsed Liquid template AST. Parse once, render many times concurrently (zero-copy literal spans into `source`).
 pub struct Template {
     pub source: str,
-    pub stmts: Vec<Stmt>,
+    priv stmts: Vec<Stmt>,
     pub is_blank: bool,
     pub has_liquid: bool,
     pub locations: Vec<SourceSpan>,
-    pub parser_trimming: TrimmingFlags,
-    pub parser_greedy: bool,
+    priv uses_for_continue: bool,
 }
+
+priv fn make_template(
+    source: str,
+    move stmts: Vec<Stmt>,
+    is_blank: bool,
+    has_liquid: bool,
+    move locations: Vec<SourceSpan>,
+    uses_for_continue: bool,
+) -> Template {
+    Template {
+        source: source.clone(),
+        stmts: move stmts,
+        is_blank,
+        has_liquid,
+        locations: move locations,
+        uses_for_continue,
+    }
+}
+
+priv fn template_uses_for_continue(t: Template) -> bool { t.uses_for_continue }
+priv fn template_stmts(t: Template) -> [Stmt] from { t } { t.stmts }
 
 pub fn Template.plain_text(source: str) -> Template {
     let n = source.len()
@@ -328,7 +350,11 @@ pub fn Template.plain_text(source: str) -> Template {
         is_blank: blank,
         has_liquid: false,
         locations: [],
-        parser_trimming: TrimmingFlags.none(),
-        parser_greedy: true,
+        uses_for_continue: false,
     }
+}
+
+/// Number of top-level statements in the parsed template.
+pub fn Template.statement_count(t: Template) -> u64 {
+    t.stmts.len()
 }

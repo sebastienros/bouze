@@ -39,10 +39,10 @@ pub fn Error.at(kind: ErrorKind, message: str, line: u64, col: u64) -> Error {
     Error { kind, message: message.clone(), line, col }
 }
 
-pub fn parse_err(message: str, line: u64, col: u64) -> Error {
+priv fn parse_err(message: str, line: u64, col: u64) -> Error {
     Error { kind: .Parse, message: message.clone(), line, col }
 }
 
-pub fn render_err(kind: ErrorKind, message: str) -> Error {
+priv fn render_err(kind: ErrorKind, message: str) -> Error {
     Error { kind, message: message.clone(), line: 0, col: 0 }
 }

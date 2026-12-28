@@ -21,6 +21,7 @@ Bouze depends exclusively on 10 official Blood ecosystem packages declared in [`
 | `zip` | Lazily decompresses bundled TextMate grammars (`tm-grammars` + `source.blood`) and VS Code themes (`tm-themes`). |
 | `mermaid` | Pure-Blood Mermaid flowchart/diagram-to-SVG rendering. |
 | `math.tex` | Pure-Blood LaTeX math-to-MathML compiler. |
+| `liquid` (`pkg/liquid`) | Reusable zero-dependency, zero-capability (`caps: []`) Liquid template engine (Golden Liquid + Fluid parity). |
 
 All standard I/O, filesystem access, TCP sockets (`serve`), process spawning (`git`), atomics, mutexes, and the `PoolTasks` work-stealing thread pool come from Blood's `std` library.
 
@@ -49,11 +50,12 @@ bouze/
 │   ├── tm_tokenizer.blood  # Lazy state-stack TextMate tokenizer with capture & injection support
 │   ├── code_block.blood    # Fence meta parser, line/inline markers, diff syntax, collapsed sections
 │   └── textmate_data.blood # Bundled textmate.zip (tm-grammars, tm-themes, Blood source.blood)
+├── pkg/liquid/             # Standalone pure-Blood Liquid engine (`caps: []`, zero deps)
+│   ├── README.md           # Package documentation, options reference, Host services, benchmarks
+│   └── src/                # Parser, AST, Value/DateTime, standard filters, evaluator, Golden/Fluid tests
 ├── liquid/
-│   ├── ast.blood           # Liquid statement & expression AST
-│   ├── parse.blood         # Tokenizer & recursive-descent Liquid parser
-│   ├── eval.blood          # Zero-copy AST evaluator with pre-parsed includes
-│   └── filters.blood       # Standard Liquid + Douze navigation/taxonomy/feed filters
+│   ├── eval.blood          # Douze composable Host layers (ScopeSet resolver, _includes cache, clock)
+│   └── filters.blood       # Douze navigation, taxonomy, TOC, excerpt, and feed filters
 ├── markdown/
 │   ├── render.blood        # Douze Markdown preprocessor (alerts, asides, tabs, math, fences)
 │   ├── graphviz.blood      # Pure-Blood DOT layout & SVG emitter
@@ -80,7 +82,7 @@ flowchart TD
 
 Blood's algebraic effect system keeps side effects explicit across the codebase:
 
-- Pure modules (`node.blood`, `glob.blood`, `liquid/parse.blood`, `markdown/charts.blood`, `markdown/graphviz.blood`) have zero I/O effects.
+- Pure modules (`pkg/liquid`, `node.blood`, `glob.blood`, `markdown/charts.blood`, `markdown/graphviz.blood`) have zero I/O effects (`pkg/liquid` enforces `caps: []` in its manifest).
 - Parallel compute steps declare `needs { std.tasks.Tasks }`.
 - Only `engine.blood`, `steps/write.blood`, `steps/git.blood`, and `serve.blood` request `std.sys.Fs`, `std.sys.Process`, `std.sys.Clock`, or `std.sys.Net`.
 - `main.blood` wires `provide { std.sys.Host, std.tasks.PoolTasks }` once at the process boundary.

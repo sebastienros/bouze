@@ -105,26 +105,16 @@ priv fn liquid_val_to_value(move lv: LiquidVal) -> liquid.Value {
     }
 }
 
-/// Douze host layer plugging `ScopeSet` zero-copy lookups, pre-parsed `_includes/` AST cache,
-/// O(1) collection neighbor lookup, and Douze custom filters into `pkg/liquid`.
-priv layer DouzeLiquidHost(
+/// Douze `Resolver` service plugging zero-copy `ScopeSet` lookups and O(1) collection neighbor lookup into `pkg/liquid`.
+priv layer DouzeResolver(
     scopes: ScopeSet,
     meta: Metadata,
     fallback: Option<Node>,
     ctx: BuildContext,
-): liquid.Host {
-    fn has_resolver() -> bool { true }
-    fn has_custom_filters() -> bool { true }
-    fn has_hooks() -> bool { false }
-    fn has_encoder() -> bool { false }
-
+): liquid.Resolver {
     fn resolve_var(root: str, props: [str]) -> Option<liquid.Value> {
         if !props.is_empty() {
-            let pvec: Vec<str> = Vec.with_capacity(props.len())
-            for p in props {
-                pvec.push(p.clone())
-            }
-            match scopes.resolve_props_borrowed(meta, root, pvec, fallback) {
+            match scopes.resolve_props_borrowed(meta, root, props, fallback) {
                 .Some(n) => .Some(node_to_liquid(move n))
                 .None => .None
             }
@@ -164,7 +154,15 @@ priv layer DouzeLiquidHost(
         }
         .None
     }
+}
 
+/// Douze `Filters` service providing Douze custom filters.
+priv layer DouzeFilters(
+    scopes: ScopeSet,
+    meta: Metadata,
+    fallback: Option<Node>,
+    ctx: BuildContext,
+): liquid.Filters {
     fn apply_filter(
         name: str,
         input: liquid.Value,
@@ -173,10 +171,13 @@ priv layer DouzeLiquidHost(
         try {
             apply_douze_filter(name, input, args, scopes, meta, fallback, ctx)?
         } catch {
-            e => fail liquid.render_err(.Render, e.msg)
+            e => fail liquid.Error.new(.Render, e.msg)
         }
     }
+}
 
+/// Douze `TemplateLoader` service plugging pre-parsed `_includes/` AST cache into `pkg/liquid`.
+priv layer DouzeTemplateLoader(ctx: BuildContext): liquid.TemplateLoader {
     fn load_template(name: str) -> Option<liquid.LoadedPartial> fails { liquid.Error } {
         if ctx.find_parsed_include_idx(name) is .Some(pidx) {
             if !ctx.parsed_includes[pidx].has_liquid {
@@ -185,44 +186,44 @@ priv layer DouzeLiquidHost(
             return .Some(.Parsed(ctx.parsed_includes[pidx].template.clone()))
         }
         let .Some(tmpl_src) = ctx.load_include(name) else {
-            fail liquid.render_err(.TemplateNotFound, "include '$name' not found in '${ctx.site.includes_folder}'")
+            fail liquid.Error.new(.TemplateNotFound, "include '$name' not found in '${ctx.site.includes_folder}'")
         }
         let fm = try {
             split_frontmatter(tmpl_src)?
         } catch {
-            e => fail liquid.render_err(.Render, e.msg)
+            e => fail liquid.Error.new(.Render, e.msg)
         }
         if !has_liquid_syntax(fm.body) {
             return .Some(.PlainText(fm.body))
         }
         .Some(.Source(fm.body))
     }
-
-    fn on_assign(_name: str, move value: liquid.Value) -> liquid.Value fails { liquid.Error } { move value }
-    fn on_capture(_name: str, move value: str) -> str fails { liquid.Error } { move value }
-    fn on_undefined(_name: str) -> Option<liquid.Value> fails { liquid.Error } { .None }
-    fn encode_output(_text: str, mut _out: std.text.Builder) -> bool { false }
-    fn now_unix_sec() -> Option<i64> { .Some(ctx.build_date.unix_sec) }
-    fn resolve_time_zone(_id: str) -> Option<liquid.TimeZone> { .None }
 }
 
-priv fn make_douze_context(
+/// Douze `Clock` service providing deterministic build date for `'now'`/`'today'`.
+priv layer DouzeClock(now_sec: i64): liquid.Clock {
+    fn now_unix_sec() -> Option<i64> { .Some(now_sec) }
+}
+
+priv fn make_douze_options(
     cap_hint: u64,
     ctx: BuildContext,
     enc: EncoderKind,
-) -> liquid.TemplateContext {
+) -> liquid.TemplateOptions {
     let opts = liquid.TemplateOptions.default()
     opts.encoder = map_encoder(enc)
     opts.max_recursion = 32u64
-    opts.output_buffer_size = if cap_hint > 0u64 { cap_hint } else { 4096u64 }
-    opts.now_unix_sec = ctx.build_date.unix_sec
+    if cap_hint > 0u64 {
+        opts.initial_buffer_capacity = .Some(cap_hint)
+    }
+    opts.now_unix_sec = .Some(ctx.build_date.unix_sec)
     opts.time_zone = if ctx.build_date.offset_sec == 0i32 {
         liquid.TimeZone.utc()
     } else {
         liquid.TimeZone.fixed(ctx.build_date.offset_sec, "")
     }
     opts.parser_options = douze_parser_options()
-    liquid.TemplateContext.with_options(move opts)
+    opts
 }
 
 /// Render a Liquid template string with optional extra local variables (e.g. `content` for layouts).
@@ -247,15 +248,23 @@ pub fn render_liquid(
         return RenderResult { output: src.clone(), captured: Node.empty_obj() }
     }
     let tmpl = parse_douze_liquid(work_src)?
-    let lctx = make_douze_context(src.len() + 64u64, ctx, enc)
+    let opts = make_douze_options(src.len() + 64u64, ctx, enc)
+    let lctx = liquid.TemplateContext.new()
     for pair in extra_locals {
         lctx.set_value(pair.0, liquid_val_to_value(pair.1.clone()))
     }
-    let raw_out = provide { DouzeLiquidHost(scopes, meta, fallback, ctx) } {
-        try {
-            liquid.render_with_host(tmpl, mut lctx)?
-        } catch {
-            e => fail err(e.format())
+    let raw_out = provide { liquid.DefaultHost } {
+        provide {
+            DouzeResolver(scopes, meta, fallback, ctx),
+            DouzeFilters(scopes, meta, fallback, ctx),
+            DouzeTemplateLoader(ctx),
+            DouzeClock(ctx.build_date.unix_sec),
+        } {
+            try {
+                liquid.render_with_host(tmpl, opts, mut lctx)?
+            } catch {
+                e => fail err(e.format())
+            }
         }
     }
     let final_out = fences.restore(raw_out)
@@ -278,15 +287,23 @@ pub fn render_parsed_liquid(
     enc: EncoderKind,
     move extra_locals: Vec<(str, LiquidVal)>,
 ) -> RenderResult fails { BouzeError } {
-    let lctx = make_douze_context(cap_hint, ctx, enc)
+    let opts = make_douze_options(cap_hint, ctx, enc)
+    let lctx = liquid.TemplateContext.new()
     for pair in move extra_locals {
         lctx.set_value(pair.0, liquid_val_to_value(move pair.1))
     }
-    let output = provide { DouzeLiquidHost(scopes, meta, fallback, ctx) } {
-        try {
-            liquid.render_with_host(tmpl, mut lctx)?
-        } catch {
-            e => fail err(e.format())
+    let output = provide { liquid.DefaultHost } {
+        provide {
+            DouzeResolver(scopes, meta, fallback, ctx),
+            DouzeFilters(scopes, meta, fallback, ctx),
+            DouzeTemplateLoader(ctx),
+            DouzeClock(ctx.build_date.unix_sec),
+        } {
+            try {
+                liquid.render_with_host(tmpl, opts, mut lctx)?
+            } catch {
+                e => fail err(e.format())
+            }
         }
     }
     let captured = Node.empty_obj()
@@ -298,13 +315,13 @@ pub fn render_parsed_liquid(
 
 test "liquid parser basic" {
     let t = parse_douze_liquid("{%- assign x = 1 -%}{% for i in (1..3) %}{{ i }}{% endfor %}")?
-    assert t.stmts.len() == 2
+    assert t.statement_count() == 2
     let t2 = parse_douze_liquid("{{ toc | toc: class: \"outline__list\", max-depth: 3 | raw }}")?
-    assert t2.stmts.len() == 1
+    assert t2.statement_count() == 1
     let t3 = parse_douze_liquid("{% if nav_item.href == nav_clean_url %}a{% elsif nav_item.open and url != \"/x\" %}b{% endif %}")?
-    assert t3.stmts.len() == 1
+    assert t3.statement_count() == 1
     let t4 = parse_douze_liquid("{% raw %}{{{% endraw %} and {% raw %}{%{% endraw %}")?
-    assert t4.stmts.len() == 3
+    assert t4.statement_count() == 3
 }
 
 test "liquid eval end to end" {

@@ -8,10 +8,10 @@ priv fn make_products_context(count: u64) -> TemplateContext {
     let items: Vec<Value> = Vec.with_capacity(count)
     for i in 0..count {
         items.push(.Object([
-            Entry { key: "name", value: .Str("Product #$i") },
-            Entry { key: "price", value: .Int((i * 10u64 + 99u64).to_i64()) },
-            Entry { key: "featured", value: .Bool((i % 3u64) == 0u64) },
-            Entry { key: "description", value: .Str("High-performance handcrafted widget designed for fast static site generation #$i.") },
+            Entry.str("name", "Product #$i"),
+            Entry.int("price", (i * 10u64 + 99u64).to_i64()),
+            Entry.bool("featured", (i % 3u64) == 0u64),
+            Entry.str("description", "High-performance handcrafted widget designed for fast static site generation #$i."),
         ]))
     }
     let ctx = TemplateContext.new()
@@ -19,19 +19,65 @@ priv fn make_products_context(count: u64) -> TemplateContext {
     move ctx
 }
 
+// Exact Fluid.Benchmarks/product.liquid fixture (100 products, 445-char Lorem, truncate: 15)
+priv fn fluid_product_template() -> str {
+    "<ul id='products'>\n  {% for product in products %}\n    <li>\n      <h2>{{ product.name }}</h2>\n           Only {{ product.price }}\n           {{ product.description | truncate: 15 }}\n    </li>\n  {% endfor %}\n</ul>"
+}
+
+priv fn fluid_lorem() -> str {
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum"
+}
+
+priv fn make_fluid_products_options(count: u64) -> TemplateOptions {
+    let lorem = fluid_lorem()
+    let items: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        items.push(.Object([
+            Entry.str("name", "Name$i"),
+            Entry.int("price", i.to_i64()),
+            Entry.str("description", lorem),
+        ]))
+    }
+    let opts = TemplateOptions.default().with_initial_buffer_capacity(16384u64)
+    opts.set_global("products", .Array(move items))
+    move opts
+}
+
+// Exact Fluid.Benchmarks/blogpost.liquid fixture (used by FluidBenchmarks.ParseBig)
+priv fn fluid_blogpost_template() -> str {
+    "<!-- Page Header -->\n<!-- Set your background image for this header on the line below. -->\n{% assign imagePath = Model.ContentItem.Content.BlogPost.Image.Paths.first %}\n{% if imagePath == nil %}\n    <header class=\"masthead\" style=\"background-image: url('{{ \"~/TheBlogTheme/img/post-bg.jpg\" | href }}')\">\n{% else %}\n    {% assign anchor = Model.ContentItem.Content.BlogPost.Image.Anchors.first %}\n    <header class=\"masthead\" style=\"background-image: url('{{ imagePath | asset_url | resize_url: profile:\"banner\", anchor: anchor }}')\">\n{% endif %}\n    <div class=\"overlay\"></div>\n    <div class=\"container\">\n        <div class=\"row\">\n            <div class=\"col-lg-8 col-md-10 mx-auto\">\n                <div class=\"post-heading\">\n                    <h1>{{ Model.ContentItem.DisplayText }}</h1>\n                    <h2 class=\"subheading\">{{ Model.ContentItem.Content.BlogPost.Subtitle.Text }}</h2>\n                    <span class=\"meta\">\n                        {% assign format = \"MMMM dd, yyyy\" | t %}\n                        {% assign dateTime = \"DateTime\" | shape_new: utc: Model.ContentItem.CreatedUtc, format: format | shape_stringify %}\n                        {{ \"Posted by\" | t }} <a href=\"#\">{{ Model.ContentItem.Author }}</a> {{ \"on [0]\" | t: dateTime | raw }}\n                    </span>\n                </div>\n            </div>\n        </div>\n    </div>\n</header>\n\n<div class=\"collapse navbar-collapse\" id=\"navbarResponsive\">\n    <ul class=\"navbar-nav ml-auto\">\n        {% for item in Model.Items %}\n        {{ item | shape_render }}\n        {% endfor %}\n    </ul>\n</div>"
+}
+
 priv fn sample_blog_template() -> str {
     "<!doctype html><html><head><title>{{ page.title | escape }} - {{ site.title }}</title></head><body>{% include 'header' %}<main><h1>{{ page.title }}</h1><time>{{ page.date | date: '%B %d, %Y' }}</time><ul class=\"tags\">{% for t in page.tags %}<li>{{ t | downcase }}</li>{% endfor %}</ul></main></body></html>"
 }
 
+priv fn make_blog_options() -> TemplateOptions {
+    let opts = TemplateOptions.default()
+    let _ = try { opts.preparse_partial("header.liquid", "<header><nav><a href=\"/\">{{ site.title }}</a></nav></header>")? }
+    move opts
+}
+
 priv fn make_blog_context() -> TemplateContext {
     let ctx = TemplateContext.new()
-    ctx.set_value("site", .Object([Entry { key: "title", value: .Str("Bouze Blog") }]))
+    ctx.set_value("site", .Object([Entry.str("title", "Bouze Blog")]))
     ctx.set_value("page", .Object([
-        Entry { key: "title", value: .Str("Fast Liquid Templates in Pure Blood") },
-        Entry { key: "date", value: .Str("2026-12-27 12:00:00 UTC") },
-        Entry { key: "tags", value: .Array([.Str("Blood"), .Str("Liquid"), .Str("Performance"), .Str("SSG")]) },
+        Entry.str("title", "Fast Liquid Templates in Pure Blood"),
+        Entry.str("date", "2026-12-27 12:00:00 UTC"),
+        Entry.new("tags", .Array([.Str("Blood"), .Str("Liquid"), .Str("Performance"), .Str("SSG")])),
     ]))
-    ctx.add_partial("header.liquid", "<header><nav><a href=\"/\">{{ site.title }}</a></nav></header>")
+    move ctx
+}
+
+priv fn make_nested_tags_context(count: u64) -> TemplateContext {
+    let tags: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        tags.push(.Str("Tag-$i"))
+    }
+    let ctx = TemplateContext.new()
+    ctx.set_value("page", .Object([
+        Entry.new("tags", .Array(move tags)),
+    ]))
     move ctx
 }
 
@@ -54,7 +100,19 @@ pub fn bench_parse_products(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         if (try { parse(src)? }) is .Ok(t) {
-            acc = acc.wrapping_add(t.stmts.len())
+            acc = acc.wrapping_add(t.statement_count())
+        }
+    }
+    acc
+}
+
+pub fn bench_fluid_parse_blogpost(mut b: std.perf.Bencher) -> u64 {
+    let src = fluid_blogpost_template()
+    b.set_bytes_per_iter(src.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { parse(src)? }) is .Ok(t) {
+            acc = acc.wrapping_add(t.statement_count())
         }
     }
     acc
@@ -75,16 +133,35 @@ pub fn bench_render_products_50(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-pub fn bench_render_blog_with_partial(mut b: std.perf.Bencher) -> u64 {
-    let src = sample_blog_template()
+/// Fluid's exact `product.liquid` benchmark: 100 products with 445-char Lorem, `truncate: 15`,
+/// fresh `TemplateContext.new()` per render sharing an immutable `TemplateOptions`.
+pub fn bench_fluid_product_100(mut b: std.perf.Bencher) -> u64 {
+    let src = fluid_product_template()
     let .Ok(tmpl) = try { parse(src)? } else { return 0u64 }
-    let ctx = make_blog_context()
-    // Warm up partial AST cache once before timing
-    let first_len: u64 = if (try { render(tmpl, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    let opts = make_fluid_products_options(100u64)
+    let probe_ctx = TemplateContext.new()
+    let first_len: u64 = if (try { render_with_options(tmpl, opts, mut probe_ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
     b.set_bytes_per_iter(first_len)
     let acc: u64 = 0u64
     while b.step() {
-        if (try { render(tmpl, mut ctx)? }) is .Ok(s) {
+        let ctx = TemplateContext.new()
+        if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_blog_with_partial(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_blog_template()
+    let .Ok(tmpl) = try { parse(src)? } else { return 0u64 }
+    let opts = make_blog_options()
+    let ctx = make_blog_context()
+    let first_len: u64 = if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) {
             acc = acc.wrapping_add(s.len())
         }
     }
@@ -105,6 +182,51 @@ pub fn bench_render_plain_text_2kb(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+pub fn bench_render_nested_loop_50(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(tmpl) = try { parse("<ul>{% for t in page.tags %}<li>{{ t | downcase }}</li>{% endfor %}</ul>")? } else { return 0u64 }
+    let ctx = make_nested_tags_context(50u64)
+    let first_len: u64 = if (try { render(tmpl, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render(tmpl, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_range_1000(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(tmpl) = try { parse("{% for i in (1..1000) %}{{ i }},{% endfor %}")? } else { return 0u64 }
+    let opts = TemplateOptions.default().with_initial_buffer_capacity(4096u64)
+    let ctx = TemplateContext.new()
+    let first_len: u64 = if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_render_partial_loop_50(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(tmpl) = try { parse("<ul>{% render 'item' for products %}</ul>")? } else { return 0u64 }
+    let opts = TemplateOptions.default().with_initial_buffer_capacity(4096u64)
+    let _ = try { opts.preparse_partial("item.liquid", "<li>{{ item.name }}: $${{ item.price }}</li>")? }
+    let ctx = make_products_context(50u64)
+    let first_len: u64 = if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) { s.len() } else { 0u64 }
+    b.set_bytes_per_iter(first_len)
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try { render_with_options(tmpl, opts, mut ctx)? }) is .Ok(s) {
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
 // ============================================================
 // Repeatable timing + allocation test (`blood test --release --show-output`)
 // ============================================================
@@ -115,28 +237,62 @@ test "liquid: parse and render performance benchmark" {
         let .Ok(prod_tmpl) = try { parse(prod_src)? } else { assert false; return }
         let prod_ctx = make_products_context(50u64)
 
+        let fluid_src = fluid_product_template()
+        let .Ok(fluid_tmpl) = try { parse(fluid_src)? } else { assert false; return }
+        let fluid_opts = make_fluid_products_options(100u64)
+        let fluid_check = try { render_with_options(fluid_tmpl, fluid_opts, mut TemplateContext.new())? }
+        assert fluid_check is .Ok(_)
+        if fluid_check is .Ok(fc) {
+            assert fc.contains("<h2>Name0</h2>")
+            assert fc.contains("<h2>Name99</h2>")
+            assert fc.contains("Lorem ipsum ...")
+            assert fc.contains("Only 0")
+        }
+
+        let blogpost_src = fluid_blogpost_template()
+
         let blog_src = sample_blog_template()
         let .Ok(blog_tmpl) = try { parse(blog_src)? } else { assert false; return }
+        let blog_opts = make_blog_options()
         let blog_ctx = make_blog_context()
-        let _ = try { render(blog_tmpl, mut blog_ctx)? } // warm partial cache
 
         let plain_src = sample_plain_html()
         let .Ok(plain_tmpl) = try { parse(plain_src)? } else { assert false; return }
         let plain_ctx = TemplateContext.new()
 
-        // 1. Parse benchmark
+        let .Ok(range_tmpl) = try { parse("{% for i in (1..1000) %}{{ i }},{% endfor %}")? } else { assert false; return }
+        let range_opts = TemplateOptions.default().with_initial_buffer_capacity(4096u64)
+        let range_ctx = TemplateContext.new()
+
+        let .Ok(part_tmpl) = try { parse("<ul>{% render 'item' for products %}</ul>")? } else { assert false; return }
+        let part_opts = TemplateOptions.default().with_initial_buffer_capacity(4096u64)
+        let _ = try { part_opts.preparse_partial("item.liquid", "<li>{{ item.name }}: $${{ item.price }}</li>")? }
+
+        // 1. Parse products
         let parse_iters: u64 = 2000u64
         let t0 = std.perf.now_ns()
         let acc_p: u64 = 0u64
         for _ in 0..parse_iters {
             if (try { parse(prod_src)? }) is .Ok(t) {
-                acc_p = acc_p.wrapping_add(t.stmts.len())
+                acc_p = acc_p.wrapping_add(t.statement_count())
             }
         }
         let parse_ns = std.perf.now_ns() - t0
         let _ = acc_p.black_box()
 
-        // 2. Render 50-product listing benchmark
+        // 2. Parse Fluid blogpost.liquid
+        let bp_iters: u64 = 1000u64
+        let t_bp = std.perf.now_ns()
+        let acc_bp: u64 = 0u64
+        for _ in 0..bp_iters {
+            if (try { parse(blogpost_src)? }) is .Ok(t) {
+                acc_bp = acc_bp.wrapping_add(t.statement_count())
+            }
+        }
+        let bp_ns = std.perf.now_ns() - t_bp
+        let _ = acc_bp.black_box()
+
+        // 3. Render 50-product listing
         let prod_iters: u64 = 1000u64
         let a0 = std.perf.heap_allocs()
         let b0 = std.perf.heap_bytes()
@@ -154,21 +310,44 @@ test "liquid: parse and render performance benchmark" {
         let prod_hbytes = (std.perf.heap_bytes() - b0) / prod_iters
         let _ = acc_r.black_box()
 
-        // 3. Render blog layout with cached partial & date filter
+        // 4. Render Fluid product.liquid (100 items, fresh TemplateContext per iter)
+        let fl_iters: u64 = 1000u64
+        let fa0 = std.perf.heap_allocs()
+        let fb0 = std.perf.heap_bytes()
+        let t_fl = std.perf.now_ns()
+        let acc_fl: u64 = 0u64
+        let out_bytes_fl: u64 = 0u64
+        for _ in 0..fl_iters {
+            let lctx = TemplateContext.new()
+            if (try { render_with_options(fluid_tmpl, fluid_opts, mut lctx)? }) is .Ok(s) {
+                out_bytes_fl = s.len()
+                acc_fl = acc_fl.wrapping_add(s.len())
+            }
+        }
+        let fl_ns = std.perf.now_ns() - t_fl
+        let fl_allocs = (std.perf.heap_allocs() - fa0) / fl_iters
+        let fl_hbytes = (std.perf.heap_bytes() - fb0) / fl_iters
+        let _ = acc_fl.black_box()
+
+        // 5. Render blog layout with pre-parsed partial & date filter
         let blog_iters: u64 = 2000u64
+        let ba0 = std.perf.heap_allocs()
+        let bb0 = std.perf.heap_bytes()
         let t2 = std.perf.now_ns()
         let acc_b: u64 = 0u64
         let out_bytes_blog: u64 = 0u64
         for _ in 0..blog_iters {
-            if (try { render(blog_tmpl, mut blog_ctx)? }) is .Ok(s) {
+            if (try { render_with_options(blog_tmpl, blog_opts, mut blog_ctx)? }) is .Ok(s) {
                 out_bytes_blog = s.len()
                 acc_b = acc_b.wrapping_add(s.len())
             }
         }
         let blog_ns = std.perf.now_ns() - t2
+        let blog_allocs = (std.perf.heap_allocs() - ba0) / blog_iters
+        let blog_hbytes = (std.perf.heap_bytes() - bb0) / blog_iters
         let _ = acc_b.black_box()
 
-        // 4. Plain-text 2KB fast path
+        // 6. Plain-text 2KB fast path
         let plain_iters: u64 = 10000u64
         let pa0 = std.perf.heap_allocs()
         let t3 = std.perf.now_ns()
@@ -182,26 +361,81 @@ test "liquid: parse and render performance benchmark" {
         let plain_allocs = (std.perf.heap_allocs() - pa0) / plain_iters
         let _ = acc_pl.black_box()
 
+        // 7. Lazy range 1..1000
+        let rng_iters: u64 = 1000u64
+        let ra0 = std.perf.heap_allocs()
+        let rb0 = std.perf.heap_bytes()
+        let t4 = std.perf.now_ns()
+        let acc_rng: u64 = 0u64
+        let out_bytes_rng: u64 = 0u64
+        for _ in 0..rng_iters {
+            if (try { render_with_options(range_tmpl, range_opts, mut range_ctx)? }) is .Ok(s) {
+                out_bytes_rng = s.len()
+                acc_rng = acc_rng.wrapping_add(s.len())
+            }
+        }
+        let rng_ns = std.perf.now_ns() - t4
+        let rng_allocs = (std.perf.heap_allocs() - ra0) / rng_iters
+        let rng_hbytes = (std.perf.heap_bytes() - rb0) / rng_iters
+        let _ = acc_rng.black_box()
+
+        // 8. Pre-parsed partial loop 50 items
+        let part_iters: u64 = 1000u64
+        let pta0 = std.perf.heap_allocs()
+        let ptb0 = std.perf.heap_bytes()
+        let t5 = std.perf.now_ns()
+        let acc_pt: u64 = 0u64
+        let out_bytes_pt: u64 = 0u64
+        for _ in 0..part_iters {
+            if (try { render_with_options(part_tmpl, part_opts, mut prod_ctx)? }) is .Ok(s) {
+                out_bytes_pt = s.len()
+                acc_pt = acc_pt.wrapping_add(s.len())
+            }
+        }
+        let pt_ns = std.perf.now_ns() - t5
+        let pt_allocs = (std.perf.heap_allocs() - pta0) / part_iters
+        let pt_hbytes = (std.perf.heap_bytes() - ptb0) / part_iters
+        let _ = acc_pt.black_box()
+
         let parse_us_x10 = (parse_ns / parse_iters) / 100u64
+        let bp_us_x10 = (bp_ns / bp_iters) / 100u64
         let prod_us_x10 = (prod_ns / prod_iters) / 100u64
+        let fl_us_x10 = (fl_ns / fl_iters) / 100u64
         let blog_us_x10 = (blog_ns / blog_iters) / 100u64
         let plain_ns_each = plain_ns / plain_iters
+        let rng_us_x10 = (rng_ns / rng_iters) / 100u64
+        let pt_us_x10 = (pt_ns / part_iters) / 100u64
 
         let _ = try {
             std.sys.Stdio.write_out(
-                "Bench parse_products: ${parse_us_x10 / 10}.${parse_us_x10 % 10} us/iter\n"
+                "Bench parse_products (${prod_src.len()}B): ${parse_us_x10 / 10}.${parse_us_x10 % 10} us/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench fluid_parse_blogpost (${blogpost_src.len()}B): ${bp_us_x10 / 10}.${bp_us_x10 % 10} us/iter\n"
             )?
             std.sys.Stdio.write_out(
                 "Bench render_products_50 (${out_bytes_prod}B): ${prod_us_x10 / 10}.${prod_us_x10 % 10} us/iter, ~${prod_allocs} allocs, ~${prod_hbytes} B/iter\n"
             )?
             std.sys.Stdio.write_out(
-                "Bench render_blog_partial (${out_bytes_blog}B): ${blog_us_x10 / 10}.${blog_us_x10 % 10} us/iter\n"
+                "Bench fluid_product_100 (${out_bytes_fl}B): ${fl_us_x10 / 10}.${fl_us_x10 % 10} us/iter, ~${fl_allocs} allocs, ~${fl_hbytes} B/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench render_blog_partial (${out_bytes_blog}B): ${blog_us_x10 / 10}.${blog_us_x10 % 10} us/iter, ~${blog_allocs} allocs, ~${blog_hbytes} B/iter\n"
             )?
             std.sys.Stdio.write_out(
                 "Bench render_plain_2kb (${plain_src.len()}B): ${plain_ns_each} ns/iter, ~${plain_allocs} allocs/iter\n"
             )?
+            std.sys.Stdio.write_out(
+                "Bench render_range_1000 (${out_bytes_rng}B): ${rng_us_x10 / 10}.${rng_us_x10 % 10} us/iter, ~${rng_allocs} allocs, ~${rng_hbytes} B/iter\n"
+            )?
+            std.sys.Stdio.write_out(
+                "Bench render_partial_loop_50 (${out_bytes_pt}B): ${pt_us_x10 / 10}.${pt_us_x10 % 10} us/iter, ~${pt_allocs} allocs, ~${pt_hbytes} B/iter\n"
+            )?
         }
         assert out_bytes_prod > 5000u64
+        assert out_bytes_fl > 8000u64
         assert out_bytes_blog > 200u64
+        assert out_bytes_rng == 3893u64
+        assert out_bytes_pt > 1000u64
     }
 }

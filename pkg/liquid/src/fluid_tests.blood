@@ -10,10 +10,10 @@ priv fn render_default(src: str) -> str fails { Error } {
     render(tmpl, mut ctx)?
 }
 
-priv fn render_with_opts(src: str, p_opts: ParserOptions, move t_opts: TemplateOptions) -> str fails { Error } {
+priv fn render_with_opts(src: str, p_opts: ParserOptions, t_opts: TemplateOptions) -> str fails { Error } {
     let tmpl = parse_with(src, p_opts)?
-    let ctx = TemplateContext.with_options(move t_opts)
-    render(tmpl, mut ctx)?
+    let ctx = TemplateContext.new()
+    render_with_options(tmpl, t_opts, mut ctx)?
 }
 
 priv fn repeat_str(s: str, count: u64) -> str {
@@ -39,17 +39,20 @@ priv fn run_fluid_test_1() fails { Error } {
     let exp_strip = "# With whitespace control\nWow, John G. Chalmers-Smith, you have a long name!"
     assert render_default(src_strip)? == exp_strip
 
-    // Render-time TrimmingFlags on a single parsed Template
+    // Render-time TrimmingFlags on a single parsed Template + composable `.or` / `.contains`
     let tmpl = parse(" {{ 1 }} ")?
-    let opts_r = TemplateOptions.default()
-    opts_r.trimming = TrimmingFlags.output_right()
-    let ctx_r = TemplateContext.with_options(move opts_r)
-    assert render(tmpl, mut ctx_r)? == " 1"
+    let opts_r = TemplateOptions.default().with_trimming(TrimmingFlags.output_right())
+    assert render_with_options(tmpl, opts_r, mut TemplateContext.new())? == " 1"
 
-    let opts_l = TemplateOptions.default()
-    opts_l.trimming = TrimmingFlags.output_left()
-    let ctx_l = TemplateContext.with_options(move opts_l)
-    assert render(tmpl, mut ctx_l)? == "1 "
+    let opts_l = TemplateOptions.default().with_trimming(TrimmingFlags.output_left())
+    assert render_with_options(tmpl, opts_l, mut TemplateContext.new())? == "1 "
+
+    let both = TrimmingFlags.output_left().or(TrimmingFlags.output_right())
+    assert both.contains(TrimmingFlags.output_left())
+    assert both.contains(TrimmingFlags.output_right())
+    assert !both.contains(TrimmingFlags.tag_left())
+    let opts_b = TemplateOptions.default().with_trimming(both)
+    assert render_with_options(tmpl, opts_b, mut TemplateContext.new())? == "1"
 
     // Non-greedy trims horizontal spaces and at most one newline on right, never newline on left
     let ng_cases: Vec<(str, str)> = [
@@ -70,12 +73,10 @@ priv fn run_fluid_test_1() fails { Error } {
         ("  {{ 1 -}}  \r\n\r\n", "  1\r\n"),
         ("  {{ 1 -}}  \n\n", "  1\n"),
     ]
+    let ng_opts = TemplateOptions.default().with_greedy(false)
     for (src, expected) in ng_cases {
         let t = parse(src)?
-        let o = TemplateOptions.default()
-        o.greedy = false
-        let c = TemplateContext.with_options(move o)
-        let got = render(t, mut c)?
+        let got = render_with_options(t, ng_opts, mut TemplateContext.new())?
         assert got == expected
     }
 
@@ -238,90 +239,72 @@ test "fluid: parser max_recursion_depth limits" {
 
 priv fn run_fluid_test_4() fails { Error } {
     // MaxOutputSize on plain text
-    let o1 = TemplateOptions.default()
-    o1.max_output_size = 4u64
-    let r1 = try { render(parse("12345")?, mut TemplateContext.with_options(move o1))? }
+    let o1 = TemplateOptions.default().with_max_output_size(4u64)
+    let r1 = try { render_with_options(parse("12345")?, o1, mut TemplateContext.new())? }
     assert r1 is .Err(_)
     if r1 is .Err(e) {
         assert e.message.contains("maximum template output size")
     }
 
     // MaxOutputSize on capture
-    let o2 = TemplateOptions.default()
-    o2.max_output_size = 4u64
-    assert (try { render(parse("{% capture v %}12345{% endcapture %}")?, mut TemplateContext.with_options(move o2))? }) is .Err(_)
+    let o2 = TemplateOptions.default().with_max_output_size(4u64)
+    assert (try { render_with_options(parse("{% capture v %}12345{% endcapture %}")?, o2, mut TemplateContext.new())? }) is .Err(_)
 
     // MaxOutputSize on append
-    let o3 = TemplateOptions.default()
-    o3.max_output_size = 7u64
-    assert (try { render(parse("{% assign v = '1234' %}{% assign v = v | append: v %}")?, mut TemplateContext.with_options(move o3))? }) is .Err(_)
+    let o3 = TemplateOptions.default().with_max_output_size(7u64)
+    assert (try { render_with_options(parse("{% assign v = '1234' %}{% assign v = v | append: v %}")?, o3, mut TemplateContext.new())? }) is .Err(_)
 
     // MaxOutputSize on replace empty pattern
-    let o4 = TemplateOptions.default()
-    o4.max_output_size = 4u64
-    assert (try { render(parse("{{ '' | replace: '', '12345' }}")?, mut TemplateContext.with_options(move o4))? }) is .Err(_)
+    let o4 = TemplateOptions.default().with_max_output_size(4u64)
+    assert (try { render_with_options(parse("{{ '' | replace: '', '12345' }}")?, o4, mut TemplateContext.new())? }) is .Err(_)
 
     // MaxOutputSize on base64_encode
-    let o5 = TemplateOptions.default()
-    o5.max_output_size = 7u64
-    assert (try { render(parse("{{ '1234' | base64_encode }}")?, mut TemplateContext.with_options(move o5))? }) is .Err(_)
+    let o5 = TemplateOptions.default().with_max_output_size(7u64)
+    assert (try { render_with_options(parse("{{ '1234' | base64_encode }}")?, o5, mut TemplateContext.new())? }) is .Err(_)
 
     // Exact output within limit is allowed (newline_to_br, encoded, shrinking replace, split, base64_url_safe)
-    let o6 = TemplateOptions.default()
-    o6.max_output_size = 6u64
-    assert render(parse("{{ 'abcdef' | newline_to_br }}")?, mut TemplateContext.with_options(move o6))? == "abcdef"
+    let o6 = TemplateOptions.default().with_max_output_size(6u64)
+    assert render_with_options(parse("{{ 'abcdef' | newline_to_br }}")?, o6, mut TemplateContext.new())? == "abcdef"
 
-    let o7 = TemplateOptions.default()
-    o7.max_output_size = 5u64
-    o7.encoder = .Html
-    let ctx7 = TemplateContext.with_options(move o7)
-    ctx7.set_value("value", .Str("&"))
-    assert render(parse("{{ value }}")?, mut ctx7)? == "&amp;"
+    let o7 = TemplateOptions.default().with_max_output_size(5u64).with_encoder(.Html)
+    let ctx7 = TemplateContext.new()
+    ctx7.set_str("value", "&")
+    assert render_with_options(parse("{{ value }}")?, o7, mut ctx7)? == "&amp;"
 
-    let o8 = TemplateOptions.default()
-    o8.max_output_size = 1u64
-    assert render(parse("{{ 'aaaa' | replace: 'aa', '' }}")?, mut TemplateContext.with_options(move o8))? == ""
+    let o8 = TemplateOptions.default().with_max_output_size(1u64)
+    assert render_with_options(parse("{{ 'aaaa' | replace: 'aa', '' }}")?, o8, mut TemplateContext.new())? == ""
 
-    let o9 = TemplateOptions.default()
-    o9.max_output_size = 1u64
-    o9.max_collection_size = 4u64
-    assert render(parse("{{ 'aaaa' | split: '' | size }}")?, mut TemplateContext.with_options(move o9))? == "4"
+    let o9 = TemplateOptions.default().with_max_output_size(1u64).with_max_collection_size(4u64)
+    assert render_with_options(parse("{{ 'aaaa' | split: '' | size }}")?, o9, mut TemplateContext.new())? == "4"
 
-    let o10 = TemplateOptions.default()
-    o10.max_output_size = 2u64
-    assert render(parse("{{ '1' | base64_url_safe_encode }}")?, mut TemplateContext.with_options(move o10))? == "MQ"
+    let o10 = TemplateOptions.default().with_max_output_size(2u64)
+    assert render_with_options(parse("{{ '1' | base64_url_safe_encode }}")?, o10, mut TemplateContext.new())? == "MQ"
 
     // MaxCollectionSize on ranges, split, array slice, while allowing scalar `first`
-    let oc1 = TemplateOptions.default()
-    oc1.max_collection_size = 4u64
-    assert (try { render(parse("{{ (1..5) | size }}")?, mut TemplateContext.with_options(move oc1))? }) is .Err(_)
+    let oc1 = TemplateOptions.default().with_max_collection_size(4u64)
+    assert (try { render_with_options(parse("{{ (1..5) | size }}")?, oc1, mut TemplateContext.new())? }) is .Err(_)
 
-    let oc2 = TemplateOptions.default()
-    oc2.max_collection_size = 2u64
-    assert (try { render(parse("{{ 'a,b,c' | split: ',' | size }}")?, mut TemplateContext.with_options(move oc2))? }) is .Err(_)
+    let oc2 = TemplateOptions.default().with_max_collection_size(2u64)
+    assert (try { render_with_options(parse("{{ 'a,b,c' | split: ',' | size }}")?, oc2, mut TemplateContext.new())? }) is .Err(_)
 
-    let oc3 = TemplateOptions.default()
-    oc3.max_collection_size = 2u64
-    let ctx_c3 = TemplateContext.with_options(move oc3)
+    let oc3 = TemplateOptions.default().with_max_collection_size(2u64)
+    let ctx_c3 = TemplateContext.new()
     ctx_c3.set_value("values", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)]))
-    assert (try { render(parse("{{ values | slice: 0, 3 | size }}")?, mut ctx_c3)? }) is .Err(_)
-    assert render(parse("{{ values | first }}")?, mut ctx_c3)? == "1"
+    assert (try { render_with_options(parse("{{ values | slice: 0, 3 | size }}")?, oc3, mut ctx_c3)? }) is .Err(_)
+    assert render_with_options(parse("{{ values | first }}")?, oc3, mut ctx_c3)? == "1"
 
     // MaxSteps applies to array filter enumeration
-    let os1 = TemplateOptions.default()
-    os1.max_steps = 2u64
-    let ctx_s1 = TemplateContext.with_options(move os1)
+    let os1 = TemplateOptions.default().with_max_steps(2u64)
+    let ctx_s1 = TemplateContext.new()
     ctx_s1.set_value("values", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)]))
-    assert (try { render(parse("{{ values | join: ',' }}")?, mut ctx_s1)? }) is .Err(_)
+    assert (try { render_with_options(parse("{{ values | join: ',' }}")?, os1, mut ctx_s1)? }) is .Err(_)
 
     // MaxRecursion on recursive include & render
-    let or1 = TemplateOptions.default()
-    or1.max_recursion = 5u64
-    let ctx_r1 = TemplateContext.with_options(move or1)
-    ctx_r1.add_partial("loop.liquid", "{% include 'loop' %}")
-    assert (try { render(parse("{% include 'loop' %}")?, mut ctx_r1)? }) is .Err(_)
-    ctx_r1.add_partial("rloop.liquid", "{% render 'rloop' %}")
-    assert (try { render(parse("{% render 'rloop' %}")?, mut ctx_r1)? }) is .Err(_)
+    let or1 = TemplateOptions.default().with_max_recursion(5u64)
+    or1.add_partial("loop.liquid", "{% include 'loop' %}")
+    or1.add_partial("rloop.liquid", "{% render 'rloop' %}")
+    assert (try { render_with_options(parse("{% include 'loop' %}")?, or1, mut TemplateContext.new())? }) is .Err(_)
+    assert (try { render_with_options(parse("{% render 'rloop' %}")?, or1, mut TemplateContext.new())? }) is .Err(_)
 }
 test "fluid: resource limits (max_output_size, max_collection_size, max_steps, max_recursion)" {
     let r = try { run_fluid_test_4()? }
@@ -337,54 +320,44 @@ test "fluid: resource limits (max_output_size, max_collection_size, max_steps, m
 
 priv fn run_fluid_test_5() fails { Error } {
     // Missing root variable throws with name
-    let o1 = TemplateOptions.default()
-    o1.strict_variables = true
-    let r1 = try { render(parse("{{ missing }}")?, mut TemplateContext.with_options(move o1))? }
+    let o_sv = TemplateOptions.default().with_strict_variables(true)
+    let r1 = try { render_with_options(parse("{{ missing }}")?, o_sv, mut TemplateContext.new())? }
     assert r1 is .Err(_)
     if r1 is .Err(e) {
         assert e.message.contains("missing")
     }
 
     // Missing property on existing object throws with property name
-    let o2 = TemplateOptions.default()
-    o2.strict_variables = true
-    let c2 = TemplateContext.with_options(move o2)
-    c2.set_value("event", .Object([Entry { key: "email", value: .Str("test@example.com") }]))
-    let r2 = try { render(parse("{{ event.userId }}")?, mut c2)? }
+    let c2 = TemplateContext.new()
+    c2.set_value("event", .Object([Entry.str("email", "test@example.com")]))
+    let r2 = try { render_with_options(parse("{{ event.userId }}")?, o_sv, mut c2)? }
     assert r2 is .Err(_)
     if r2 is .Err(e) {
         assert e.message.contains("userId")
     }
 
     // Nested missing property throws with leaf property name
-    let o3 = TemplateOptions.default()
-    o3.strict_variables = true
-    let c3 = TemplateContext.with_options(move o3)
-    c3.set_value("user", .Object([Entry { key: "profile", value: .Object([Entry { key: "name", value: .Str("John") }]) }]))
-    let r3 = try { render(parse("{{ user.profile.avatar }}")?, mut c3)? }
+    let c3 = TemplateContext.new()
+    c3.set_value("user", .Object([Entry.new("profile", .Object([Entry.str("name", "John")]))]))
+    let r3 = try { render_with_options(parse("{{ user.profile.avatar }}")?, o_sv, mut c3)? }
     assert r3 is .Err(_)
     if r3 is .Err(e) {
         assert e.message.contains("avatar")
     }
 
     // Present property with explicit nil value does NOT fail strict_variables
-    let o4 = TemplateOptions.default()
-    o4.strict_variables = true
-    let c4 = TemplateContext.with_options(move o4)
+    let c4 = TemplateContext.new()
     c4.set_value("user", .Object([
-        Entry { key: "first", value: .Nil },
-        Entry { key: "last", value: .Str("Doe") },
+        Entry.nil("first"),
+        Entry.str("last", "Doe"),
     ]))
-    assert render(parse("{{ user.first }} {{ user.last }}")?, mut c4)? == " Doe"
+    assert render_with_options(parse("{{ user.first }} {{ user.last }}")?, o_sv, mut c4)? == " Doe"
 
     // Strict filters
     assert render_default("{{ 'hello' | unknown }}")? == "hello"
-    let of1 = TemplateOptions.default()
-    of1.strict_filters = true
-    assert (try { render(parse("{{ 'hello' | unknown }}")?, mut TemplateContext.with_options(move of1))? }) is .Err(_)
-    let of2 = TemplateOptions.default()
-    of2.strict_filters = true
-    assert render(parse("{{ 'hello' | upcase }}")?, mut TemplateContext.with_options(move of2))? == "HELLO"
+    let o_sf = TemplateOptions.default().with_strict_filters(true)
+    assert (try { render_with_options(parse("{{ 'hello' | unknown }}")?, o_sf, mut TemplateContext.new())? }) is .Err(_)
+    assert render_with_options(parse("{{ 'hello' | upcase }}")?, o_sf, mut TemplateContext.new())? == "HELLO"
 }
 test "fluid: strict variables and strict filters" {
     let r = try { run_fluid_test_5()? }
@@ -406,11 +379,10 @@ priv fn format_date_at(year: i32, month: u8, day: u8, hour: u8, min: u8, sec: u8
 }
 
 priv fn render_tz(src: str, tz_id: str, val: str) -> str fails { Error } {
-    let opts = TemplateOptions.default()
-    opts.time_zone = TimeZone.from_id(tz_id) ?? TimeZone.utc()
-    let ctx = TemplateContext.with_options(move opts)
-    ctx.set_value("x", .Str(val.clone()))
-    render(parse(src)?, mut ctx)?
+    let opts = TemplateOptions.default().with_time_zone(TimeZone.from_id(tz_id) ?? TimeZone.utc())
+    let ctx = TemplateContext.new()
+    ctx.set_str("x", val)
+    render_with_options(parse(src)?, opts, mut ctx)?
 }
 
 priv fn run_fluid_test_6() fails { Error } {
@@ -482,9 +454,8 @@ priv fn run_fluid_test_6() fails { Error } {
     assert render_tz("{{ x | time_zone: 'UTC' | date: '%Z' }}", "America/New_York", "2026-07-15 12:00:00")? == "UTC"
 
     // Custom fixed timezone shows its offset
-    let oc = TemplateOptions.default()
-    oc.time_zone = TimeZone.fixed(7200i32, "")
-    assert render(parse("{{ '2026-07-15 12:00:00' | date: '%Z' }}")?, mut TemplateContext.with_options(move oc))? == "+02:00"
+    let oc = TemplateOptions.default().with_time_zone(TimeZone.fixed(7200i32, ""))
+    assert render_with_options(parse("{{ '2026-07-15 12:00:00' | date: '%Z' }}")?, oc, mut TemplateContext.new())? == "+02:00"
 }
 test "fluid: date directives, fractional seconds, ISO weeks, and %Z zone names" {
     let r = try { run_fluid_test_6()? }
@@ -632,12 +603,7 @@ priv fn custom_shout_filter(input: Value, args: [FilterArgValue]) -> Result<Valu
     .Ok(.Str("${std.text.upper(input.to_liquid_str())}$suffix"))
 }
 
-priv layer TestHost: Host {
-    fn has_resolver() -> bool { true }
-    fn has_custom_filters() -> bool { true }
-    fn has_hooks() -> bool { true }
-    fn has_encoder() -> bool { false }
-
+priv layer TestResolver: Resolver {
     fn resolve_var(root: str, props: [str]) -> Option<Value> {
         if root == "host_site" && props.len() == 1 && props[0] == "title" {
             return .Some(.Str("Douze Site"))
@@ -651,14 +617,18 @@ priv layer TestHost: Host {
         }
         .None
     }
+}
 
+priv layer TestFilters: Filters {
     fn apply_filter(name: str, input: Value, _args: [FilterArgValue]) -> Option<Value> fails { Error } {
         if name == "wrap_brackets" {
             return .Some(.Str("[${input.to_liquid_str()}]"))
         }
         .None
     }
+}
 
+priv layer TestLoader: TemplateLoader {
     fn load_template(name: str) -> Option<LoadedPartial> fails { Error } {
         if name == "banner" {
             return .Some(.PlainText("STATIC BANNER"))
@@ -668,28 +638,53 @@ priv layer TestHost: Host {
         }
         .None
     }
+}
 
-    fn on_assign(_name: str, move value: Value) -> Value fails { Error } {
+priv layer TestHooks: Hooks {
+    fn on_assign(name: str, move value: Value) -> Value fails { Error } {
+        if name == "hooked" {
+            return .Str("hooked:${value.to_liquid_str()}")
+        }
         move value
     }
 
-    fn on_capture(_name: str, move value: str) -> str fails { Error } {
+    fn on_capture(name: str, move value: str) -> str fails { Error } {
+        if name == "cap" {
+            return "<$value>"
+        }
         move value
     }
 
     fn on_undefined(name: str) -> Option<Value> fails { Error } {
         .Some(.Str("[$name not found]"))
     }
+}
 
-    fn encode_output(_text: str, mut _out: std.text.Builder) -> bool { false }
+priv layer TestClock: Clock {
     fn now_unix_sec() -> Option<i64> { .Some(1704067200i64) } // 2024-01-01 00:00:00 UTC
-    fn resolve_time_zone(_id: str) -> Option<TimeZone> { .None }
+}
+
+priv layer TestTz: TimeZoneResolver {
+    fn resolve_time_zone(id: str) -> Option<TimeZone> {
+        if id == "Custom/Test" {
+            return .Some(TimeZone.fixed(5400i32, "TST"))
+        }
+        .None
+    }
+}
+
+priv layer TestEncoder: OutputEncoder {
+    fn encode_output(text: str, mut out: std.text.Builder) -> bool {
+        out.push_byte('{')
+        out.push_str(text)
+        out.push_byte('}')
+        true
+    }
 }
 
 priv fn run_fluid_test_9() fails { Error } {
     // TrackStatementLocations preserves original text spans even with whitespace trimming
-    let p_loc = ParserOptions.default()
-    p_loc.track_statement_locations = true
+    let p_loc = ParserOptions.default().with_statement_locations(true)
     let src_loc = " \n {{- 2 -}} \n "
     let tmpl_loc = parse_with(src_loc, p_loc)?
     assert render(tmpl_loc, mut TemplateContext.new())? == "2"
@@ -703,42 +698,196 @@ priv fn run_fluid_test_9() fails { Error } {
     // Global values visible across isolated {% render %}
     let og = TemplateOptions.default()
     og.set_global("site_name", .Str("LiquidBlood"))
-    let ctx_g = TemplateContext.with_options(move og)
-    ctx_g.set_value("local_only", .Str("secret"))
-    ctx_g.add_partial("card.liquid", "{{ site_name }}:{{ local_only }}")
-    assert render(parse("{% render 'card' %}")?, mut ctx_g)? == "LiquidBlood:"
+    og.preparse_partial("card.liquid", "{{ site_name }}:{{ local_only }}")?
+    let ctx_g = TemplateContext.new()
+    ctx_g.set_str("local_only", "secret")
+    assert render_with_options(parse("{% render 'card' %}")?, og, mut ctx_g)? == "LiquidBlood:"
 
     // Case-insensitive keys
-    let oci = TemplateOptions.default()
-    oci.case_insensitive_keys = true
-    let ctx_ci = TemplateContext.with_options(move oci)
-    ctx_ci.set_value("User", .Object([Entry { key: "FirstName", value: .Str("Ada") }]))
-    assert render(parse("{{ user.firstname }}")?, mut ctx_ci)? == "Ada"
+    let oci = TemplateOptions.default().with_case_insensitive_keys(true)
+    let ctx_ci = TemplateContext.new()
+    ctx_ci.set_value("User", .Object([Entry.str("FirstName", "Ada")]))
+    assert render_with_options(parse("{{ user.firstname }}")?, oci, mut ctx_ci)? == "Ada"
 
     // Encoders + | raw bypass
-    let oh = TemplateOptions.default()
-    oh.encoder = .Html
-    let ctx_h = TemplateContext.with_options(move oh)
-    ctx_h.set_value("html", .Str("<b>hi & 'yo'</b>"))
-    assert render(parse("{{ html }}|{{ html | raw }}")?, mut ctx_h)? == "&lt;b&gt;hi &amp; &#x27;yo&#x27;&lt;/b&gt;|<b>hi & 'yo'</b>"
+    let oh = TemplateOptions.default().with_encoder(.Html)
+    let ctx_h = TemplateContext.new()
+    ctx_h.set_str("html", "<b>hi & 'yo'</b>")
+    assert render_with_options(parse("{{ html }}|{{ html | raw }}")?, oh, mut ctx_h)? == "&lt;b&gt;hi &amp; &#x27;yo&#x27;&lt;/b&gt;|<b>hi & 'yo'</b>"
 
-    // Context custom filter
+    // Per-context custom filter
     let ctx_cf = TemplateContext.new()
     ctx_cf.add_filter("shout", custom_shout_filter)
     assert render(parse("{{ 'hello' | shout: '!!!' }}")?, mut ctx_cf)? == "HELLO!!!"
 
-    // Host service layer integration (resolver, var_filter, custom filter, loader, on_undefined, now_unix_sec)
-    provide { TestHost } {
-        let ctx_host = TemplateContext.new()
-        let tmpl_host = parse("{{ host_site.title }}|{{ host_site | fast_count }}|{{ 'ok' | wrap_brackets }}|{% include 'banner' %}|{% render 'greet', who: 'World' %}|{{ missing_var }}|{{ 'now' | date: '%Y-%m-%d' }}")?
-        let got = render_with_host(tmpl_host, mut ctx_host)?
-        assert got == "Douze Site|42|[ok]|STATIC BANNER|Hi World!|[missing_var not found]|2024-01-01"
+    // Composable Host service layers via DefaultHost + selective overrides
+    let opts_host = TemplateOptions.default()
+    provide { DefaultHost } {
+        provide { TestResolver, TestFilters, TestLoader, TestHooks, TestClock, TestTz } {
+            let ctx_host = TemplateContext.new()
+            let tmpl_host = parse("{{ host_site.title }}|{{ host_site | fast_count }}|{{ 'ok' | wrap_brackets }}|{% include 'banner' %}|{% render 'greet', who: 'World' %}|{{ missing_var }}|{{ 'now' | date: '%Y-%m-%d' }}|{% assign hooked = 'v' %}{{ hooked }}|{% capture cap %}x{% endcapture %}{{ cap }}|{{ '2026-01-01 00:00:00 UTC' | time_zone: 'Custom/Test' | date: '%H:%M %Z' }}")?
+            let got = render_with_host(tmpl_host, opts_host, mut ctx_host)?
+            assert got == "Douze Site|42|[ok]|STATIC BANNER|Hi World!|[missing_var not found]|2024-01-01|hooked:v|<x>|01:30 TST"
+        }
+    }
+
+    // Single-service override: custom OutputEncoder only
+    provide { DefaultHost } {
+        provide { TestEncoder } {
+            let ctx_enc = TemplateContext.new()
+            ctx_enc.set_str("v", "hi")
+            assert render_with_host(parse("{{ v }}|{{ v | raw }}")?, opts_host, mut ctx_enc)? == "{hi}|hi"
+        }
     }
 }
-test "fluid: statement locations, TemplateOptions, custom filters, and Host layer" {
+test "fluid: statement locations, TemplateOptions, custom filters, and composable Host layers" {
     let r = try { run_fluid_test_9()? }
     if r is .Err(e) {
         let _ = dbg(e.format())
         assert false
+    }
+}
+
+// ============================================================
+// 10. Context Reuse, Per-Render Overrides, Concurrency, Lazy Ranges, Nested Loops & Fast Paths
+// ============================================================
+
+priv fn run_fluid_test_10() needs { std.tasks.Tasks } fails { Error } {
+    // 1. ctx.captured is cleared at the start of every render
+    let cap_tmpl1 = parse("{% capture a %}first{% endcapture %}out1")?
+    let cap_tmpl2 = parse("{% capture b %}second{% endcapture %}out2")?
+    let cap_ctx = TemplateContext.new()
+    assert render(cap_tmpl1, mut cap_ctx)? == "out1"
+    assert cap_ctx.captured.len() == 1 && cap_ctx.captured[0].key == "a"
+    assert render(cap_tmpl2, mut cap_ctx)? == "out2"
+    assert cap_ctx.captured.len() == 1 && cap_ctx.captured[0].key == "b"
+
+    // 2. Per-render overrides on TemplateContext (time_zone, now_unix_sec, encoder, max_output_size, max_steps)
+    let shared_opts = TemplateOptions.default()
+        .with_now_unix_sec(1704067200i64) // 2024-01-01 00:00:00 UTC
+        .with_time_zone(TimeZone.utc())
+        .with_encoder(.None)
+    let t_ov = parse("{{ 'now' | date: '%Y-%m-%d %H:%M %Z' }}|{{ html }}")?
+    let ctx_a = TemplateContext.new()
+    ctx_a.set_str("html", "<b>a</b>")
+    assert render_with_options(t_ov, shared_opts, mut ctx_a)? == "2024-01-01 00:00 UTC|<b>a</b>"
+
+    let ctx_b = TemplateContext.new()
+    ctx_b.set_str("html", "<b>b</b>")
+    ctx_b.time_zone = TimeZone.from_id("Asia/Tokyo")
+    ctx_b.now_unix_sec = .Some(1735689600i64) // 2025-01-01 00:00:00 UTC -> 09:00 JST
+    ctx_b.encoder = .Some(.Html)
+    assert render_with_options(t_ov, shared_opts, mut ctx_b)? == "2025-01-01 09:00 JST|&lt;b&gt;b&lt;/b&gt;"
+
+    // Per-render max_output_size override
+    ctx_b.max_output_size = .Some(10u64)
+    assert (try { render_with_options(t_ov, shared_opts, mut ctx_b)? }) is .Err(_)
+
+    // Default now_unix_sec is .None (falls back to 0 / 1970-01-01 when neither options/ctx nor Clock provides it)
+    assert render_default("{{ 'now' | date: '%Y-%m-%d' }}")? == "1970-01-01"
+
+    // 3. Lazy Range loops (for & tablerow) with offset, limit, reversed, else, and forloop metadata
+    assert render_default("{% for i in (1..1000) offset: 997 limit: 2 %}{{ i }}({{ forloop.index }}/{{ forloop.length }}:{{ forloop.first }}:{{ forloop.last }}),{% endfor %}")? == "998(1/2:true:false),999(2/2:false:true),"
+    assert render_default("{% for i in (1..5) reversed offset: 1 limit: 3 %}{{ i }}{% endfor %}")? == "432"
+    assert render_default("{% for i in (5..1) %}{{ i }}{% else %}empty{% endfor %}")? == "empty"
+    assert render_default("{% for i in (1..10) limit: 3 %}{{ i }}{% endfor %}|{% for i in (1..10) offset: continue limit: 2 %}{{ i }}{% endfor %}")? == "123|45"
+    assert render_default("{% tablerow i in (10..12) cols: 2 %}{{ i }}{% endtablerow %}")? == "<tr class=\"row1\">\n<td class=\"col1\">10</td><td class=\"col2\">11</td></tr>\n<tr class=\"row2\"><td class=\"col1\">12</td></tr>\n"
+
+    // 4. Borrowed nested array loops (ctx.data nested object + options.global_values nested object)
+    let nest_opts = TemplateOptions.default()
+    nest_opts.set_global("site", Value.object([
+        Entry.new("nav", Value.array([
+            Value.object([Entry.str("label", "Home"), Entry.str("url", "/")]),
+            Value.object([Entry.str("label", "Docs"), Entry.str("url", "/docs")]),
+        ])),
+    ]))
+    let nest_ctx = TemplateContext.from_object(Value.object([
+        Entry.new("page", Value.object([
+            Entry.new("tags", Value.array([Value.str("Blood"), Value.str("Liquid"), Value.str("Fast")])),
+        ])),
+    ]))
+    let nest_tmpl = parse("{% for t in page.tags %}{{ t | downcase }}{% unless forloop.last %},{% endunless %}{% endfor %}|{% for n in site.nav %}{{ n.label }}:{{ n.url }};{% endfor %}")?
+    assert render_with_options(nest_tmpl, nest_opts, mut nest_ctx)? == "blood,liquid,fast|Home:/;Docs:/docs;"
+
+    // 5. >16 keys TemplateContext triggers lazy O(1) data_index cleanly
+    let big_ctx = TemplateContext.new()
+    for i in 0..25u64 {
+        big_ctx.set_int("k$i", i.to_i64())
+    }
+    big_ctx.set_int("k20", 200i64) // overwrite existing indexed key
+    assert big_ctx.get_value("k0") == .Some(.Int(0i64))
+    assert big_ctx.get_value("k20") == .Some(.Int(200i64))
+    assert big_ctx.get_value("k24") == .Some(.Int(24i64))
+    assert render(parse("{{ k0 }}-{{ k16 }}-{{ k20 }}-{{ k24 }}")?, mut big_ctx)? == "0-16-200-24"
+
+    // 6. Ergonomic Value/Entry/Context helpers
+    let helper_ctx = TemplateContext.new()
+    helper_ctx.set_str("s", "hi")
+    helper_ctx.set_int("n", 7i64)
+    helper_ctx.set_float("f", 2.5f64)
+    helper_ctx.set_bool("b", true)
+    assert Value.int(7i64).as_i64() == .Some(7i64)
+    assert Value.float(2.5f64).as_f64() == .Some(2.5f64)
+    assert Value.bool(true).as_bool() == .Some(true)
+    assert render(parse("{{ s }}|{{ n }}|{{ f }}|{{ b }}")?, mut helper_ctx)? == "hi|7|2.5|true"
+
+    // 7. Direct-to-builder borrowed filter fast paths (with .None and .Html encoders + UTF-8 + limits)
+    let fp_tmpl = parse("{{ s | truncate: 8 }}|{{ s | upcase }}|{{ s | downcase }}|{{ ws | strip }}|{{ ws | lstrip }}|{{ ws | rstrip }}|{{ html | escape }}|{{ html | raw }}|{{ s | append: '!' }}|{{ s | prepend: '>' }}|{{ s | size }}|{{ d | date: '%Y-%m-%d' }}")?
+    let fp_ctx = TemplateContext.new()
+    fp_ctx.set_str("s", "Hello World")
+    fp_ctx.set_str("ws", "  hi  ")
+    fp_ctx.set_str("html", "<b>a & b</b>")
+    fp_ctx.set_str("d", "2026-12-27 12:00:00 UTC")
+    let fp_none = render(fp_tmpl, mut fp_ctx)?
+    assert fp_none == "Hello...|HELLO WORLD|hello world|hi|hi  |  hi|&lt;b&gt;a &amp; b&lt;/b&gt;|<b>a & b</b>|Hello World!|>Hello World|11|2026-12-27"
+    let fp_html = render_with_options(fp_tmpl, TemplateOptions.default().with_encoder(.Html), mut fp_ctx)?
+    assert fp_html == "Hello...|HELLO WORLD|hello world|hi|hi  |  hi|&lt;b&gt;a &amp; b&lt;/b&gt;|<b>a & b</b>|Hello World!|&gt;Hello World|11|2026-12-27"
+
+    // UTF-8 multi-byte truncate & max_output_size on fast path
+    let utf_ctx = TemplateContext.new()
+    utf_ctx.set_str("u", "café naïve")
+    assert render(parse("{{ u | truncate: 7 }}")?, mut utf_ctx)? == "café..."
+    assert (try { render_with_options(parse("{{ u | upcase }}")?, TemplateOptions.default().with_max_output_size(4u64), mut utf_ctx)? }) is .Err(_)
+
+    // 8. Concurrent rendering sharing one immutable Template + TemplateOptions (with pre-parsed partial + shareable Filters service)
+    let conc_opts = TemplateOptions.default()
+    conc_opts.set_global("brand", Value.str("Bouze"))
+    conc_opts.preparse_partial("badge.liquid", "{{ brand | wrap_brackets }}:{{ id }}")?
+    let conc_tmpl = parse("Item {{ name | truncate: 10 }} {% render 'badge', id: id %}")?
+    assert_shareable_val(conc_tmpl)
+    assert_shareable_val(conc_opts)
+    let outputs: Vec<str> = []
+    for _ in 0..32u64 {
+        outputs.push("")
+    }
+    provide { DefaultHost } {
+        provide { TestFilters } {
+            std.tasks.par_for_chunks_mut(mut outputs, 4u64, |chunk_idx, mut chunk| {
+                let base = chunk_idx * 4u64
+                for j in 0..chunk.len() {
+                    let idx = base + j
+                    let lctx = TemplateContext.new()
+                    lctx.set_str("name", "Product Number $idx")
+                    lctx.set_int("id", idx.to_i64())
+                    if (try { render_with_host(conc_tmpl, conc_opts, mut lctx)? }) is .Ok(out) {
+                        chunk[j] = move out
+                    }
+                }
+            })
+        }
+    }
+    for i in 0..32u64 {
+        assert outputs[i] == "Item Product... [Bouze]:$i"
+    }
+}
+
+priv fn assert_shareable_val<T: std.Shareable>(_x: T) {}
+test "fluid: context reuse, overrides, concurrency, lazy ranges, nested loops, and fast paths" {
+    provide { std.tasks.PoolTasks } {
+        let r = try { run_fluid_test_10()? }
+        if r is .Err(e) {
+            let _ = dbg(e.format())
+            assert false
+        }
     }
 }

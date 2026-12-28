@@ -287,7 +287,7 @@ pub fn DateTime.cmp_instant(a: DateTime, b: DateTime) -> std.Ordering {
 }
 
 @inline
-pub fn floor_div_i64(a: i64, b: i64) -> i64 {
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
     let q = a / b
     let r = a % b
     if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
@@ -297,11 +297,11 @@ pub fn floor_div_i64(a: i64, b: i64) -> i64 {
     }
 }
 
-pub fn is_leap_year(year: i32) -> bool {
+priv fn is_leap_year(year: i32) -> bool {
     (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
 }
 
-pub fn days_in_month(year: i32, month: u8) -> u8 {
+priv fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8
         4u8 | 6u8 | 9u8 | 11u8 => 30u8
@@ -311,7 +311,7 @@ pub fn days_in_month(year: i32, month: u8) -> u8 {
 }
 
 /// Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
-pub fn civil_from_days(z_in: i64) -> (i32, u8, u8) {
+priv fn civil_from_days(z_in: i64) -> (i32, u8, u8) {
     let z = z_in + 719468i64
     let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
     let doe = (z - era * 146097i64).to_u64()
@@ -326,7 +326,7 @@ pub fn civil_from_days(z_in: i64) -> (i32, u8, u8) {
 }
 
 /// Howard Hinnant's days_from_civil algorithm (days since 1970-01-01).
-pub fn days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
+priv fn days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
     let y = if m_in <= 2u8 { y_in.to_i64() - 1i64 } else { y_in.to_i64() }
     let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
     let yoe = (y - era * 400i64).to_u64()
@@ -338,14 +338,14 @@ pub fn days_from_civil(y_in: i32, m_in: u8, d_in: u8) -> i64 {
     era * 146097i64 + doe.to_i64() - 719468i64
 }
 
-pub fn day_of_year(year: i32, month: u8, day: u8) -> u16 {
+priv fn day_of_year(year: i32, month: u8, day: u8) -> u16 {
     let jan1 = days_from_civil(year, 1u8, 1u8)
     let cur = days_from_civil(year, month, day)
     (cur - jan1 + 1i64).to_u16()
 }
 
 /// ISO 8601 week year and week number `(iso_year, iso_week)` (1..=53).
-pub fn iso_week_date(year: i32, month: u8, day: u8) -> (i32, u8) {
+priv fn iso_week_date(year: i32, month: u8, day: u8) -> (i32, u8) {
     let days = days_from_civil(year, month, day)
     let wd_raw = (days + 4i64) % 7i64
     let dow_sun0 = if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }
@@ -960,7 +960,7 @@ priv fn is_o_modifier_target(b: u8) -> bool {
         || b == 'w' || b == 'W' || b == 'y'
 }
 
-pub fn ascii_lower_str(s: str) -> str {
+priv fn ascii_lower_str(s: str) -> str {
     let raw: [u8] = s
     let has_upper = false
     for i in 0..raw.len() {
@@ -984,7 +984,7 @@ pub fn ascii_lower_str(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-pub fn ascii_upper_str(s: str) -> str {
+priv fn ascii_upper_str(s: str) -> str {
     let raw: [u8] = s
     let has_lower = false
     for i in 0..raw.len() {

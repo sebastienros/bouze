@@ -1,7 +1,9 @@
+/// Pure-Blood Liquid template engine with Golden Liquid + Fluid compatibility.
+/// Zero external dependencies, zero unsafe/FFI, and zero host capabilities (`caps: []`).
 Package {
     name: "liquid"
     version: "0.1.0"
     src: "src"
     caps: []
-    test_caps: [.Fs, .Stdio]
+    test_caps: [.Fs, .Stdio, .Scheduler]
 }

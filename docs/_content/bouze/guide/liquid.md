@@ -3,7 +3,7 @@ title: Liquid templates
 description: Pure-Blood Liquid engine with pre-parsed templates, context-aware encoding, and Douze's navigation and feed filters.
 ---
 
-Bouze implements a dedicated Liquid parser and evaluator in pure Blood (`liquid/parse.blood`, `liquid/eval.blood`, `liquid/filters.blood`). Templates run in two places:
+Bouze's core Liquid parser, AST, evaluator, and standard filters live in the standalone pure-Blood package [`pkg/liquid`](https://github.com/sebastienros/bouze/tree/main/pkg/liquid) (`caps: []`, zero dependencies), while Douze's host integration (`ScopeSet` resolver, pre-parsed `_includes/` loader, fence protection, and Douze-specific filters) lives in `liquid/eval.blood` and `liquid/filters.blood`. Templates run in two places:
 
 - **`uses: liquid`** renders page files (`.md`, `.html`, `.xml`, `.json`, `.txt`, `.liquid`) before Markdown conversion.
 - **`uses: layout`** wraps rendered HTML pages in one or more layouts from `_includes/`.
@@ -33,8 +33,8 @@ Bouze chooses an output encoder automatically from the file's content type (or `
 | --- | --- |
 | Variables | `assign`, `capture`, `increment`, `decrement`, `echo` |
 | Control flow | `if` / `elsif` / `else` / `endif`, `unless` / `endunless`, `case` / `when` / `else` / `endcase` |
-| Loops | `for` (with `limit`, `offset`, `reversed`, `else`, `forloop`), `break`, `continue`, `cycle` |
-| Templates | `include`, `render`, `raw` / `endraw`, `#` inline comments |
+| Loops | `for` (with `limit`, `offset`, `reversed`, `else`, `forloop`), `tablerow` / `tablerowloop`, `ifchanged`, `break`, `continue`, `cycle` |
+| Templates | `include`, `render`, `liquid`, `raw` / `endraw`, `comment`, `doc`, `#` inline comments |
 
 Variables created with `capture` inside a page during `uses: liquid` are merged back into the page's metadata so outer layouts can read them.
 

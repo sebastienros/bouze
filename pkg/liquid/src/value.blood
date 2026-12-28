@@ -9,7 +9,7 @@ pub enum EncoderKind {
 }
 
 /// Bulk-copy HTML-escaped text directly into `out`.
-pub fn push_html_encoded(mut out: std.text.Builder, s: str) {
+priv fn push_html_encoded(mut out: std.text.Builder, s: str) {
     let raw: [u8] = s
     let n = raw.len()
     let seg: u64 = 0
@@ -36,7 +36,7 @@ pub fn push_html_encoded(mut out: std.text.Builder, s: str) {
 }
 
 /// Bulk-copy XML-escaped text directly into `out` (also used by Liquid's `escape` filter: `'` -> `&#39;`).
-pub fn push_xml_encoded(mut out: std.text.Builder, s: str) {
+priv fn push_xml_encoded(mut out: std.text.Builder, s: str) {
     let raw: [u8] = s
     let n = raw.len()
     let seg: u64 = 0
@@ -63,7 +63,7 @@ pub fn push_xml_encoded(mut out: std.text.Builder, s: str) {
 }
 
 /// Bulk-copy JSON string body (without surrounding quotes) into `out`.
-pub fn push_json_str_body(mut out: std.text.Builder, s: str) {
+priv fn push_json_str_body(mut out: std.text.Builder, s: str) {
     let raw: [u8] = s
     let n = raw.len()
     let seg: u64 = 0
@@ -131,6 +131,13 @@ pub struct Entry {
     pub value: Value,
 }
 
+pub fn Entry.new(key: str, move value: Value) -> Entry { Entry { key: key.clone(), value: move value } }
+pub fn Entry.str(key: str, value: str) -> Entry { Entry { key: key.clone(), value: .Str(value.clone()) } }
+pub fn Entry.int(key: str, value: i64) -> Entry { Entry { key: key.clone(), value: .Int(value) } }
+pub fn Entry.float(key: str, value: f64) -> Entry { Entry { key: key.clone(), value: .Float(value) } }
+pub fn Entry.bool(key: str, value: bool) -> Entry { Entry { key: key.clone(), value: .Bool(value) } }
+pub fn Entry.nil(key: str) -> Entry { Entry { key: key.clone(), value: .Nil } }
+
 /// Snapshot of a `forloop` drop (materialized only when passed around as a value).
 @derive(Eq)
 pub struct ForLoopState {
@@ -173,13 +180,15 @@ pub enum Value {
     TableRowLoop(TableRowLoopState),
 }
 
-pub fn Value.empty_object() -> Value {
-    .Object([])
-}
-
-pub fn Value.empty_array() -> Value {
-    .Array([])
-}
+pub fn Value.empty_object() -> Value { .Object([]) }
+pub fn Value.empty_array() -> Value { .Array([]) }
+pub fn Value.str(s: str) -> Value { .Str(s.clone()) }
+pub fn Value.raw_str(s: str) -> Value { .RawStr(s.clone()) }
+pub fn Value.int(v: i64) -> Value { .Int(v) }
+pub fn Value.float(v: f64) -> Value { .Float(v) }
+pub fn Value.bool(v: bool) -> Value { .Bool(v) }
+pub fn Value.object(move entries: Vec<Entry>) -> Value { .Object(move entries) }
+pub fn Value.array(move items: Vec<Value>) -> Value { .Array(move items) }
 
 pub fn Value.is_nil(v: Value) -> bool {
     v is .Nil | .Undefined | .Empty | .Blank
@@ -222,6 +231,28 @@ pub fn Value.as_str(v: Value) -> Option<str> {
     }
 }
 
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i)
+        _ => .None
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f)
+        .Int(i) => .Some(i.to_f64())
+        _ => .None
+    }
+}
+
 pub fn Value.range_len(start: i64, end: i64) -> u64 {
     if end < start {
         0u64
@@ -244,7 +275,7 @@ pub fn Value.range_len(start: i64, end: i64) -> u64 {
 }
 
 /// Count Unicode scalar values (code points) in a UTF-8 string.
-pub fn utf8_codepoint_len(s: str) -> u64 {
+priv fn utf8_codepoint_len(s: str) -> u64 {
     let raw: [u8] = s
     let n = raw.len()
     let count: u64 = 0
@@ -258,7 +289,7 @@ pub fn utf8_codepoint_len(s: str) -> u64 {
 }
 
 /// Get byte offset of the `cp_index`-th Unicode code point (0-based), or `s.len()` if at end.
-pub fn utf8_cp_byte_offset(s: str, cp_index: u64) -> u64 {
+priv fn utf8_cp_byte_offset(s: str, cp_index: u64) -> u64 {
     let raw: [u8] = s
     let n = raw.len()
     let seen: u64 = 0
@@ -278,7 +309,7 @@ pub fn utf8_cp_byte_offset(s: str, cp_index: u64) -> u64 {
     n
 }
 
-pub fn utf8_first_char(s: str) -> Value {
+priv fn utf8_first_char(s: str) -> Value {
     if s.is_empty() {
         return .Nil
     }
@@ -287,7 +318,7 @@ pub fn utf8_first_char(s: str) -> Value {
     .Str(s[0..len].clone())
 }
 
-pub fn utf8_last_char(s: str) -> Value {
+priv fn utf8_last_char(s: str) -> Value {
     if s.is_empty() {
         return .Nil
     }
@@ -300,7 +331,7 @@ pub fn utf8_last_char(s: str) -> Value {
 }
 
 /// Convert a finite integral `f64` (already truncated/floored/ceiled/rounded) to an exact `BigInt`.
-pub fn f64_int_to_bigint(f: f64) -> std.bigint.BigInt {
+priv fn f64_int_to_bigint(f: f64) -> std.bigint.BigInt {
     if f == 0.0 || std.f64.is_nan(f) || std.f64.is_infinite(f) {
         return std.bigint.BigInt.zero()
     }
@@ -326,7 +357,7 @@ pub fn f64_int_to_bigint(f: f64) -> std.bigint.BigInt {
 }
 
 /// Exact comparison between a `BigInt` and an `f64` (returns `.None` if `f` is NaN).
-pub fn cmp_bigint_f64(bi: std.bigint.BigInt, f: f64) -> Option<std.Ordering> {
+priv fn cmp_bigint_f64(bi: std.bigint.BigInt, f: f64) -> Option<std.Ordering> {
     if std.f64.is_nan(f) {
         return .None
     }
@@ -352,7 +383,7 @@ pub fn cmp_bigint_f64(bi: std.bigint.BigInt, f: f64) -> Option<std.Ordering> {
 /// - `1.5` -> `"1.5"`
 /// - `0.000001` -> `"1.0e-06"`
 /// - `1e29` -> `"1.0e+29"`
-pub fn format_ruby_f64(f: f64) -> str {
+priv fn format_ruby_f64(f: f64) -> str {
     if std.f64.is_nan(f) {
         return "NaN"
     }
@@ -389,7 +420,7 @@ pub fn format_ruby_f64(f: f64) -> str {
 }
 
 /// Format a finite `f64` for Shopify/Fluid `json` filter (scientific without `.0`, e.g. `1e+29`).
-pub fn format_json_f64(f: f64) -> str {
+priv fn format_json_f64(f: f64) -> str {
     if std.f64.is_nan(f) || std.f64.is_infinite(f) {
         return "null"
     }
@@ -579,7 +610,27 @@ priv fn write_value_unencoded(v: Value, mut out: std.text.Builder) {
 }
 
 /// Ruby `Hash#inspect` format used by Liquid/Fluid when rendering a dictionary/hash directly.
-pub fn write_hash_inspect(entries: Vec<Entry>, mut out: std.text.Builder) {
+/// Move out string payload without cloning when `v` is already an owned `Str`/`RawStr`/`BinaryStr`.
+priv fn value_into_str_and_raw(move v: Value) -> (str, bool) {
+    match move v {
+        .Str(s) => (move s, false)
+        .RawStr(s) => (move s, true)
+        .BinaryStr { text, .. } => (move text, false)
+        other => (other.to_liquid_str(), false)
+    }
+}
+
+/// Move out string payload without cloning when `v` is already an owned string variant.
+priv fn value_into_liquid_str(move v: Value) -> str {
+    match move v {
+        .Str(s) => move s
+        .RawStr(s) => move s
+        .BinaryStr { text, .. } => move text
+        other => other.to_liquid_str()
+    }
+}
+
+priv fn write_hash_inspect(entries: Vec<Entry>, mut out: std.text.Builder) {
     out.push_byte('{')
     for i in 0..entries.len() {
         if i > 0 {
@@ -647,7 +698,7 @@ priv fn write_ruby_inspect_val(v: Value, mut out: std.text.Builder) {
 }
 
 /// Write a `Value` directly to the output builder with output encoding (zero temporary string allocations on hot paths).
-pub fn write_value_to(v: Value, mut out: std.text.Builder, enc: EncoderKind) {
+priv fn write_value_to(v: Value, mut out: std.text.Builder, enc: EncoderKind) {
     match v {
         .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => {}
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
@@ -687,7 +738,7 @@ pub fn write_value_to(v: Value, mut out: std.text.Builder, enc: EncoderKind) {
 }
 
 /// Check if a string consists only of Liquid whitespace.
-pub fn is_blank_str(s: str) -> bool {
+priv fn is_blank_str(s: str) -> bool {
     let raw: [u8] = s
     for i in 0..raw.len() {
         let b = raw[i]
@@ -699,7 +750,7 @@ pub fn is_blank_str(s: str) -> bool {
 }
 
 /// Liquid equality (`==` / `!=` / `case when` / `where` / `uniq`).
-pub fn value_eq(a: Value, b: Value) -> bool {
+priv fn value_eq(a: Value, b: Value) -> bool {
     // Handle Blank and Empty first (symmetric)
     if a is .Blank {
         return equals_blank(b)
@@ -825,13 +876,13 @@ priv fn equals_blank(other: Value) -> bool {
 }
 
 /// Parsed numeric representation used by math filters and comparisons.
-pub enum Num {
+priv enum Num {
     Int(i64),
     BigInt(std.bigint.BigInt),
     Float(f64),
 }
 
-pub fn Num.to_value(move n: Num) -> Value {
+priv fn num_to_value(move n: Num) -> Value {
     match move n {
         .Int(v) => .Int(v)
         .BigInt(bi) => {
@@ -845,7 +896,7 @@ pub fn Num.to_value(move n: Num) -> Value {
     }
 }
 
-pub fn Num.to_f64(n: Num) -> f64 {
+priv fn num_to_f64(n: Num) -> f64 {
     match n {
         .Int(v) => v.to_f64()
         .BigInt(bi) => bi.to_f64()
@@ -853,11 +904,11 @@ pub fn Num.to_f64(n: Num) -> f64 {
     }
 }
 
-pub fn Num.is_float(n: Num) -> bool {
+priv fn num_is_float(n: Num) -> bool {
     n is .Float(_)
 }
 
-pub fn Num.is_zero(n: Num) -> bool {
+priv fn num_is_zero(n: Num) -> bool {
     match n {
         .Int(v) => v == 0i64
         .BigInt(bi) => bi.is_zero()
@@ -865,7 +916,7 @@ pub fn Num.is_zero(n: Num) -> bool {
     }
 }
 
-pub fn Num.to_bigint(n: Num) -> std.bigint.BigInt {
+priv fn num_to_bigint(n: Num) -> std.bigint.BigInt {
     match n {
         .Int(v) => std.bigint.BigInt.from_i64(v)
         .BigInt(bi) => bi.clone()
@@ -877,7 +928,7 @@ pub fn Num.to_bigint(n: Num) -> std.bigint.BigInt {
 /// - Numbers stay numbers.
 /// - Strings: `"-123"` -> Int, `"-12.5"` -> Float, `"123abc"` -> Int(123), `"12.5abc"` -> Float(12.5), `"abc"` -> Int(0).
 /// - Anything else -> Int(0).
-pub fn value_to_num(v: Value) -> Num {
+priv fn value_to_num(v: Value) -> Num {
     match v {
         .Int(n) => .Int(n)
         .BigInt(bi) => .BigInt(bi.clone())
@@ -889,7 +940,7 @@ pub fn value_to_num(v: Value) -> Num {
 }
 
 /// Parse a string like Shopify Liquid's `Utils.to_number` (`^-?\d+$` -> int, `^-?\d+\.\d+` -> float, else leading prefix or 0).
-pub fn parse_liquid_str_num(raw_in: str) -> Num {
+priv fn parse_liquid_str_num(raw_in: str) -> Num {
     let s = raw_in.trim()
     if s.is_empty() {
         return .Int(0i64)
@@ -960,7 +1011,7 @@ pub fn parse_liquid_str_num(raw_in: str) -> Num {
 
 /// Strict integer check for Liquid `to_integer` (used in `limit`, `offset`, `slice`, `round`, etc.):
 /// Parses valid integer strings and saturates out-of-i64 integers like Shopify/Fluid.
-pub fn parse_strict_int(s: str) -> Option<i64> {
+priv fn parse_strict_int(s: str) -> Option<i64> {
     let t = s.trim()
     if t.is_empty() {
         return .None
@@ -977,7 +1028,7 @@ pub fn parse_strict_int(s: str) -> Option<i64> {
 }
 
 /// Ruby `String#to_i` used by `tablerow` parameters (`'2abc'` -> 2, `' 1_0'` -> 10, `'x'` -> 0, huge -> saturated).
-pub fn parse_ruby_to_i(raw_in: str) -> i64 {
+priv fn parse_ruby_to_i(raw_in: str) -> i64 {
     let s = raw_in.trim()
     let bytes: [u8] = s
     let n = bytes.len()
@@ -1014,7 +1065,7 @@ pub fn parse_ruby_to_i(raw_in: str) -> i64 {
 }
 
 /// Parse Liquid numeric value strictly for `sum` / `to_number` checking whether a string is decimal.
-pub fn is_decimal_str(s: str) -> bool {
+priv fn is_decimal_str(s: str) -> bool {
     let t = s.trim()
     let raw: [u8] = t
     let n = raw.len()
@@ -1031,7 +1082,7 @@ pub fn is_decimal_str(s: str) -> bool {
 }
 
 /// Compare two `Num`s (exact for Int/BigInt vs Float).
-pub fn cmp_liquid_num(a: Num, b: Num) -> std.Ordering {
+priv fn cmp_liquid_num(a: Num, b: Num) -> std.Ordering {
     match a {
         .Int(ai) => match b {
             .Int(bi) => if ai < bi { .Less } else if ai > bi { .Greater } else { .Equal }
@@ -1059,7 +1110,7 @@ pub fn cmp_liquid_num(a: Num, b: Num) -> std.Ordering {
     }
 }
 
-pub fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
     if a < b { .Less }
     else if a > b { .Greater }
     else { .Equal }
@@ -1068,7 +1119,7 @@ pub fn cmp_f64(a: f64, b: f64) -> std.Ordering {
 /// Compare two Liquid values for relational operators (`<`, `<=`, `>`, `>=`).
 /// Returns `Ok(.Some(ord))` if ordered, `Ok(.None)` if comparison evaluates to `false` (e.g. comparing with nil/bool/array),
 /// or fails with `InvalidOperation` when comparing incompatible ordered types (number vs string, date vs number/string).
-pub fn compare_relational(a: Value, b: Value) -> Option<std.Ordering> fails { Error } {
+priv fn compare_relational(a: Value, b: Value) -> Option<std.Ordering> fails { Error } {
     if a.is_number() {
         if b.is_string() {
             fail render_err(.InvalidOperation, "comparison of Integer with String failed")
@@ -1155,7 +1206,7 @@ pub fn Value.to_json(v: Value) -> str {
     out.finish()
 }
 
-pub fn write_value_json(v: Value, mut out: std.text.Builder) {
+priv fn write_value_json(v: Value, mut out: std.text.Builder) {
     match v {
         .Nil | .Undefined | .Empty | .Blank | .ForLoop(_) | .TableRowLoop(_) => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })

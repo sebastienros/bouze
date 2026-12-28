@@ -77,6 +77,13 @@ priv fn json_field_bool(obj: std.json.Value, key: str) -> bool {
     }
 }
 
+priv fn golden_parser_options() -> ParserOptions {
+    let opts = ParserOptions.default()
+    opts.allow_liquid_tag = true
+    opts.allow_trailing_question_mark = true
+    opts
+}
+
 test "golden liquid compatibility suite" {
     provide { std.sys.Host } {
         let json_text = load_golden_fixture()?
@@ -88,7 +95,7 @@ test "golden liquid compatibility suite" {
         let total = tests_val.len()
         assert total == 1134u64
 
-        let parser_opts = ParserOptions.golden()
+        let parser_opts = golden_parser_options()
         let passed: u64 = 0
         let skipped: u64 = 0
         let failed: u64 = 0
@@ -148,7 +155,6 @@ test "golden liquid compatibility suite" {
                     let opts = TemplateOptions.default()
                     opts.parser_options = parser_opts
                     opts.time_zone = if is_utc { TimeZone.utc() } else { TimeZone.pacific() }
-                    let ctx = TemplateContext.with_options(move opts)
 
                     if tc.get_view("templates") is .Some(pv) {
                         match pv {
@@ -156,19 +162,20 @@ test "golden liquid compatibility suite" {
                                 for k in 0..keys.len() {
                                     let pkey = "${keys[k]}.liquid"
                                     let pval = values[k].as_str() ?? ""
-                                    ctx.add_partial(pkey, pval)
+                                    opts.add_partial(pkey, pval)
                                 }
                             }
                             _ => {}
                         }
                     }
 
+                    let ctx = TemplateContext.new()
                     if tc.get_view("data") is .Some(dv) {
                         let data_val = Value.from_json(dv)
                         ctx.set_data_object(move data_val)
                     }
 
-                    let render_res = try { render(tmpl, mut ctx)? }
+                    let render_res = try { render_with_options(tmpl, opts, mut ctx)? }
                     match move render_res {
                         .Err(re) => {
                             if invalid {
