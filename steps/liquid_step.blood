@@ -7,7 +7,7 @@ pub fn run_liquid_step(
     move files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
+) -> StepResult needs { std.tasks.Tasks, std.sys.Stdio } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html", "**/*.md", "**/*.json", "**/*.liquid", "**/*.xml", "**/*.txt"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
 
@@ -15,23 +15,27 @@ pub fn run_liquid_step(
     let protect_fences = def.with_opts.obj_get("protect") != .Some(.Str("none"))
 
     let shared_opts = make_douze_options_with_partials(0u64, ctx, .None)
+    let sources_map = build_sources_map(scopes)
+    let warnings: Vec<str> = []
 
     let workers = effective_workers(ctx.parallelism, files.len(), 32u64)
     if workers <= 1u64 {
         for i in 0..files.len() {
-            process_liquid_file(mut files[i], match_set, encode_opt, protect_fences, shared_opts, scopes, ctx)?
+            process_liquid_file(mut files[i], match_set, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut warnings)?
         }
     } else {
         let cl = par_chunk_len(ctx.parallelism, workers, files.len())
         let failed = std.sync.Atomic.new(false)
         let first_err: std.sync.Mutex<Option<(u64, str)>> = std.sync.Mutex.new(.None)
+        let shared_warns: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         std.tasks.par_for_chunks_mut(mut files, cl, |chunk_idx, mut chunk| {
             let base = chunk_idx * cl
+            let local_warns: Vec<str> = []
             for j in 0..chunk.len() {
                 if failed.load(.Relaxed) {
                     return
                 }
-                let r = try { process_liquid_file(mut chunk[j], match_set, encode_opt, protect_fences, shared_opts, scopes, ctx)? }
+                let r = try { process_liquid_file(mut chunk[j], match_set, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut local_warns)? }
                 if r is .Err(e) {
                     failed.store(true, .Relaxed)
                     let global_i = base + j
@@ -48,9 +52,22 @@ pub fn run_liquid_step(
                     return
                 }
             }
+            if !local_warns.is_empty() {
+                shared_warns.with(|mut sw| {
+                    for w in local_warns {
+                        sw.push(w.clone())
+                    }
+                })
+            }
         })
+        warnings = shared_warns.into_inner()
         if first_err.into_inner() is .Some((_, msg)) {
             fail err(msg)
+        }
+    }
+    if !ctx.quiet {
+        for w in warnings {
+            std.sys.Stdio.eprintln("warn: $w")
         }
     }
     StepResult.files_only(move files)
@@ -62,8 +79,10 @@ priv fn process_liquid_file(
     encode_opt: str,
     protect_fences: bool,
     shared_opts: liquid.TemplateOptions,
+    sources_map: Map<str, str>,
     scopes: ScopeSet,
     ctx: BuildContext,
+    mut warnings: Vec<str>,
 ) fails { BouzeError } {
     if f.is_binary || !has_liquid_syntax(f.text) || !match_set.is_match(f.path) {
         return
@@ -83,11 +102,28 @@ priv fn process_liquid_file(
     }
     let is_md = ct == "text/markdown"
     let rendered = try {
-        render_liquid_opts(f.text, shared_opts, enc, scopes, f.metadata, .None, ctx, is_md && protect_fences, [])?
+        render_liquid_page_opts(
+            f.text,
+            shared_opts,
+            enc,
+            scopes,
+            f.metadata,
+            .None,
+            ctx,
+            is_md && protect_fences,
+            [],
+            f.path,
+            f.source_path,
+            is_md,
+            sources_map,
+        )?
     } catch {
         e => fail err("liquid: ${f.path}: ${e.msg}")
     }
 
+    for w in rendered.warnings {
+        warnings.push(w.clone())
+    }
     if rendered.captured is .Obj(entries) {
         for e in entries {
             f.metadata.set(e.key, e.value.clone())

@@ -1232,3 +1232,443 @@ test "fluid: 3.0.2 compatibility (handleize, include strict_variables, else brea
     }
 }
 
+// ============================================================
+// 12. Custom Simple and Block Tags (Fluid-style)
+// ============================================================
+
+priv layer SampleTagsBase(env_mode: str): Tags {
+    fn render_tag(
+        name: str,
+        arg: TagArg,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<TagCompletion> fails { Error } {
+        match name {
+            "hr" => {
+                out.push_str("<hr />")
+                .Some(.Normal)
+            }
+            "greet" => {
+                if arg.as_identifier() is .Some(var_name) {
+                    let who = if ctx.get_value(var_name) is .Some(v) { v.to_liquid_str() } else { "stranger" }
+                    out.push_str("Hi ")
+                    ctx.encode_str(who, mut out)?
+                    out.push_str("!")
+                }
+                .Some(.Normal)
+            }
+            "double" => {
+                if arg.as_value() is .Some(v) {
+                    let n = v.as_i64() ?? 0i64
+                    out.push_i64(n * 2i64)
+                }
+                .Some(.Normal)
+            }
+            "check" => {
+                if arg.as_value() is .Some(v) {
+                    out.push_str(if v.is_truthy() { "YES" } else { "NO" })
+                }
+                .Some(.Normal)
+            }
+            "link" => {
+                let label = if arg.positional(0u64) is .Some(v) { v.to_liquid_str() } else { "" }
+                let href = if arg.named("url") is .Some(v) { v.to_liquid_str() } else { "#" }
+                let active = if arg.named("active") is .Some(v) { v.is_truthy() } else { false }
+                let cls = if active { " class=\"active\"" } else { "" }
+                out.push_str("<a href=\"$href\"$cls>$label</a>")
+                .Some(.Normal)
+            }
+            "raw_note" => {
+                if arg.as_raw() is .Some(raw_text) {
+                    out.push_str("[$env_mode:$raw_text]")
+                }
+                .Some(.Normal)
+            }
+            "bump_ambient" => {
+                let cur = if ctx.get_ambient("hits") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+                let next = cur + 1i64
+                ctx.set_ambient("hits", .Int(next))
+                out.push_i64(next)
+                .Some(.Normal)
+            }
+            "set_outer" => {
+                if arg.as_identifier() is .Some(vname) {
+                    ctx.assign_value(vname, .Str("assigned"))
+                }
+                .Some(.Normal)
+            }
+            "stop_loop" => .Some(.Break)
+            "echo" => {
+                // Built-in override test
+                if arg.as_value() is .Some(v) {
+                    out.push_str("CUSTOM:${v.to_liquid_str()}")
+                }
+                .Some(.Normal)
+            }
+            _ => .None
+        }
+    }
+
+    fn begin_block(
+        name: str,
+        arg: TagArg,
+        iter: u64,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockStep fails { Error } {
+        match name {
+            "card" => {
+                let title = if arg.positional(0u64) is .Some(v) { v.to_liquid_str() } else { "" }
+                let cls = if arg.named("class") is .Some(v) { v.to_liquid_str() } else { "card" }
+                out.push_str("<div class=\"$cls\" data-title=\"$title\">")
+                .Render
+            }
+            "with_var" => {
+                ctx.enter_child_scope()
+                if arg.as_identifier() is .Some(vname) {
+                    ctx.set_value(vname, .Str("scoped"))
+                }
+                .Render
+            }
+            "repeat" => {
+                let count = if arg.as_value() is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+                if count <= 0i64 || iter >= count.to_u64() {
+                    return .Done
+                }
+                ctx.enter_child_scope()
+                ctx.set_int("repeat_index", iter.to_i64())
+                .Render
+            }
+            "when_env" => {
+                let want = arg.as_raw() ?? ""
+                if want == env_mode { .Render } else { .Done }
+            }
+            "spin" => .Render
+            _ => .Unhandled
+        }
+    }
+
+    fn end_block(
+        name: str,
+        _arg: TagArg,
+        _iter: u64,
+        _captured: str,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockNext fails { Error } {
+        match name {
+            "card" => {
+                out.push_str("</div>")
+                .Done
+            }
+            "with_var" => {
+                ctx.release_scope()
+                .Done
+            }
+            "repeat" => {
+                ctx.release_scope()
+                if ctx.take_break() {
+                    return .Done
+                }
+                let _ = ctx.take_continue()
+                .Repeat
+            }
+            "when_env" => .Done
+            "spin" => .Repeat
+            _ => .Done
+        }
+    }
+}
+
+priv layer UpperTagsLayer: Tags needs { Tags } {
+    fn render_tag(
+        name: str,
+        arg: TagArg,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<TagCompletion> fails { Error } {
+        Tags.render_tag(name, arg, mut ctx, mut out)?
+    }
+
+    fn begin_block(
+        name: str,
+        arg: TagArg,
+        iter: u64,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockStep fails { Error } {
+        if name == "upper" {
+            return .Capture
+        }
+        Tags.begin_block(name, arg, iter, mut ctx, mut out)?
+    }
+
+    fn end_block(
+        name: str,
+        arg: TagArg,
+        iter: u64,
+        captured: str,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockNext fails { Error } {
+        if name == "upper" {
+            out.push_str(std.text.upper(captured))
+            return .Done
+        }
+        Tags.end_block(name, arg, iter, captured, mut ctx, mut out)?
+    }
+}
+
+priv fn ctx_simple_tag(arg: TagArg, mut ctx: TemplateContext, mut out: std.text.Builder) -> Result<TagCompletion, Error> {
+    let prefix = if ctx.get_value("prefix") is .Some(v) { v.to_liquid_str() } else { "" }
+    let val = if arg.as_value() is .Some(v) { v.to_liquid_str() } else { "" }
+    out.push_str("$prefix$val")
+    .Ok(.Normal)
+}
+
+priv fn ctx_bracket_begin(_arg: TagArg, _iter: u64, mut _ctx: TemplateContext, mut out: std.text.Builder) -> Result<BlockStep, Error> {
+    out.push_str("<<")
+    .Ok(.Capture)
+}
+
+priv fn ctx_bracket_end(_arg: TagArg, _iter: u64, captured: str, mut _ctx: TemplateContext, mut out: std.text.Builder) -> Result<BlockNext, Error> {
+    out.push_str(std.text.upper(captured))
+    out.push_str(">>")
+    .Ok(.Done)
+}
+
+priv fn run_custom_tags_tests() needs { std.tasks.Tasks } fails { Error } {
+    // Immutable, shareable ParserOptions registering all 5 simple and 5 block tag kinds
+    let p_opts = ParserOptions.default()
+        .with_empty_tag("hr")
+        .with_identifier_tag("greet")
+        .with_expression_tag("double")
+        .with_expression_tag("check")
+        .with_arguments_tag("link")
+        .with_raw_tag("raw_note")
+        .with_empty_tag("bump_ambient")
+        .with_identifier_tag("set_outer")
+        .with_empty_tag("stop_loop")
+        .with_empty_block("upper")
+        .with_identifier_block("with_var")
+        .with_expression_block("repeat")
+        .with_arguments_block("card")
+        .with_raw_block("when_env")
+        .with_empty_block("spin")
+
+    let shared_opts = TemplateOptions.default()
+        .with_encoder(.Html)
+        .with_parser_options(p_opts)
+        .with_global("site", .Str("Bouze"))
+        .with_partial("hit.liquid", "({% bump_ambient %})")
+
+    // Verify immutability & thread-safety via Shareable bound
+    assert_shareable_val(p_opts)
+    assert_shareable_val(shared_opts)
+
+    // 1. All 5 simple tag kinds + active encoder + live scope lookup
+    let t_simple = parse_with(
+        "{% hr %}|{% assign who = '<Ada>' %}{% greet who %}|{% double n | plus: 1 %}|{% check n == 5 and ok %}|{% link 'Home', url: '/home', active: true %}|{% link 'Docs' url: '/docs' %}|{% link %}|{% raw_note a  b 42 %}",
+        p_opts,
+    )?
+    assert_shareable_val(t_simple)
+
+    let res_simple = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            let ctx = TemplateContext.new()
+            ctx.set_int("n", 5i64)
+            ctx.set_bool("ok", true)
+            render_with_host(t_simple, shared_opts, mut ctx)?
+        }
+    }
+    assert res_simple == "<hr />|Hi &lt;Ada&gt;!|12|YES|<a href=\"/home\" class=\"active\">Home</a>|<a href=\"/docs\">Docs</a>|<a href=\"#\"></a>|[prod:a  b 42]"
+
+    // 2. All 5 block tag kinds + stacked Tags layers + nested custom blocks
+    let t_blocks = parse_with(
+        "{% assign x = 'outer' %}{% card 'Main', class: 'hero' %}{% upper %}hi {{ who }} {% double 3 %}{% endupper %}|{% with_var x %}{{ x }}{% endwith_var %}:{{ x }}|{% repeat 3 %}{{ repeat_index }}{% endrepeat %}|{% when_env prod %}ON{% endwhen_env %}{% when_env dev %}OFF{% endwhen_env %}{% endcard %}",
+        p_opts,
+    )?
+    let res_blocks = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            provide { UpperTagsLayer } {
+                let ctx = TemplateContext.new()
+                ctx.set_str("who", "world")
+                render_with_host(t_blocks, shared_opts, mut ctx)?
+            }
+        }
+    }
+    assert res_blocks == "<div class=\"hero\" data-title=\"Main\">HI WORLD 6|scoped:outer|012|ON</div>"
+
+    // 3. Control flow: break/continue inside custom repeat block AND wrapping block inside `for`
+    let t_ctrl = parse_with(
+        "{% repeat 5 %}{% if repeat_index == 1 %}{% continue %}{% endif %}{% if repeat_index == 3 %}{% break %}{% endif %}{{ repeat_index }}{% endrepeat %}|{% for i in (1..5) %}{% card %}{% if i == 3 %}{% break %}{% endif %}{{ i }}{% endcard %}{% endfor %}|{% for i in (1..5) %}{% if i == 3 %}{% stop_loop %}{% endif %}{{ i }}{% endfor %}",
+        p_opts,
+    )?
+    let res_ctrl = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            render_with_host(t_ctrl, shared_opts, mut TemplateContext.new())?
+        }
+    }
+    assert res_ctrl == "02|<div class=\"card\" data-title=\"\">1</div><div class=\"card\" data-title=\"\">2</div><div class=\"card\" data-title=\"\"></div>|12"
+
+    // 4. Live assign_value through loop + ambient values across isolated `{% render %}` + `{% liquid %}` tag
+    let t_live = parse_with(
+        "{% for i in (1..1) %}{% set_outer out_v %}{% endfor %}{{ out_v }}|{% bump_ambient %}{% render 'hit' %}{% bump_ambient %}|{% liquid\ndouble 7\nupper\necho 'ok'\nendupper\n%}",
+        p_opts,
+    )?
+    let res_live = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            provide { UpperTagsLayer } {
+                let ctx = TemplateContext.new()
+                let s = render_with_host(t_live, shared_opts, mut ctx)?
+                assert ctx.get_ambient("hits") == .Some(.Int(3i64))
+                s
+            }
+        }
+    }
+    assert res_live == "assigned|1(2)3|14OK"
+
+    // 5. Per-context stateless custom simple + block tags (no `provide` needed)
+    let p_ctx = ParserOptions.default()
+        .with_expression_tag("emit")
+        .with_empty_block("bracket")
+    let t_ctx = parse_with("{% assign prefix = 'P:' %}{% bracket %}{% emit 'abc' %}{% endbracket %}", p_ctx)?
+    let ctx_st = TemplateContext.new()
+    ctx_st.add_tag("emit", ctx_simple_tag)
+    ctx_st.add_block("bracket", ctx_bracket_begin, ctx_bracket_end)
+    assert render(t_ctx, mut ctx_st)? == "<<P:ABC>>"
+
+    // 6. Built-in tag override
+    let p_override = ParserOptions.default().with_expression_tag("echo")
+    let t_override = parse_with("{% echo 'hi' %}", p_override)?
+    let res_override = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            render_with_host(t_override, TemplateOptions.default(), mut TemplateContext.new())?
+        }
+    }
+    assert res_override == "CUSTOM:hi"
+
+    // 7. Parse errors and runtime errors (unhandled tag + max_steps + max_output_size)
+    assert (try { parse_with("{% hr extra %}", p_opts)? }) is .Err(_)
+    assert (try { parse_with("{% greet 123 %}", p_opts)? }) is .Err(_)
+    assert (try { parse_with("{% greet a b %}", p_opts)? }) is .Err(_)
+    assert (try { parse_with("{% double %}", p_opts)? }) is .Err(_)
+    assert (try { parse_with("{% upper %}unclosed", p_opts)? }) is .Err(_)
+    // Unhandled custom tag with DefaultHost fails cleanly
+    let t_unhandled = parse_with("{% hr %}", p_opts)?
+    assert (try { render(t_unhandled, mut TemplateContext.new())? }) is .Err(_)
+    let t_unhandled_blk = parse_with("{% upper %}x{% endupper %}", p_opts)?
+    assert (try { render(t_unhandled_blk, mut TemplateContext.new())? }) is .Err(_)
+    // Infinite custom repeat loop bounded by max_steps
+    let t_spin = parse_with("{% spin %}x{% endspin %}", p_opts)?
+    let lim_opts = TemplateOptions.default().with_max_steps(20u64)
+    let spin_r = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            try { render_with_host(t_spin, lim_opts, mut TemplateContext.new())? }
+        }
+    }
+    assert spin_r is .Err(_)
+    // Output limit enforced on custom tag output
+    let out_lim_opts = TemplateOptions.default().with_max_output_size(3u64)
+    let out_lim_r = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            try { render_with_host(t_unhandled, out_lim_opts, mut TemplateContext.new())? }
+        }
+    }
+    assert out_lim_r is .Err(_)
+
+    // 8. Concurrent rendering across PoolTasks sharing immutable Template, ParserOptions, TemplateOptions, and Tags layer
+    let t_par = parse_with("{% card title %}{% upper %}{% greet user %}{% endupper %}-{% double id %}{% endcard %}", p_opts)?
+    let ids: Vec<i64> = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64]
+    let par_out = provide { DefaultHost } {
+        provide { SampleTagsBase("prod") } {
+            provide { UpperTagsLayer } {
+                std.tasks.par_map(ids, |id| {
+                    let c = TemplateContext.new()
+                    c.set_str("title", "T$id")
+                    c.set_str("user", "u$id")
+                    c.set_int("id", id)
+                    match (try { render_with_host(t_par, shared_opts, mut c)? }) {
+                        .Ok(s) => s
+                        .Err(_) => ""
+                    }
+                })
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let dbl = id * 2i64
+        assert par_out[i] == "<div class=\"card\" data-title=\"T$id\">HI U$id!-$dbl</div>"
+    }
+}
+
+test "fluid: custom simple and block tags, live TemplateContext scopes, stacking, budgets, and concurrency" {
+    provide { std.tasks.PoolTasks } {
+        let r = try { run_custom_tags_tests()? }
+        if r is .Err(e) {
+            let _ = dbg(e.format())
+            assert false
+        }
+    }
+}
+
+priv layer SpanAndArrayTags: Tags {
+    fn render_tag(
+        name: str,
+        arg: TagArg,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<TagCompletion> fails { Error } {
+        match name {
+            "pos" => {
+                let sp = ctx.tag_span()
+                let pref = ctx.tag_line_prefix()
+                out.push_str("${sp.line}:${sp.col}[$pref]")
+                .Some(.Normal)
+            }
+            "media" => {
+                let src = if arg.positional(0u64) is .Some(v) { v.to_liquid_str() } else { "" }
+                let widths = if arg.named("widths") is .Some(v) { v.to_json() } else { "" }
+                let fmts = if arg.named("formats") is .Some(v) { v.to_json() } else { "" }
+                let hidden = if arg.named("aria-hidden") is .Some(v) { v.to_liquid_str() } else { "" }
+                out.push_str("$src|w=$widths|f=$fmts|ah=$hidden")
+                .Some(.Normal)
+            }
+            _ => .None
+        }
+    }
+
+    fn begin_block(
+        _name: str,
+        _arg: TagArg,
+        _iter: u64,
+        mut _ctx: TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> BlockStep fails { Error } { .Unhandled }
+
+    fn end_block(
+        _name: str,
+        _arg: TagArg,
+        _iter: u64,
+        _captured: str,
+        mut _ctx: TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> BlockNext fails { Error } { .Done }
+}
+
+test "fluid: custom tag span, line prefix, array literal args, and hyphenated arg names" {
+    let p_opts = ParserOptions.default()
+        .with_empty_tag("pos")
+        .with_arguments_tag("media")
+    let t = parse_with(
+        "line1\n  - {% pos %}\n{% media 'hero.png', widths: [640, 1280], formats: ['webp', 'png'], aria-hidden: true %}",
+        p_opts,
+    )?
+    let out = provide { DefaultHost } {
+        provide { SpanAndArrayTags } {
+            render_with_host(t, TemplateOptions.default(), mut TemplateContext.new())?
+        }
+    }
+    assert out == "line1\n  - 2:5[  - ]\nhero.png|w=[640,1280]|f=[\"webp\",\"png\"]|ah=true"
+}

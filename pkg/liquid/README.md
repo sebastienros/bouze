@@ -252,14 +252,101 @@ let out = liquid.render(tmpl, mut ctx)?
 
 ---
 
+## Custom Tags (Fluid-Style Simple & Block Tags)
+
+Register custom tag syntax on immutable, `std.Shareable` `ParserOptions` (matching Fluid's `Register*Tag` / `Register*Block` grammar families), then provide a `shareable service Tags` layer (recommended for concurrent `PoolTasks` rendering) or attach stateless per-context handlers via `ctx.add_tag` / `ctx.add_block`:
+
+| Grammar | Simple tag builder (`{% name ... %}`) | Block tag builder (`{% name ... %}...{% endname %}`) | `TagArg` payload |
+| --- | --- | --- | --- |
+| Empty | `.with_empty_tag(name)` | `.with_empty_block(name)` | `.Empty` |
+| Identifier | `.with_identifier_tag(name)` | `.with_identifier_block(name)` | `.Identifier(str)` |
+| Expression | `.with_expression_tag(name)` | `.with_expression_block(name)` | `.Value(Value)` |
+| Arguments | `.with_arguments_tag(name)` | `.with_arguments_block(name)` | `.Arguments(Vec<FilterArgValue>)` (supports positional/named args, hyphenated keys like `aria-hidden: true`, and array literals like `[640, 1280]`) |
+| Raw text | `.with_raw_tag(name)` | `.with_raw_block(name)` | `.Raw(str)` |
+
+All rendering primitives accept `mut ctx: TemplateContext` with live scope and tag-location access (`ctx.get_value`, `ctx.set_value`, `ctx.assign_value`, `ctx.enter_child_scope` / `ctx.release_scope`, `ctx.set_ambient` / `ctx.get_ambient`, `ctx.tag_span`, `ctx.tag_line_prefix`, `ctx.encode_str`, `ctx.take_break` / `ctx.take_continue`):
+
+```blood
+let parser_opts = liquid.ParserOptions.default()
+    .with_expression_tag("double")
+    .with_arguments_block("card")
+    .with_empty_block("upper")
+
+let shared_opts = liquid.TemplateOptions.default()
+    .with_parser_options(parser_opts)
+
+layer AppTags: liquid.Tags {
+    fn render_tag(
+        name: str,
+        arg: liquid.TagArg,
+        mut _ctx: liquid.TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<liquid.TagCompletion> fails { liquid.Error } {
+        match name {
+            "double" => {
+                if arg.as_value() is .Some(v) { out.push_i64((v.as_i64() ?? 0i64) * 2i64) }
+                .Some(.Normal)
+            }
+            _ => .None
+        }
+    }
+
+    fn begin_block(
+        name: str,
+        arg: liquid.TagArg,
+        _iter: u64,
+        mut _ctx: liquid.TemplateContext,
+        mut out: std.text.Builder,
+    ) -> liquid.BlockStep fails { liquid.Error } {
+        match name {
+            "card" => {
+                let cls = if arg.named("class") is .Some(v) { v.to_liquid_str() } else { "card" }
+                out.push_str("<div class=\"$cls\">")
+                .Render
+            }
+            "upper" => .Capture
+            _ => .Unhandled
+        }
+    }
+
+    fn end_block(
+        name: str,
+        _arg: liquid.TagArg,
+        _iter: u64,
+        captured: str,
+        mut _ctx: liquid.TemplateContext,
+        mut out: std.text.Builder,
+    ) -> liquid.BlockNext fails { liquid.Error } {
+        match name {
+            "card" => { out.push_str("</div>"); .Done }
+            "upper" => { out.push_str(std.text.upper(captured)); .Done }
+            _ => .Done
+        }
+    }
+}
+
+let tmpl = liquid.parse_with("{% card class: 'box' %}{% upper %}val={% double n %}{% endupper %}{% endcard %}", parser_opts)?
+let out = provide { liquid.DefaultHost } {
+    provide { AppTags } {
+        let ctx = liquid.TemplateContext.new()
+        ctx.set_int("n", 21i64)
+        liquid.render_with_host(tmpl, shared_opts, mut ctx)?
+    }
+}
+// => "<div class=\"box\">VAL=42</div>"
+```
+
+---
+
 ## Extending via Composable `Host` Services
 
-`liquid.Host` is a bundle of 7 independent `pub shareable service`s, each defaulting to a zero-overhead no-op in `liquid.DefaultHost`:
+`liquid.Host` is a bundle of 8 independent `pub shareable service`s, each defaulting to a zero-overhead no-op in `liquid.DefaultHost`:
 
 | Service | Purpose |
 | --- | --- |
 | `Resolver` | Custom variable/property-path lookup (`resolve_var(root, props)`) and direct variable-filter fast paths (`apply_var_filter`). |
 | `Filters` | Custom/override filter dispatch (`apply_filter`). |
+| `Tags` | Custom/override simple and block tag dispatch (`render_tag`, `begin_block`, `end_block`). |
 | `TemplateLoader` | External partial loader (`load_template`) returning `.PlainText(str)`, `.Source(str)`, or `.Parsed(Template)`. |
 | `Hooks` | Lifecycle hooks (`on_assign`, `on_capture`, `on_undefined`). |
 | `OutputEncoder` | Custom output encoder (`encode_output(text, mut out) -> bool`). |

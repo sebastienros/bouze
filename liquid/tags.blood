@@ -1,0 +1,1076 @@
+namespace bouze
+
+priv const MAX_INCLUDE_MARKDOWN_DEPTH: u64 = 16u64
+priv const MAX_SHORTCODE_DEPTH: u64 = 16u64
+
+/// Build `liquid.ParserOptions` for Douze/Bouze templates with built-in custom tags
+/// (`error`, `warn`, `markdown`, `slot`, `include_markdown`) and any registered shortcodes.
+pub fn douze_parser_options_with_shortcodes(shortcodes: [ShortcodeDef]) -> liquid.ParserOptions {
+    let opts = liquid.ParserOptions.default()
+        .with_liquid_tag(true)
+        .with_trailing_question_mark(true)
+        .with_expression_tag("error")
+        .with_expression_tag("warn")
+        .with_empty_block("markdown")
+        .with_arguments_block("slot")
+        .with_arguments_tag("include_markdown")
+    for sc in shortcodes {
+        if sc.is_block {
+            opts = opts.with_arguments_block(sc.name)
+        } else {
+            opts = opts.with_arguments_tag(sc.name)
+        }
+    }
+    opts
+}
+
+/// Build `liquid.ParserOptions` for a `BuildContext` (including all discovered shortcodes).
+pub fn douze_parser_options_for_ctx(ctx: BuildContext) -> liquid.ParserOptions {
+    douze_parser_options_with_shortcodes(ctx.shortcodes)
+}
+
+priv fn is_valid_shortcode_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let raw: [u8] = name
+    let first = raw[0]
+    if !((first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    for i in 1..raw.len() {
+        let c = raw[i]
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_builtin_or_reserved_tag(name: str) -> bool {
+    match name {
+        "if" | "unless" | "case" | "for" | "tablerow" | "assign" | "capture" | "echo"
+        | "include" | "render" | "raw" | "comment" | "doc" | "liquid" | "cycle"
+        | "increment" | "decrement" | "break" | "continue" | "ifchanged"
+        | "error" | "warn" | "markdown" | "slot" | "include_markdown"
+        | "else" | "elsif" | "when" | "empty" | "blank" | "nil" | "true" | "false" => true
+        _ => {
+            if name.starts_with("end") && name.len() > 3u64 {
+                let stem = name[3..name.len()]
+                match stem {
+                    "if" | "unless" | "case" | "for" | "tablerow" | "capture" | "raw"
+                    | "comment" | "doc" | "ifchanged" | "markdown" | "slot" => true
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv struct PendingShortcode {
+    pub name: str,
+    pub path: str,
+    pub is_block: bool,
+    pub is_display_block: bool,
+    pub arg_names: Vec<str>,
+    pub param_names: Vec<str>,
+    pub body: str,
+    pub line_offset: u64,
+}
+
+/// Validate and compile file-based shortcodes from `(vpath, file_text)` pairs (matching Douze's `ShortcodeRegistry`).
+pub fn compile_shortcodes(entries: Vec<(str, str)>) -> (Vec<ShortcodeDef>, Map<str, u64>) fails { BouzeError } {
+    let pending: Vec<PendingShortcode> = []
+    let seen_names: Map<str, bool> = Map.new()
+
+    for (path, text) in entries {
+        let fname = vpath_filename(path)
+        let name = vpath_stem(fname)
+        if !is_valid_shortcode_name(name) {
+            fail err("$path: '$fname' is not a shortcode name: use lowercase letters, digits and underscores")
+        }
+        if is_builtin_or_reserved_tag(name) {
+            fail err("$path: shortcode '$name' hides a built-in tag; rename the file")
+        }
+        if seen_names.contains(name) {
+            fail err("$path: shortcode '$name' is defined twice")
+        }
+        seen_names.insert(name.clone(), true)
+
+        let fm = split_frontmatter(text)?
+        let is_block = false
+        let display_text = ""
+        let arg_names: Vec<str> = []
+        let param_names: Vec<str> = []
+
+        if fm.data is .Obj(props) {
+            for p in props {
+                match p.key {
+                    "block" => match p.value {
+                        .Bool(b) => { is_block = b }
+                        _ => fail err("$path: 'block' of shortcode '$name' must be true or false")
+                    }
+                    "display" => match p.value {
+                        .Str(s) if s == "block" || s == "inline" => { display_text = s.clone() }
+                        _ => fail err("$path: 'display' of shortcode '$name' must be 'block' or 'inline'")
+                    }
+                    "args" => match p.value {
+                        .List(items) => {
+                            for it in items {
+                                if it is .Str(s) && is_valid_shortcode_name(s) {
+                                    arg_names.push(s.clone())
+                                } else {
+                                    fail err("$path: 'args' of shortcode '$name' must be a list of names (lowercase letters, digits and underscores)")
+                                }
+                            }
+                        }
+                        _ => fail err("$path: 'args' of shortcode '$name' must be a list of names (lowercase letters, digits and underscores)")
+                    }
+                    "params" => match p.value {
+                        .List(items) => {
+                            for it in items {
+                                if it is .Str(s) && is_valid_shortcode_name(s) {
+                                    param_names.push(s.clone())
+                                } else {
+                                    fail err("$path: 'params' of shortcode '$name' must be a list of names (lowercase letters, digits and underscores)")
+                                }
+                            }
+                        }
+                        _ => fail err("$path: 'params' of shortcode '$name' must be a list of names (lowercase letters, digits and underscores)")
+                    }
+                    other => fail err("$path: unknown key '$other' in the front matter of shortcode '$name'; expected 'block', 'display', 'args' or 'params'")
+                }
+            }
+        }
+
+        let is_display_block = if display_text == "block" {
+            true
+        } else if display_text == "inline" {
+            false
+        } else {
+            is_block
+        }
+
+        // Count lines consumed by front matter so runtime error line numbers map back to the file
+        let prefix_len = if text.len() >= fm.body.len() { text.len() - fm.body.len() } else { 0u64 }
+        let line_offset: u64 = 0u64
+        let raw: [u8] = text
+        for k in 0..prefix_len {
+            if raw[k] == '\n' {
+                line_offset = line_offset + 1u64
+            }
+        }
+
+        pending.push(PendingShortcode {
+            name: move name,
+            path: path.clone(),
+            is_block,
+            is_display_block,
+            arg_names: move arg_names,
+            param_names: move param_names,
+            body: move fm.body,
+            line_offset,
+        })
+    }
+
+    // Two-pass: register every shortcode tag name first so shortcodes can call other shortcodes
+    let p_opts = douze_parser_options_with_shortcodes([])
+    for sc in pending {
+        if sc.is_block {
+            p_opts = p_opts.with_arguments_block(sc.name)
+        } else {
+            p_opts = p_opts.with_arguments_tag(sc.name)
+        }
+    }
+
+    let defs: Vec<ShortcodeDef> = []
+    let idx_map: Map<str, u64> = Map.new()
+    for sc in move pending {
+        let has_liq = has_liquid_syntax(sc.body)
+        let tmpl = if has_liq {
+            try {
+                liquid.parse_with(sc.body, p_opts)?
+            } catch {
+                e => {
+                    let line = e.line + sc.line_offset
+                    fail err("${sc.path}($line,${e.col}): ${e.message}")
+                }
+            }
+        } else {
+            liquid.Template.plain_text(sc.body.clone())
+        }
+        let idx = defs.len()
+        idx_map.insert(sc.name.clone(), idx)
+        defs.push(ShortcodeDef {
+            name: move sc.name,
+            path: move sc.path,
+            is_block: sc.is_block,
+            is_display_block: sc.is_display_block,
+            arg_names: move sc.arg_names,
+            param_names: move sc.param_names,
+            body: move sc.body,
+            has_liquid: has_liq,
+            template: move tmpl,
+            line_offset: sc.line_offset,
+        })
+    }
+
+    (move defs, move idx_map)
+}
+
+/// Scan direct `.liquid` and `.html` children of `shortcodes_folder` from `disk_files` and compile them.
+pub fn scan_shortcodes(
+    disk_files: [DiskFile],
+    shortcodes_folder: str,
+) -> (Vec<ShortcodeDef>, Map<str, u64>) needs { std.sys.Fs } fails { BouzeError } {
+    let norm_dir = vpath_dir(shortcodes_folder)
+    let matched: Vec<DiskFile> = []
+    for df in disk_files {
+        if !vpath_in_dir(df.vpath, norm_dir) {
+            continue
+        }
+        let rel = vpath_strip_root(df.vpath, norm_dir)
+        let clean = if rel.starts_with("/") { rel[1..rel.len()].clone() } else { rel }
+        // Only direct children (no subdirectories), matching Douze's ShortcodeRegistry
+        if clean.contains("/") {
+            continue
+        }
+        let ext = vpath_ext(clean)
+        if ext == ".liquid" || ext == ".html" {
+            matched.push(df.clone())
+        }
+    }
+    if matched.is_empty() {
+        return ([], Map.new())
+    }
+    // Sort by vpath for deterministic duplicate/error ordering
+    matched.sort_by(|a, b| a.vpath.cmp(b.vpath))
+
+    let entries: Vec<(str, str)> = Vec.with_capacity(matched.len())
+    for df in matched {
+        let txt = try { std.sys.Fs.read_text(df.abs_path)? } catch {
+            std.sys.IoError { .. } => fail err("cannot read shortcode '${df.vpath}'")
+            std.Malformed { .. } => fail err("shortcode '${df.vpath}' is not valid UTF-8")
+        }
+        entries.push((df.vpath.clone(), move txt))
+    }
+    compile_shortcodes(entries)?
+}
+
+/// Compute the Markdown container prefix for a tag's leading line text (matching Douze's `TagPosition.ContainerPrefix`):
+/// preserves spaces, tabs, and `>`, turning list markers (`- `, `* `, `+ `, `1. `, `1) `) into matching spaces,
+/// stopping at the first non-container text.
+pub fn markdown_container_prefix(text_before: str) -> str {
+    let raw: [u8] = text_before
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw[i]
+        if c == ' ' || c == '\t' || c == '>' {
+            out.push_byte(c)
+            i = i + 1u64
+            continue
+        }
+        let mlen = list_marker_len(raw, i)
+        if mlen == 0u64 {
+            break
+        }
+        for _ in 0..mlen {
+            out.push_byte(' ')
+        }
+        i = i + mlen
+    }
+    out.to_str() ?? ""
+}
+
+priv fn list_marker_len(raw: [u8], pos: u64) -> u64 {
+    let n = raw.len()
+    if pos + 1u64 < n && (raw[pos] == '-' || raw[pos] == '*' || raw[pos] == '+') && (raw[pos + 1u64] == ' ' || raw[pos + 1u64] == '\t') {
+        return 2u64
+    }
+    let digits: u64 = 0u64
+    while pos + digits < n && digits < 9u64 && raw[pos + digits] >= '0' && raw[pos + digits] <= '9' {
+        digits = digits + 1u64
+    }
+    if digits > 0u64 && pos + digits + 1u64 < n && (raw[pos + digits] == '.' || raw[pos + digits] == ')') && (raw[pos + digits + 1u64] == ' ' || raw[pos + digits + 1u64] == '\t') {
+        return digits + 2u64
+    }
+    0u64
+}
+
+/// Prefix every line after the first in `markdown` with `prefix` (matching Douze's `MarkdownTags.Indent`).
+pub fn indent_markdown(markdown: str, prefix: str) -> str {
+    if prefix.is_empty() || !markdown.contains("\n") {
+        return markdown.clone()
+    }
+    let raw: [u8] = markdown
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + prefix.len() * 8u64)
+    for i in 0..n {
+        let b = raw[i]
+        out.push_byte(b)
+        if b == '\n' {
+            out.push_str(prefix)
+        }
+    }
+    out.to_str() ?? markdown.clone()
+}
+
+/// Resolve an `include_markdown` path strictly inside the source root (returning `.None` if `..` escapes `/`).
+priv fn resolve_path_checked(base_dir: str, rel: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if !rel.starts_with("/") {
+        let bi: u64 = 0u64
+        while bi < base_dir.len() {
+            while bi < base_dir.len() && (base_dir.byte(bi) == '/' || base_dir.byte(bi) == '\\') { bi = bi + 1u64 }
+            let bs = bi
+            while bi < base_dir.len() && base_dir.byte(bi) != '/' && base_dir.byte(bi) != '\\' { bi = bi + 1u64 }
+            if bi > bs {
+                parts.push(base_dir[bs..bi].clone())
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < rel.len() {
+        while i < rel.len() && (rel.byte(i) == '/' || rel.byte(i) == '\\') { i = i + 1u64 }
+        let start = i
+        while i < rel.len() && rel.byte(i) != '/' && rel.byte(i) != '\\' { i = i + 1u64 }
+        if i > start {
+            let seg = rel[start..i].clone()
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if parts.is_empty() {
+                    return .None
+                }
+                let _ = try { parts.pop()? }
+            } else {
+                parts.push(move seg)
+            }
+        }
+    }
+    if parts.is_empty() {
+        return .Some("/")
+    }
+    let out = std.bytes.Bytes.with_capacity(base_dir.len() + rel.len() + 2u64)
+    for p in parts {
+        out.push_byte('/')
+        out.push_str(p)
+    }
+    .Some(out.to_str() ?? "/")
+}
+
+priv fn push_ambient_warning(mut lctx: liquid.TemplateContext, msg: str) {
+    let list: Vec<liquid.Value> = match lctx.get_ambient("__warnings") {
+        .Some(.Array(xs)) => xs
+        _ => []
+    }
+    list.push(.Str(msg.clone()))
+    lctx.set_ambient("__warnings", .Array(move list))
+}
+
+priv fn get_ambient_str(lctx: liquid.TemplateContext, key: str, fallback: str) -> str {
+    match lctx.get_ambient(key) {
+        .Some(.Str(s)) => s
+        _ => fallback.clone()
+    }
+}
+
+priv fn is_ambient_markdown(lctx: liquid.TemplateContext, default_md: bool) -> bool {
+    match lctx.get_ambient("__markdown") {
+        .Some(.Bool(b)) => b
+        _ => default_md
+    }
+}
+
+priv fn ambient_include_chain(lctx: liquid.TemplateContext) -> Vec<str> {
+    let out: Vec<str> = []
+    if lctx.get_ambient("__md_includes") is .Some(.Array(xs)) {
+        for x in xs {
+            if x is .Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn lookup_source_text(ctx: BuildContext, path: str) -> Option<str> {
+    if ctx.source_texts.lookup(path) is .Some(t) {
+        return .Some(t)
+    }
+    let alt = if path.starts_with("/") { path[1..path.len()].clone() } else { "/$path" }
+    ctx.source_texts.lookup(alt)
+}
+
+/// Douze custom simple and block tags (`error`, `warn`, `markdown`, `slot`, `include_markdown`, and shortcodes).
+pub layer DouzeTags(
+    scopes: ScopeSet,
+    meta: Metadata,
+    fallback: Option<Node>,
+    ctx: BuildContext,
+    shared_opts: liquid.TemplateOptions,
+    page_path: str,
+    file_source_path: str,
+    default_is_markdown: bool,
+    fences: FenceTable,
+    sources_map: Map<str, str>,
+): liquid.Tags {
+    fn render_tag(
+        name: str,
+        arg: liquid.TagArg,
+        mut lctx: liquid.TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<liquid.TagCompletion> fails { liquid.Error } {
+        match name {
+            "error" => {
+                let msg = if arg.as_value() is .Some(v) { v.to_liquid_str() } else { "" }
+                let span = lctx.tag_span()
+                let tpath = get_ambient_str(lctx, "__template_path", page_path)
+                let loc = if !tpath.is_empty() { "${tpath}(${span.line},${span.col}): $msg" } else { "(${span.line},${span.col}): $msg" }
+                fail liquid.Error.new(.Render, loc)
+            }
+            "warn" => {
+                let msg = if arg.as_value() is .Some(v) { v.to_liquid_str() } else { "" }
+                let span = lctx.tag_span()
+                let page = if !page_path.is_empty() { page_path.clone() } else { "template" }
+                let tpath = get_ambient_str(lctx, "__template_path", page)
+                let formatted = if tpath == page {
+                    "${page}(${span.line},${span.col}): $msg"
+                } else {
+                    "${page}: ${tpath}(${span.line},${span.col}): $msg"
+                }
+                push_ambient_warning(mut lctx, formatted)
+                .Some(.Normal)
+            }
+            "include_markdown" => {
+                render_include_markdown_tag(
+                    arg,
+                    mut lctx,
+                    mut out,
+                    scopes,
+                    meta,
+                    fallback,
+                    ctx,
+                    shared_opts,
+                    page_path,
+                    file_source_path,
+                    default_is_markdown,
+                    sources_map,
+                )?
+                .Some(.Normal)
+            }
+            _ => {
+                if ctx.shortcode_idx.lookup(name) is .Some(sidx) {
+                    let sc = ctx.shortcodes[sidx]
+                    if !sc.is_block {
+                        render_shortcode(
+                            sc,
+                            arg,
+                            .None,
+                            .None,
+                            mut lctx,
+                            mut out,
+                            scopes,
+                            meta,
+                            fallback,
+                            ctx,
+                            shared_opts,
+                            page_path,
+                            file_source_path,
+                            default_is_markdown,
+                            sources_map,
+                        )?
+                        return .Some(.Normal)
+                    }
+                }
+                .None
+            }
+        }
+    }
+
+    fn begin_block(
+        name: str,
+        arg: liquid.TagArg,
+        _iter: u64,
+        mut lctx: liquid.TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> liquid.BlockStep fails { liquid.Error } {
+        match name {
+            "markdown" => .Capture
+            "slot" => {
+                let valid = match arg.as_args() {
+                    .Some(xs) => xs.len() == 1u64 && xs[0].name.is_empty()
+                    .None => false
+                }
+                if !valid {
+                    let span = lctx.tag_span()
+                    let tpath = get_ambient_str(lctx, "__template_path", page_path)
+                    fail liquid.Error.new(.Render, "${tpath}(${span.line},${span.col}): slot takes a name: {% slot \"name\" %}")
+                }
+                .Capture
+            }
+            _ => {
+                if ctx.shortcode_idx.lookup(name) is .Some(sidx) && ctx.shortcodes[sidx].is_block {
+                    return .Capture
+                }
+                .Unhandled
+            }
+        }
+    }
+
+    fn end_block(
+        name: str,
+        arg: liquid.TagArg,
+        _iter: u64,
+        captured: str,
+        mut lctx: liquid.TemplateContext,
+        mut out: std.text.Builder,
+    ) -> liquid.BlockNext fails { liquid.Error } {
+        let source = fences.restore(captured)
+        let md_page = is_ambient_markdown(lctx, default_is_markdown)
+
+        match name {
+            "markdown" => {
+                let res = render_bouze_markdown_with_sources(source, file_source_path, sources_map, ctx.markdown)
+                if md_page {
+                    out.push_str(raw_region_encode(res.html))
+                } else {
+                    out.push_str(res.html)
+                }
+                .Done
+            }
+            "slot" => {
+                let slot_name = if arg.positional(0u64) is .Some(v) { v.to_liquid_str() } else { "" }
+                let body = if md_page {
+                    render_bouze_markdown_with_sources(source, file_source_path, sources_map, ctx.markdown).html
+                } else {
+                    source
+                }
+                let html = "<div data-slot=\"${liquid.html_encode(slot_name)}\">$body</div>"
+                if md_page {
+                    out.push_str(raw_region_encode(html))
+                } else {
+                    out.push_str(html)
+                }
+                .Done
+            }
+            _ => {
+                if ctx.shortcode_idx.lookup(name) is .Some(sidx) {
+                    let sc = ctx.shortcodes[sidx]
+                    let body = if md_page {
+                        let rendered_md = render_bouze_markdown_with_sources(source, file_source_path, sources_map, ctx.markdown).html
+                        if !sc.is_display_block {
+                            markdown_inline_unwrap(rendered_md)
+                        } else {
+                            move rendered_md
+                        }
+                    } else {
+                        source.clone()
+                    }
+                    render_shortcode(
+                        sc,
+                        arg,
+                        .Some(body),
+                        .Some(source),
+                        mut lctx,
+                        mut out,
+                        scopes,
+                        meta,
+                        fallback,
+                        ctx,
+                        shared_opts,
+                        page_path,
+                        file_source_path,
+                        default_is_markdown,
+                        sources_map,
+                    )?
+                }
+                .Done
+            }
+        }
+    }
+}
+
+priv fn render_include_markdown_tag(
+    arg: liquid.TagArg,
+    mut lctx: liquid.TemplateContext,
+    mut out: std.text.Builder,
+    scopes: ScopeSet,
+    meta: Metadata,
+    fallback: Option<Node>,
+    ctx: BuildContext,
+    shared_opts: liquid.TemplateOptions,
+    page_path: str,
+    file_source_path: str,
+    default_is_markdown: bool,
+    sources_map: Map<str, str>,
+) fails { liquid.Error } {
+    let args = match arg.as_args() {
+        .Some(xs) => xs
+        .None => []
+    }
+    let bad_args = args.is_empty() || !args[0].name.is_empty()
+    if !bad_args {
+        for i in 1..args.len() {
+            if args[i].name.is_empty() {
+                bad_args = true
+                break
+            }
+        }
+    }
+    if bad_args {
+        let span = lctx.tag_span()
+        let tpath = get_ambient_str(lctx, "__template_path", page_path)
+        fail liquid.Error.new(.Render, "${tpath}(${span.line},${span.col}): include_markdown takes a path and named arguments: {% include_markdown \"path.md\", name: value %}")
+    }
+
+    let arg_path = args[0].value.to_liquid_str()
+    let chain = ambient_include_chain(lctx)
+    if chain.len() >= MAX_INCLUDE_MARKDOWN_DEPTH {
+        let joined = std.text.join(chain, " -> ")
+        fail liquid.Error.new(.Render, "include_markdown: more than $MAX_INCLUDE_MARKDOWN_DEPTH nested includes: $joined -> $arg_path")
+    }
+
+    let folder = ctx.site.content_folder.clone()
+    if arg_path.starts_with("./") || arg_path.starts_with("../") {
+        let including = if !chain.is_empty() {
+            chain[chain.len() - 1u64].clone()
+        } else if !file_source_path.is_empty() {
+            file_source_path.clone()
+        } else {
+            page_path.clone()
+        }
+        if !including.is_empty() {
+            folder = vpath_get_dir(including)
+        }
+    }
+
+    let .Some(resolved) = resolve_path_checked(folder, arg_path) else {
+        fail liquid.Error.new(.Render, "include_markdown: '$arg_path' is outside the source folder")
+    }
+
+    let .Some(file_text) = lookup_source_text(ctx, resolved) else {
+        fail liquid.Error.new(.Render, "include_markdown: '$arg_path' not found in '$folder'")
+    }
+
+    let fm = try {
+        split_frontmatter(file_text)?
+    } catch {
+        e => fail liquid.Error.new(.Render, "include_markdown '$arg_path': ${e.msg}")
+    }
+
+    let (prot_body, inc_fences) = fence_protect(fm.body, ctx.markdown.math.enabled)
+    let sub_tmpl = if has_liquid_syntax(prot_body) {
+        liquid.parse_with(prot_body, shared_opts.parser_options)?
+    } else {
+        liquid.Template.plain_text(prot_body)
+    }
+
+    let sub_ctx = liquid.TemplateContext.new()
+    sub_ctx.encoder = .Some(lctx.active_encoder())
+    // Copy caller data (including page-level locals) into sub_ctx
+    for e in lctx.data {
+        sub_ctx.set_value(e.key, e.value.clone())
+    }
+    // Front matter values sit below caller's names: set only when nothing defines them
+    if fm.data is .Obj(fm_entries) {
+        for pe in fm_entries {
+            let defined_in_caller = lctx.get_value(pe.key) is .Some(_)
+                || scopes.resolve(meta, pe.key, fallback) is .Some(_)
+            if !defined_in_caller {
+                sub_ctx.set_value(pe.key, node_to_liquid_borrowed(pe.value))
+            }
+        }
+    }
+    // Named arguments override everything above them
+    for i in 1..args.len() {
+        sub_ctx.set_value(args[i].name, args[i].value.clone())
+    }
+
+    // Carry ambient state with updated template path and include chain
+    for ae in lctx.ambient {
+        sub_ctx.set_ambient(ae.key, ae.value.clone())
+    }
+    sub_ctx.set_ambient("__markdown", .Bool(true))
+    sub_ctx.set_ambient("__template_path", .Str(resolved.clone()))
+    let next_chain: Vec<liquid.Value> = Vec.with_capacity(chain.len() + 1u64)
+    for c in chain {
+        next_chain.push(.Str(c.clone()))
+    }
+    next_chain.push(.Str(resolved.clone()))
+    sub_ctx.set_ambient("__md_includes", .Array(move next_chain))
+
+    let rendered_raw = provide { liquid.DefaultHost } {
+        provide {
+            DouzeResolver(scopes, meta, fallback, ctx),
+            DouzeFilters(scopes, meta, fallback, ctx),
+            DouzeTemplateLoader(ctx),
+            DouzeClock(ctx.build_date.unix_sec),
+            DouzeTags(scopes, meta, fallback, ctx, shared_opts, page_path, resolved, true, inc_fences, sources_map),
+        } {
+            liquid.render_with_host(sub_tmpl, shared_opts, mut sub_ctx)?
+        }
+    }
+
+    // Propagate any warnings emitted inside the included markdown
+    if sub_ctx.get_ambient("__warnings") is .Some(w) {
+        lctx.set_ambient("__warnings", move w)
+    }
+
+    let markdown = inc_fences.restore(rendered_raw)
+    let outer_is_md = is_ambient_markdown(lctx, default_is_markdown)
+    if outer_is_md {
+        let prefix = markdown_container_prefix(lctx.tag_line_prefix())
+        out.push_str(indent_markdown(markdown, prefix))
+    } else {
+        let html = render_bouze_markdown_with_sources(markdown, file_source_path, sources_map, ctx.markdown).html
+        out.push_str(html)
+    }
+}
+
+priv fn render_shortcode(
+    sc: ShortcodeDef,
+    arg: liquid.TagArg,
+    body_opt: Option<str>,
+    source_opt: Option<str>,
+    mut lctx: liquid.TemplateContext,
+    mut out: std.text.Builder,
+    scopes: ScopeSet,
+    meta: Metadata,
+    fallback: Option<Node>,
+    ctx: BuildContext,
+    shared_opts: liquid.TemplateOptions,
+    page_path: str,
+    file_source_path: str,
+    default_is_markdown: bool,
+    sources_map: Map<str, str>,
+) fails { liquid.Error } {
+    let depth = match lctx.get_ambient("__shortcode_depth") {
+        .Some(.Int(d)) if d > 0i64 => d.to_u64()
+        _ => 0u64
+    }
+    if depth >= MAX_SHORTCODE_DEPTH {
+        fail liquid.Error.new(.Render, "shortcode '${sc.name}': maximum nesting depth ($MAX_SHORTCODE_DEPTH) exceeded")
+    }
+
+    let args = match arg.as_args() {
+        .Some(xs) => xs
+        .None => []
+    }
+
+    let sub_ctx = liquid.TemplateContext.new()
+    sub_ctx.encoder = .Some(lctx.active_encoder())
+
+    // 1. Declared params & positional arg names default to nil (never leaking from page scope)
+    for p in sc.param_names {
+        sub_ctx.set_value(p, .Nil)
+    }
+    for an in sc.arg_names {
+        sub_ctx.set_value(an, .Nil)
+    }
+
+    // 2. Collect positional arguments and bind to declared `args` names
+    let positional: Vec<liquid.Value> = []
+    for a in args {
+        if a.name.is_empty() {
+            positional.push(a.value.clone())
+        }
+    }
+    for i in 0..positional.len() {
+        if i < sc.arg_names.len() {
+            sub_ctx.set_value(sc.arg_names[i], positional[i].clone())
+        }
+    }
+
+    // 3. Named arguments override positional ones of the same name
+    for a in args {
+        if !a.name.is_empty() {
+            sub_ctx.set_value(a.name, a.value.clone())
+        }
+    }
+
+    // 4. `args` array + `body` / `source` (raw strings so HTML isn't double-escaped)
+    sub_ctx.set_value("args", .Array(move positional))
+    if body_opt is .Some(b) {
+        sub_ctx.set_value("body", .RawStr(b.clone()))
+    }
+    if source_opt is .Some(s) {
+        sub_ctx.set_value("source", .RawStr(s.clone()))
+    }
+
+    // Carry ambient state, switching `__markdown` off (shortcodes emit HTML) and setting `__template_path`
+    for ae in lctx.ambient {
+        if ae.key != "__markdown" && ae.key != "__template_path" {
+            sub_ctx.set_ambient(ae.key, ae.value.clone())
+        }
+    }
+    sub_ctx.set_ambient("__markdown", .Bool(false))
+    sub_ctx.set_ambient("__template_path", .Str(sc.path.clone()))
+    sub_ctx.set_ambient("__shortcode_depth", .Int((depth + 1u64).to_i64()))
+
+    let empty_fences = FenceTable { entries: [] }
+    let html = provide { liquid.DefaultHost } {
+        provide {
+            DouzeResolver(scopes, meta, fallback, ctx),
+            DouzeFilters(scopes, meta, fallback, ctx),
+            DouzeTemplateLoader(ctx),
+            DouzeClock(ctx.build_date.unix_sec),
+            DouzeTags(scopes, meta, fallback, ctx, shared_opts, page_path, file_source_path, false, empty_fences, sources_map),
+        } {
+            try {
+                liquid.render_with_host(sc.template, shared_opts, mut sub_ctx)?
+            } catch {
+                e => {
+                    let msg = if e.line > 0u64 {
+                        let line = e.line + sc.line_offset
+                        "shortcode '${sc.name}' (${sc.path}($line,${e.col})): ${e.message}"
+                    } else {
+                        "shortcode '${sc.name}' (${sc.path}): ${e.message}"
+                    }
+                    fail liquid.Error.new(.Render, msg)
+                }
+            }
+        }
+    }
+
+    // Propagate any warnings emitted inside the shortcode
+    if sub_ctx.get_ambient("__warnings") is .Some(w) {
+        lctx.set_ambient("__warnings", move w)
+    }
+
+    let outer_is_md = is_ambient_markdown(lctx, default_is_markdown)
+    if outer_is_md && sc.is_display_block {
+        out.push_str(raw_region_encode(html))
+    } else {
+        out.push_str(html)
+    }
+}
+
+test "douze tags: error, warn, markdown, slot, include_markdown, and raw regions" {
+    let ctx = BuildContext {
+        source_dir: ".",
+        output_dir: "_site",
+        site: SiteOptions.default(),
+        markdown: MarkdownOptions.default(),
+        build_date: DateTimeOffset.from_unix(1798329600i64, 0i32),
+        drafts: false,
+        quiet: true,
+        verbose: false,
+        parallelism: 0u64,
+        disk_files: [],
+        includes: Map.new(),
+        parsed_includes: [],
+        parsed_include_idx: Map.new(),
+        shortcodes: [],
+        shortcode_idx: Map.new(),
+        source_texts: Map.new(),
+        collection_indices: [],
+        collection_index_ids: Map.new(),
+        collection_url_titles: Map.new(),
+        related_index: RelatedIndex.empty(),
+        excerpt_cache: Map.new(),
+        redirect_froms: [],
+        redirect_prefixes: [],
+    }
+    ctx.source_texts.insert("/_content/snippets/tip.md", "---\nauthor: FallbackAuthor\nextra: FromFrontMatter\n---\nLine 1 by {{ author }} ({{ extra }})\nLine 2 by {{ role }}")
+    ctx.source_texts.insert("/_content/guide/rel.md", "Relative **bold**!")
+
+    let scopes = ScopeSet.empty()
+    let meta = Metadata.new("/guide/")
+    meta.set("author", .Str("PageAuthor"))
+    let opts = make_douze_options_with_partials(0u64, ctx, .Html)
+    let smap = build_sources_map(scopes)
+
+    // 1. {% error %} fails with path, line, column, and evaluated message
+    let err_res = try {
+        render_liquid_page_opts(
+            "ok\n  {% error 'boom ' | append: author %}",
+            opts, .Html, scopes, meta, .None, ctx, false, [],
+            "/guide/index.md", "/_content/guide/index.md", true, smap,
+        )?
+    }
+    assert err_res is .Err(_)
+    if err_res is .Err(e) {
+        assert e.msg.contains("/guide/index.md(2,3): boom PageAuthor")
+    }
+
+    // 2. {% warn %} collects warning with line and column without failing
+    let warn_res = render_liquid_page_opts(
+        "hello\n{% warn 'watch out' %}world",
+        opts, .Html, scopes, meta, .None, ctx, false, [],
+        "/guide/index.md", "/_content/guide/index.md", false, smap,
+    )?
+    assert warn_res.output == "hello\nworld"
+    assert warn_res.warnings.len() == 1u64
+    assert warn_res.warnings[0] == "/guide/index.md(2,1): watch out"
+
+    // 3. {% markdown %} and {% slot %} inside HTML page
+    let html_md = render_liquid_page_opts(
+        "{% markdown %}Hello **{{ author }}**{% endmarkdown %}{% slot 'top' %}<b>S</b>{% endslot %}",
+        opts, .Html, scopes, meta, .None, ctx, false, [],
+        "/page.html", "/_content/page.html", false, smap,
+    )?
+    assert html_md.output.contains("<p>Hello <strong>PageAuthor</strong></p>")
+    assert html_md.output.contains("<div data-slot=\"top\"><b>S</b></div>")
+
+    // 4. {% markdown %} and {% slot %} inside Markdown page -> raw regions preserved through Markdown pass
+    let md_liq = render_liquid_page_opts(
+        "Intro\n\n{% markdown %}\nPara 1\n\nPara 2\n{% endmarkdown %}\n\n{% slot 'a&b' %}*em*{% endslot %}",
+        opts, .Html, scopes, meta, .None, ctx, true, [],
+        "/page.md", "/_content/page.md", true, smap,
+    )?
+    assert raw_region_has_markers(md_liq.output)
+    let md_final = render_bouze_markdown_with_sources(md_liq.output, "/_content/page.md", smap, ctx.markdown)
+    assert !raw_region_has_markers(md_final.html)
+    assert md_final.html.contains("<p>Para 1</p>")
+    assert md_final.html.contains("<p>Para 2</p>")
+    assert md_final.html.contains("<div data-slot=\"a&amp;b\"><p><em>em</em></p>")
+
+    // 5. {% include_markdown %}: front matter defaults below page scope, named args above, list indentation, and relative ./ path
+    let inc_md = render_liquid_page_opts(
+        "- {% include_markdown 'snippets/tip.md', role: 'Admin' %}\n- {% include_markdown './rel.md' %}",
+        opts, .Html, scopes, meta, .None, ctx, true, [],
+        "/guide/index.md", "/_content/guide/index.md", true, smap,
+    )?
+    assert inc_md.output == "- Line 1 by PageAuthor (FromFrontMatter)\n  Line 2 by Admin\n- Relative **bold**!"
+
+    // 6. {% include_markdown %} in HTML page renders Markdown to HTML
+    let inc_html = render_liquid_page_opts(
+        "{% include_markdown 'guide/rel.md' %}",
+        opts, .Html, scopes, meta, .None, ctx, false, [],
+        "/index.html", "/_content/index.html", false, smap,
+    )?
+    assert inc_html.output.contains("<p>Relative <strong>bold</strong>!</p>")
+
+    // 7. {% include_markdown %} rejects paths escaping root
+    let esc_res = try {
+        render_liquid_page_opts(
+            "{% include_markdown '../../etc/passwd' %}",
+            opts, .Html, scopes, meta, .None, ctx, true, [],
+            "/index.md", "/_content/index.md", true, smap,
+        )?
+    }
+    assert esc_res is .Err(_)
+}
+
+test "douze shortcodes: inline, block, display inline, params shadowing, nesting, and validation" {
+    let sc_entries: Vec<(str, str)> = [
+        (
+            "/_includes/shortcodes/badge.liquid",
+            "---\nargs: [label]\nparams: [tone]\n---\n<span class=\"badge{% if tone %} badge--{{ tone }}{% endif %}\">{{ label }}</span>",
+        ),
+        (
+            "/_includes/shortcodes/callout.liquid",
+            "---\nblock: true\nargs: [kind]\nparams: [title]\n---\n<aside class=\"callout callout--{{ kind | default: 'note' }}\">{% if title %}<strong>{{ title }}</strong>{% endif %}\n\n{{ body }}{% badge 'ok' %}</aside>",
+        ),
+        (
+            "/_includes/shortcodes/em_box.liquid",
+            "---\nblock: true\ndisplay: inline\n---\n<span class=\"em\">{{ body }}</span>",
+        ),
+    ]
+    let (shortcodes, sc_idx) = compile_shortcodes(sc_entries)?
+
+    let ctx = BuildContext {
+        source_dir: ".",
+        output_dir: "_site",
+        site: SiteOptions.default(),
+        markdown: MarkdownOptions.default(),
+        build_date: DateTimeOffset.from_unix(1798329600i64, 0i32),
+        drafts: false,
+        quiet: true,
+        verbose: false,
+        parallelism: 0u64,
+        disk_files: [],
+        includes: Map.new(),
+        parsed_includes: [],
+        parsed_include_idx: Map.new(),
+        shortcodes: move shortcodes,
+        shortcode_idx: move sc_idx,
+        source_texts: Map.new(),
+        collection_indices: [],
+        collection_index_ids: Map.new(),
+        collection_url_titles: Map.new(),
+        related_index: RelatedIndex.empty(),
+        excerpt_cache: Map.new(),
+        redirect_froms: [],
+        redirect_prefixes: [],
+    }
+
+    let scopes = ScopeSet.empty()
+    let meta = Metadata.new("/")
+    // `tone` on page must NOT leak into `badge` because `badge` declares `params: [tone]`
+    meta.set("tone", .Str("page-leak"))
+    meta.set("who", .Str("Ada"))
+
+    let opts = make_douze_options_with_partials(0u64, ctx, .Html)
+    let smap = build_sources_map(scopes)
+
+    let rendered_md = render_liquid_page_opts(
+        "Tag: {% badge 'v1' %} {% badge 'v2', tone: 'info' %}\n\n{% callout 'tip', title: 'Heads up' %}Hello **{{ who }}**!{% endcallout %}\n\nInline {% em_box %}*nice*{% endem_box %}!",
+        opts, .Html, scopes, meta, .None, ctx, true, [],
+        "/index.md", "/_content/index.md", true, smap,
+    )?
+
+    let final_html = render_bouze_markdown_with_sources(rendered_md.output, "/_content/index.md", smap, ctx.markdown)
+    assert !raw_region_has_markers(final_html.html)
+    assert final_html.html.contains("<span class=\"badge\">v1</span>")
+    assert final_html.html.contains("<span class=\"badge badge--info\">v2</span>")
+    assert !final_html.html.contains("page-leak")
+    assert final_html.html.contains("<aside class=\"callout callout--tip\"><strong>Heads up</strong>")
+    assert final_html.html.contains("<p>Hello <strong>Ada</strong>!</p>")
+    assert final_html.html.contains("<span class=\"badge\">ok</span></aside>")
+    assert final_html.html.contains("<span class=\"em\"><em>nice</em></span>")
+
+    // Validation errors: hiding built-in tag, bad name, duplicate name, unknown front matter key
+    assert (try { compile_shortcodes([("/_includes/shortcodes/if.liquid", "x")])? }) is .Err(_)
+    assert (try { compile_shortcodes([("/_includes/shortcodes/error.liquid", "x")])? }) is .Err(_)
+    assert (try { compile_shortcodes([("/_includes/shortcodes/Bad-Name.liquid", "x")])? }) is .Err(_)
+    assert (try { compile_shortcodes([("/_includes/shortcodes/dup.liquid", "a"), ("/_includes/shortcodes/dup.html", "b")])? }) is .Err(_)
+    assert (try { compile_shortcodes([("/_includes/shortcodes/bad_fm.liquid", "---\nnope: 1\n---\nx")])? }) is .Err(_)
+}
+
+test "douze shortcodes and custom tags end-to-end build via run_build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bouze-shortcodes")?
+        defer { let _ = try { dir.close()? } }
+        let root = dir.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "_content/snippets"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "_includes/shortcodes"))?
+
+        std.sys.write_text(
+            std.path.join(root, "_includes/shortcodes/pill.liquid"),
+            "---\nargs: [text]\n---\n<span class=\"pill\">{{ text }}</span>",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "_includes/shortcodes/box.liquid"),
+            "---\nblock: true\nargs: [title]\n---\n<section><h2>{{ title }}</h2>{{ body }}</section>",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "_content/snippets/shared.md"),
+            "Shared **{{ label }}**!",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "_content/index.md"),
+            "---\ntitle: Home\n---\n# {{ title }} {% pill 'new' %}\n\n{% box 'Info' %}\n{% include_markdown 'snippets/shared.md', label: 'note' %}\n{% endbox %}\n",
+        )?
+
+        let out_dir = std.path.join(root, "_site")
+        let bopts = BuildOptions.default()
+        bopts.source_dir = root.clone()
+        bopts.output_dir = out_dir.clone()
+        bopts.quiet = true
+
+        let summary = run_build(bopts)?
+        assert summary.files_written >= 1u64
+
+        let html = std.sys.Fs.read_text(std.path.join(out_dir, "index.html"))?
+        assert html.contains("<span class=\"pill\">new</span>")
+        assert html.contains("<section><h2>Info</h2>")
+        assert html.contains("<p>Shared <strong>note</strong>!</p>")
+    }
+}

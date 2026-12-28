@@ -90,7 +90,50 @@ priv struct EvalState {
     pub enc: EncoderKind,
     pub tz: TimeZone,
     pub now_sec: i64,
+    pub case_insensitive_keys: bool,
     pub budget: Budget,
+    pub cur_tag_span: SourceSpan,
+    pub cur_tag_line_prefix: str,
+}
+
+priv fn scope_frame_empty(write_through: bool) -> ScopeFrame {
+    ScopeFrame.empty(write_through)
+}
+
+priv fn eval_state_empty() -> EvalState {
+    EvalState.empty()
+}
+
+priv fn EvalState.empty() -> EvalState {
+    EvalState {
+        frames: [],
+        forloops: [],
+        tablerowloops: [],
+        signal: .Normal,
+        pending_interrupts: [],
+        counters: Map.new(),
+        cycles: Map.new(),
+        for_offsets: Map.new(),
+        ifchanged_prev: .None,
+        is_render_isolated: false,
+        uses_for_continue: false,
+        trim_bits: 0u8,
+        greedy: true,
+        enc: .None,
+        tz: TimeZone.utc(),
+        now_sec: 0i64,
+        case_insensitive_keys: false,
+        budget: Budget {
+            max_steps: 0u64,
+            steps: 0u64,
+            max_output_size: 0u64,
+            max_collection_size: 0u64,
+            recursion_depth: 0u64,
+            max_recursion: 0u64,
+        },
+        cur_tag_span: SourceSpan { offset: 0u64, length: 0u64, line: 0u64, col: 0u64 },
+        cur_tag_line_prefix: "",
+    }
 }
 
 priv fn EvalState.new(
@@ -120,7 +163,10 @@ priv fn EvalState.new(
         enc: ctx.encoder ?? options.encoder,
         tz: move eff_tz,
         now_sec,
+        case_insensitive_keys: options.case_insensitive_keys,
         budget: budget_from_options(options, ctx),
+        cur_tag_span: SourceSpan { offset: 0u64, length: 0u64, line: 0u64, col: 0u64 },
+        cur_tag_line_prefix: "",
     }
 }
 
@@ -142,13 +188,24 @@ priv fn EvalState.isolated(parent: EvalState, uses_for_continue: bool) -> EvalSt
         enc: parent.enc,
         tz: parent.tz.clone(),
         now_sec: parent.now_sec,
+        case_insensitive_keys: parent.case_insensitive_keys,
         budget: parent.budget,
+        cur_tag_span: SourceSpan { offset: 0u64, length: 0u64, line: 0u64, col: 0u64 },
+        cur_tag_line_prefix: "",
     }
 }
 
 @inline(always)
 priv fn key_matches(a: str, b: str, ci: bool) -> bool {
     if !ci { a == b } else { std.text.eq_ignore_ascii_case(a, b) }
+}
+
+priv fn eval_state_set_own(mut st: EvalState, name: str, move val: Value) {
+    st.set_own(name, move val)
+}
+
+priv fn eval_state_set_assign(mut st: EvalState, name: str, move val: Value) {
+    st.set_assign(name, move val)
 }
 
 priv fn EvalState.set_own(mut st: EvalState, name: str, move val: Value) {
@@ -1129,6 +1186,61 @@ priv fn EvalState.try_resolve_static_local(
     .None
 }
 
+priv fn eval_state_lookup_live_value(st: EvalState, name: str, ctx: TemplateContext, ci: bool) -> Option<Value> {
+    if name == "forloop" && !st.forloops.is_empty() {
+        return .Some(.ForLoop(materialize_forloop_at(st.forloops, st.forloops.len() - 1)))
+    }
+    if name == "tablerowloop" && !st.tablerowloops.is_empty() {
+        let tr = st.tablerowloops[st.tablerowloops.len() - 1]
+        return .Some(.TableRowLoop(TableRowLoopState { length: tr.total, index0: tr.idx, row: tr.row, col: tr.col, cols: tr.cols }))
+    }
+    let mp: Option<str> = .None
+    let i = st.frames.len()
+    while i > 0 {
+        i = i - 1
+        match st.frames[i].borrow_source {
+            .CtxData => {
+                if key_matches(st.frames[i].borrow_var, name, ci) {
+                    let ri = st.frames[i].borrow_root_idx
+                    let ei = st.frames[i].borrow_elem_idx
+                    if ri < ctx.data.len() {
+                        if walk_borrow_elem_and_resolve(ctx.data[ri].value, st.frames[i].borrow_path, 0u64, ei, [], ci, false, mut mp) is .Some(v) {
+                            return .Some(move v)
+                        }
+                    }
+                }
+            }
+            .LocalFrame => {
+                if key_matches(st.frames[i].borrow_var, name, ci) {
+                    let ri = st.frames[i].borrow_root_idx
+                    let eni = st.frames[i].borrow_entry_idx
+                    let ei = st.frames[i].borrow_elem_idx
+                    if ri < i && eni < st.frames[ri].entries.len() {
+                        if walk_borrow_elem_and_resolve(st.frames[ri].entries[eni].value, st.frames[i].borrow_path, 0u64, ei, [], ci, false, mut mp) is .Some(v) {
+                            return .Some(move v)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for e in st.frames[i].entries {
+            if key_matches(e.key, name, ci) {
+                return .Some(e.value.clone())
+            }
+        }
+    }
+    if !st.is_render_isolated {
+        if ctx_lookup_data_idx(ctx, name, ci) is .Some(di) {
+            return .Some(ctx.data[di].value.clone())
+        }
+    }
+    if st.counters.lookup(name) is .Some(cnt) {
+        return .Some(.Int(cnt))
+    }
+    .None
+}
+
 @inline(always)
 priv fn is_trim_ws(b: u8) -> bool {
     // Ruby's String#strip characters: ASCII whitespace + NUL byte (excludes Unicode spaces like NBSP)
@@ -1487,7 +1599,261 @@ priv fn eval_stmt(
             let wrapped = if items.is_empty() || next_iter >= items.len() { 0u64 } else { next_iter }
             st.cycles.insert(move key, wrapped)
         }
+        .CustomTag { name, payload, span } => {
+            budget_step(mut st.budget)?
+            eval_custom_tag(src, name, payload, span, mut st, options, mut ctx, mut out)?
+        }
+        .CustomBlock { name, payload, body, span } => {
+            budget_step(mut st.budget)?
+            eval_custom_block(src, name, payload, body, span, mut st, options, mut ctx, mut out)?
+        }
     }
+}
+
+priv fn extract_line_prefix(src: str, offset: u64) -> str {
+    let raw: [u8] = src
+    let n = raw.len()
+    let end = if offset > n { n } else { offset }
+    let start = end
+    while start > 0u64 && raw[start - 1u64] != '\n' {
+        start = start - 1u64
+    }
+    if start < end { src[start..end].clone() } else { "" }
+}
+
+priv fn eval_custom_payload(
+    payload: CustomTagPayload,
+    mut st: EvalState,
+    options: TemplateOptions,
+    ctx: TemplateContext,
+) -> TagArg needs { Host } fails { Error } {
+    match payload {
+        .Empty => .Empty
+        .Identifier(id) => .Identifier(id.clone())
+        .Expression(expr) => {
+            let v = eval_expr(expr, mut st, options, ctx)?
+            .Value(move v)
+        }
+        .Arguments(args) => {
+            let out: Vec<FilterArgValue> = Vec.with_capacity(args.len())
+            for a in args {
+                let v = eval_expr(a.value, mut st, options, ctx)?
+                out.push(FilterArgValue { name: a.name.clone(), value: move v })
+            }
+            .Arguments(move out)
+        }
+        .Raw(s) => .Raw(s.clone())
+    }
+}
+
+priv fn dispatch_custom_simple_tag(
+    name: str,
+    arg: TagArg,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) -> Option<TagCompletion> needs { Tags } fails { Error } {
+    if !ctx.custom_tags.is_empty() {
+        let f_opt: Option<fn(TagArg, mut TemplateContext, mut std.text.Builder) -> Result<TagCompletion, Error>> = .None
+        for ct in ctx.custom_tags {
+            if ct.name == name {
+                f_opt = .Some(ct.func)
+                break
+            }
+        }
+        if f_opt is .Some(f) {
+            match f(arg, mut ctx, mut out) {
+                .Ok(c) => return .Some(c)
+                .Err(e) => fail e.clone()
+            }
+        }
+    }
+    Tags.render_tag(name, arg, mut ctx, mut out)?
+}
+
+priv fn eval_custom_tag(
+    src: str,
+    name: str,
+    payload: CustomTagPayload,
+    span: SourceSpan,
+    mut st: EvalState,
+    options: TemplateOptions,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    let arg = eval_custom_payload(payload, mut st, options, ctx)?
+    let prev_span = st.cur_tag_span
+    let prev_prefix = std.mem.replace(mut st.cur_tag_line_prefix, extract_line_prefix(src, span.offset))
+    st.cur_tag_span = span
+    ctx.eval = std.mem.replace(mut st, EvalState.empty())
+    ctx.eval_active = true
+    let call_res = try { dispatch_custom_simple_tag(name, arg, mut ctx, mut out)? }
+    ctx.eval_active = false
+    st = std.mem.replace(mut ctx.eval, EvalState.empty())
+    st.cur_tag_span = prev_span
+    st.cur_tag_line_prefix = move prev_prefix
+    let handled = match move call_res {
+        .Ok(opt) => opt
+        .Err(e) => fail e
+    }
+    match handled {
+        .Some(comp) => {
+            match comp {
+                .Normal => {}
+                .Break => { st.signal = .Break }
+                .Continue => { st.signal = .Continue }
+            }
+        }
+        .None => fail render_err(.Render, "unhandled custom tag '$name'")
+    }
+    budget_check_output(st.budget, out.len())?
+}
+
+priv fn find_ctx_custom_block(
+    ctx: TemplateContext,
+    name: str,
+) -> Option<(
+    fn(TagArg, u64, mut TemplateContext, mut std.text.Builder) -> Result<BlockStep, Error>,
+    fn(TagArg, u64, str, mut TemplateContext, mut std.text.Builder) -> Result<BlockNext, Error>,
+)> {
+    for cb in ctx.custom_blocks {
+        if cb.name == name {
+            return .Some((cb.begin, cb.end))
+        }
+    }
+    .None
+}
+
+priv fn eval_custom_block(
+    src: str,
+    name: str,
+    payload: CustomTagPayload,
+    body: [Stmt],
+    span: SourceSpan,
+    mut st: EvalState,
+    options: TemplateOptions,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) needs { Host } fails { Error } {
+    let arg = eval_custom_payload(payload, mut st, options, ctx)?
+    let ctx_fns = find_ctx_custom_block(ctx, name)
+    let tag_prefix = extract_line_prefix(src, span.offset)
+
+    let iter: u64 = 0u64
+    loop {
+        if iter > 0u64 {
+            budget_step(mut st.budget)?
+        }
+
+        let prev_span = st.cur_tag_span
+        let prev_prefix = std.mem.replace(mut st.cur_tag_line_prefix, tag_prefix.clone())
+        st.cur_tag_span = span
+        ctx.eval = std.mem.replace(mut st, EvalState.empty())
+        ctx.eval_active = true
+        let begin_res = try { dispatch_custom_block_begin(name, arg, iter, ctx_fns, mut ctx, mut out)? }
+        ctx.eval_active = false
+        st = std.mem.replace(mut ctx.eval, EvalState.empty())
+        st.cur_tag_span = prev_span
+        st.cur_tag_line_prefix = move prev_prefix
+        let step = match move begin_res {
+            .Ok(s) => s
+            .Err(e) => fail e
+        }
+        budget_check_output(st.budget, out.len())?
+
+        match step {
+            .Unhandled => fail render_err(.Render, "unhandled custom block tag '$name'")
+            .Done => break
+            .Render => {
+                eval_stmts(src, body, mut st, options, mut ctx, mut out, false)?
+                let prev_span2 = st.cur_tag_span
+                let prev_prefix2 = std.mem.replace(mut st.cur_tag_line_prefix, tag_prefix.clone())
+                st.cur_tag_span = span
+                ctx.eval = std.mem.replace(mut st, EvalState.empty())
+                ctx.eval_active = true
+                let end_res = try { dispatch_custom_block_end(name, arg, iter, "", ctx_fns, mut ctx, mut out)? }
+                ctx.eval_active = false
+                st = std.mem.replace(mut ctx.eval, EvalState.empty())
+                st.cur_tag_span = prev_span2
+                st.cur_tag_line_prefix = move prev_prefix2
+                let next = match move end_res {
+                    .Ok(n) => n
+                    .Err(e) => fail e
+                }
+                budget_check_output(st.budget, out.len())?
+                if next is .Done || !(st.signal is .Normal) {
+                    break
+                }
+                iter = iter + 1u64
+            }
+            .Capture => {
+                let cap_buf = std.text.Builder.new()
+                eval_stmts(src, body, mut st, options, mut ctx, mut cap_buf, false)?
+                let captured = cap_buf.finish()
+                let prev_span2 = st.cur_tag_span
+                let prev_prefix2 = std.mem.replace(mut st.cur_tag_line_prefix, tag_prefix.clone())
+                st.cur_tag_span = span
+                ctx.eval = std.mem.replace(mut st, EvalState.empty())
+                ctx.eval_active = true
+                let end_res = try { dispatch_custom_block_end(name, arg, iter, captured, ctx_fns, mut ctx, mut out)? }
+                ctx.eval_active = false
+                st = std.mem.replace(mut ctx.eval, EvalState.empty())
+                st.cur_tag_span = prev_span2
+                st.cur_tag_line_prefix = move prev_prefix2
+                let next = match move end_res {
+                    .Ok(n) => n
+                    .Err(e) => fail e
+                }
+                budget_check_output(st.budget, out.len())?
+                if next is .Done || !(st.signal is .Normal) {
+                    break
+                }
+                iter = iter + 1u64
+            }
+        }
+    }
+}
+
+priv fn dispatch_custom_block_begin(
+    name: str,
+    arg: TagArg,
+    iter: u64,
+    ctx_fns: Option<(
+        fn(TagArg, u64, mut TemplateContext, mut std.text.Builder) -> Result<BlockStep, Error>,
+        fn(TagArg, u64, str, mut TemplateContext, mut std.text.Builder) -> Result<BlockNext, Error>,
+    )>,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) -> BlockStep needs { Tags } fails { Error } {
+    if ctx_fns is .Some((begin_fn, _)) {
+        let f = begin_fn
+        match f(arg, iter, mut ctx, mut out) {
+            .Ok(s) => return s
+            .Err(e) => fail e.clone()
+        }
+    }
+    Tags.begin_block(name, arg, iter, mut ctx, mut out)?
+}
+
+priv fn dispatch_custom_block_end(
+    name: str,
+    arg: TagArg,
+    iter: u64,
+    captured: str,
+    ctx_fns: Option<(
+        fn(TagArg, u64, mut TemplateContext, mut std.text.Builder) -> Result<BlockStep, Error>,
+        fn(TagArg, u64, str, mut TemplateContext, mut std.text.Builder) -> Result<BlockNext, Error>,
+    )>,
+    mut ctx: TemplateContext,
+    mut out: std.text.Builder,
+) -> BlockNext needs { Tags } fails { Error } {
+    if ctx_fns is .Some((_, end_fn)) {
+        let f = end_fn
+        match f(arg, iter, captured, mut ctx, mut out) {
+            .Ok(n) => return n
+            .Err(e) => fail e.clone()
+        }
+    }
+    Tags.end_block(name, arg, iter, captured, mut ctx, mut out)?
 }
 
 priv fn compute_loop_bounds(raw_len: u64, start_i64: i64, limit_opt: Option<i64>) -> (u64, u64, u64) {
@@ -2569,6 +2935,14 @@ priv fn eval_expr(expr: Expr, mut st: EvalState, options: TemplateOptions, ctx: 
         .LitStr(s) => .Str(s.clone())
         .LitEmpty => .Empty
         .LitBlank => .Blank
+        .LitArray(items) => {
+            budget_check_collection(st.budget, items.len())?
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_expr(it, mut st, options, ctx)?)
+            }
+            .Array(move out)
+        }
         .Var { root, static_props, steps, all_static_props } => {
             let ci = options.case_insensitive_keys
             if !root.is_empty() && all_static_props {

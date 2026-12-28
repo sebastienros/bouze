@@ -194,6 +194,7 @@ priv enum Expr {
     LitStr(str),
     LitEmpty,
     LitBlank,
+    LitArray(Vec<Expr>),
     /// Variable path:
     /// - Static dotted chains (`a.b.c`): `all_static_props == true`, property names stored in `static_props` (`steps` empty).
     /// - Dynamic chains (`[x]`, `a[b].c`): `all_static_props == false`, steps stored in `steps`.
@@ -231,6 +232,14 @@ priv const ADJ_LEFT_FORCE: u8 = 4u8
 priv const ADJ_RIGHT_TAG: u8 = 8u8
 priv const ADJ_RIGHT_OUT: u8 = 16u8
 priv const ADJ_RIGHT_FORCE: u8 = 32u8
+
+priv enum CustomTagPayload {
+    Empty,
+    Identifier(str),
+    Expression(Expr),
+    Arguments(Vec<FilterArg>),
+    Raw(str),
+}
 
 priv enum Stmt {
     /// Zero-copy slice `[start..end)` into `Template.source` (with adjacency flags for render-time trimming).
@@ -302,6 +311,17 @@ priv enum Stmt {
         items: Vec<Expr>,
         /// Precomputed static key for unnamed cycles (shared if literal-only, unique site id otherwise).
         unnamed_key: str,
+    },
+    CustomTag {
+        name: str,
+        payload: CustomTagPayload,
+        span: SourceSpan,
+    },
+    CustomBlock {
+        name: str,
+        payload: CustomTagPayload,
+        body: Vec<Stmt>,
+        span: SourceSpan,
     },
 }
 

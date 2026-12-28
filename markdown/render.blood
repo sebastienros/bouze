@@ -29,10 +29,150 @@ pub fn build_sources_map(scopes: ScopeSet) -> Map<str, str> {
     m
 }
 
+/// Raw region markers matching Douze's `RawRegionExtension` (U+001E record separator, U+001D group separator).
+pub const RAW_REGION_MARKER: u8 = 0x1Eu8
+pub const RAW_REGION_NEWLINE: u8 = 0x1Du8
+
+/// Encode rendered HTML into a single-line raw region so the Markdown pass keeps it untouched
+/// (even when it contains blank lines or sits inside a list item or blockquote).
+pub fn raw_region_encode(html: str) -> str {
+    let raw: [u8] = html
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end = end - 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(end + 2u64)
+    buf.push_byte(RAW_REGION_MARKER)
+    for i in 0..end {
+        let b = raw[i]
+        if b == RAW_REGION_MARKER || b == '\r' {
+            continue
+        }
+        if b == '\n' || b == RAW_REGION_NEWLINE {
+            buf.push_byte(RAW_REGION_NEWLINE)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte(RAW_REGION_MARKER)
+    buf.to_str() ?? ""
+}
+
+/// Remove residual raw-region markers (e.g. a region placed inline inside a paragraph) and restore newlines.
+pub fn raw_region_strip_markers(html: str) -> str {
+    if !raw_region_has_markers(html) {
+        return html.clone()
+    }
+    let raw: [u8] = html
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == RAW_REGION_MARKER {
+            continue
+        }
+        if b == RAW_REGION_NEWLINE {
+            buf.push_byte('\n')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? html.clone()
+}
+
+/// Check whether `s` contains any raw-region marker byte (`0x1E` or `0x1D`).
+pub fn raw_region_has_markers(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == RAW_REGION_MARKER || b == RAW_REGION_NEWLINE {
+            return true
+        }
+    }
+    false
+}
+
+/// If `line` consists of an optional Markdown container prefix (indentation, `>`, list marker)
+/// followed by a single `\x1E...\x1E` raw region, returns `.Some((prefix, decoded_html))`.
+priv fn try_extract_raw_region_line(line: str) -> Option<(str, str)> {
+    let raw: [u8] = line
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end = end - 1u64
+    }
+    if end < 2u64 || raw[end - 1u64] != RAW_REGION_MARKER {
+        return .None
+    }
+    let pos: u64 = 0u64
+    while pos < end {
+        let b = raw[pos]
+        if b == ' ' || b == '\t' || b == '>' {
+            pos = pos + 1u64
+            continue
+        }
+        if b == RAW_REGION_MARKER {
+            break
+        }
+        // Check unordered list marker (`- `, `* `, `+ `)
+        if (b == '-' || b == '*' || b == '+') && pos + 1u64 < end && (raw[pos + 1u64] == ' ' || raw[pos + 1u64] == '\t') {
+            pos = pos + 2u64
+            continue
+        }
+        // Check ordered list marker (`1. `, `1) `)
+        let d = pos
+        while d < end && d - pos < 9u64 && raw[d] >= '0' && raw[d] <= '9' {
+            d = d + 1u64
+        }
+        if d > pos && d + 1u64 < end && (raw[d] == '.' || raw[d] == ')') && (raw[d + 1u64] == ' ' || raw[d + 1u64] == '\t') {
+            pos = d + 2u64
+            continue
+        }
+        return .None
+    }
+    if pos + 2u64 > end || raw[pos] != RAW_REGION_MARKER {
+        return .None
+    }
+    let inner_start = pos + 1u64
+    let inner_end = end - 1u64
+    let buf = std.bytes.Bytes.with_capacity(inner_end - inner_start)
+    for k in inner_start..inner_end {
+        let c = raw[k]
+        if c == RAW_REGION_MARKER {
+            return .None
+        }
+        if c == RAW_REGION_NEWLINE {
+            buf.push_byte('\n')
+        } else {
+            buf.push_byte(c)
+        }
+    }
+    let prefix = if pos > 0u64 { line[0..pos].clone() } else { "" }
+    .Some((move prefix, buf.to_str() ?? ""))
+}
+
+/// Strip outer `<p>...</p>` when `html` is a single paragraph (matching Douze's `TagRendering.Inline`).
+pub fn markdown_inline_unwrap(html: str) -> str {
+    let raw: [u8] = html
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '\n' {
+        end = end - 1u64
+    }
+    let trimmed = html[0..end]
+    if trimmed.len() >= 7u64 && trimmed.starts_with("<p>") && trimmed.ends_with("</p>") {
+        let inner = trimmed[3u64..trimmed.len() - 4u64]
+        if !inner.contains("<p>") {
+            return inner.clone()
+        }
+    }
+    html.clone()
+}
+
 /// Fast single-pass scan checking whether Markdown text contains any Douze extension marker
-/// (fences, custom containers, alerts, footnotes, or math). Plain prose skips line-by-line preprocessing.
+/// (fences, custom containers, alerts, footnotes, raw regions, or math). Plain prose skips line-by-line preprocessing.
 priv fn needs_md_preprocess(src: str, math_enabled: bool) -> bool {
     if src.contains("```") || src.contains("~~~") || src.contains(":::") || src.contains("[!") || src.contains("[^") {
+        return true
+    }
+    if raw_region_has_markers(src) {
         return true
     }
     if math_enabled && src.contains("$") {
@@ -87,7 +227,7 @@ pub fn render_bouze_markdown_with_sources(
             mut placeholders,
         )
         let html = render_markdown_basic(preprocessed)
-        normalize_md_html(restore_md_placeholders(html, placeholders))
+        raw_region_strip_markers(normalize_md_html(restore_md_placeholders(html, placeholders)))
     }
 
     // Rewrite relative links (`href`, `src`, `poster`) in rendered HTML using O(1) `sources_map`
@@ -180,6 +320,20 @@ priv fn preprocess_md_blocks(
     while i < lines.len() {
         let line = lines[i]
         let trimmed = line.trim()
+
+        // --- 0. Raw regions (`\x1E...\x1E`) produced by block shortcodes / `{% markdown %}` / `{% slot %}` ---
+        if try_extract_raw_region_line(line) is .Some((prefix, decoded_html)) {
+            let idx = placeholders.len()
+            placeholders.push(move decoded_html)
+            if prefix.is_empty() {
+                out.push_str("\n<!--DZMD_BLK_${idx}-->\n")
+            } else {
+                out.push_str(prefix)
+                out.push_str("<!--DZMD_BLK_${idx}-->\n")
+            }
+            i = i + 1
+            continue
+        }
 
         // --- A. Fenced code blocks (``` or ~~~), including indented fences inside list items ---
         let (fch, flen, findent, info_raw) = detect_code_fence_indented(line)

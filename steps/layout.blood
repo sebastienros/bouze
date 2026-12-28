@@ -15,7 +15,7 @@ pub fn run_layout_step(
     move files: Vec<VirtualFile>,
     scopes: ScopeSet,
     ctx: BuildContext,
-) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
+) -> StepResult needs { std.tasks.Tasks, std.sys.Stdio } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
 
@@ -49,27 +49,31 @@ pub fn run_layout_step(
     }
 
     let shared_opts = make_douze_options_with_partials(0u64, ctx, .Html)
+    let sources_map = build_sources_map(scopes)
+    let warnings: Vec<str> = []
 
     let workers = effective_workers(ctx.parallelism, files.len(), 16u64)
     if workers <= 1u64 {
         for i in 0..files.len() {
             if file_chain[i] is .Some(cidx) {
-                render_file_with_chain(mut files[i], chains[cidx], shared_opts, scopes, ctx)?
+                render_file_with_chain(mut files[i], chains[cidx], shared_opts, sources_map, scopes, ctx, mut warnings)?
             }
         }
     } else {
         let cl = par_chunk_len(ctx.parallelism, workers, files.len())
         let failed = std.sync.Atomic.new(false)
         let first_err: std.sync.Mutex<Option<(u64, str)>> = std.sync.Mutex.new(.None)
+        let shared_warns: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
         std.tasks.par_for_chunks_mut(mut files, cl, |chunk_idx, mut chunk| {
             let base = chunk_idx * cl
+            let local_warns: Vec<str> = []
             for j in 0..chunk.len() {
                 if failed.load(.Relaxed) {
                     return
                 }
                 let global_i = base + j
                 if file_chain[global_i] is .Some(cidx) {
-                    let r = try { render_file_with_chain(mut chunk[j], chains[cidx], shared_opts, scopes, ctx)? }
+                    let r = try { render_file_with_chain(mut chunk[j], chains[cidx], shared_opts, sources_map, scopes, ctx, mut local_warns)? }
                     if r is .Err(e) {
                         failed.store(true, .Relaxed)
                         first_err.with(|mut slot| {
@@ -86,9 +90,22 @@ pub fn run_layout_step(
                     }
                 }
             }
+            if !local_warns.is_empty() {
+                shared_warns.with(|mut sw| {
+                    for w in local_warns {
+                        sw.push(w.clone())
+                    }
+                })
+            }
         })
+        warnings = shared_warns.into_inner()
         if first_err.into_inner() is .Some((_, msg)) {
             fail err(msg)
+        }
+    }
+    if !ctx.quiet {
+        for w in warnings {
+            std.sys.Stdio.eprintln("warn: $w")
         }
     }
 
@@ -99,8 +116,10 @@ priv fn render_file_with_chain(
     mut f: VirtualFile,
     chain: Vec<ParsedLayoutLayer>,
     shared_opts: liquid.TemplateOptions,
+    sources_map: Map<str, str>,
     scopes: ScopeSet,
     ctx: BuildContext,
+    mut warnings: Vec<str>,
 ) fails { BouzeError } {
     let cur_content = std.mem.take(mut f.text)
     for layer in chain {
@@ -110,9 +129,23 @@ priv fn render_file_with_chain(
         }
         let locals: Vec<(str, LiquidVal)> = [("content", LiquidVal { node: .Str(move cur_content), raw: true })]
         let rendered = try {
-            render_parsed_liquid_opts(layer.template, shared_opts, scopes, f.metadata, .Some(layer.fallback.clone()), ctx, move locals)?
+            render_parsed_liquid_page_opts(
+                layer.template,
+                shared_opts,
+                scopes,
+                f.metadata,
+                .Some(layer.fallback.clone()),
+                ctx,
+                move locals,
+                f.path,
+                f.source_path,
+                sources_map,
+            )?
         } catch {
             e => fail err("layout '${layer.name}' for '${f.path}': ${e.msg}")
+        }
+        for w in rendered.warnings {
+            warnings.push(w.clone())
         }
         cur_content = move rendered.output
     }
@@ -139,7 +172,7 @@ priv fn resolve_layout_chain(initial: str, file_path: str, ctx: BuildContext) ->
         cur_fallback = layered.clone()
         let has_liq = has_liquid_syntax(fm.body)
         let template = if has_liq {
-            parse_douze_liquid(fm.body)?
+            parse_douze_liquid_with_ctx(fm.body, ctx)?
         } else {
             liquid.Template.plain_text("")
         }

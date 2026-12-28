@@ -560,7 +560,7 @@ priv fn stmt_uses_for_continue(s: Stmt) -> bool {
             }
             false
         }
-        .Capture { body, .. } | .TableRow { body, .. } | .IfChanged { body } => {
+        .Capture { body, .. } | .TableRow { body, .. } | .IfChanged { body } | .CustomBlock { body, .. } => {
             stmts_use_for_continue(body)
         }
         // An include shares the parent's for_offsets cursor, so conservatively enable tracking if any include exists
@@ -653,6 +653,25 @@ priv fn parse_block(
                     locations.push(span)
                 }
                 let rest = if rest_s < rest_e { src[rest_s..rest_e] } else { "" }
+                if !opts.custom_tags.is_empty() {
+                    if lookup_custom_tag(opts, tag) is .Some(cdef) {
+                        let payload = parse_custom_tag_payload(cdef.kind, tag, rest.clone(), span.line, span.col, opts, depth + 1)?
+                        if cdef.is_block {
+                            let end_tag = "end$tag"
+                            let (body_stmts, stop) = parse_block(
+                                src, tokens, mut pos, [end_tag.clone()], opts, depth + 1, mut cycle_counter, mut locations,
+                            )?
+                            if stop != end_tag {
+                                fail parse_err("unclosed {% $tag %}", span.line, span.col)
+                            }
+                            pos = pos + 1
+                            stmts.push(.CustomBlock { name: tag, payload: move payload, body: move body_stmts, span })
+                        } else {
+                            stmts.push(.CustomTag { name: tag, payload: move payload, span })
+                        }
+                        continue
+                    }
+                }
                 match tag {
                     "assign" => {
                         let st = parse_assign_stmt(rest, span.line, span.col, opts, depth + 1)?
@@ -1768,4 +1787,188 @@ priv fn parse_cycle_stmt(
         }
     }
     .Cycle { group: move group, items: move items, unnamed_key }
+}
+
+priv fn lookup_custom_tag(opts: ParserOptions, name: str) -> Option<CustomTagDef> {
+    for d in opts.custom_tags {
+        if d.name == name {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_custom_tag_payload(
+    kind: CustomTagKind,
+    tag: str,
+    rest: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> CustomTagPayload fails { Error } {
+    match kind {
+        .Empty => {
+            if !rest.is_empty() {
+                fail parse_err("tag '$tag' does not accept arguments", line, col)
+            }
+            .Empty
+        }
+        .Identifier => {
+            let ident = parse_var_name_only(rest, tag, line, col, opts)?
+            .Identifier(move ident)
+        }
+        .Expression => {
+            let expr = parse_custom_expr(rest, tag, line, col, opts, depth)?
+            .Expression(move expr)
+        }
+        .Arguments => {
+            let args = parse_custom_args(rest, tag, line, col, opts, depth)?
+            .Arguments(move args)
+        }
+        .Raw => .Raw(rest.clone())
+    }
+}
+
+priv fn parse_custom_expr(
+    s: str,
+    tag: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    if s.is_empty() {
+        fail parse_err("tag '$tag' expects an expression", line, col)
+    }
+    let toks = lex_expr(s, line, col, opts)?
+    let p: u64 = 0
+    let expr = parse_custom_logical(toks, mut p, line, col, opts, depth)?
+    if !(toks[p].tok is .Eof) {
+        fail parse_err("unexpected trailing token in tag '$tag': '$s'", line, col)
+    }
+    expr
+}
+
+priv fn parse_custom_logical(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    check_depth(depth, opts, line, col)?
+    let left = parse_custom_cmp(toks, mut p, line, col, opts, depth)?
+    if toks[p].tok is .Ident(kw) {
+        if kw == "and" || kw == "or" {
+            let op: BinOp = if kw == "and" { .And } else { .Or }
+            p = p + 1
+            let right = parse_custom_logical(toks, mut p, line, col, opts, depth + 1)?
+            return .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+        }
+    }
+    left
+}
+
+priv fn parse_custom_cmp(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    let left = parse_filtered_expr(toks, mut p, line, col, opts, depth)?
+    let op_opt: Option<BinOp> = match toks[p].tok {
+        .EqEq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        .Ident(kw) if kw == "contains" => .Some(.Contains)
+        .Ident(kw) if kw == "startswith" => .Some(.StartsWith)
+        .Ident(kw) if kw == "endswith" => .Some(.EndsWith)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        p = p + 1
+        let right = parse_filtered_expr(toks, mut p, line, col, opts, depth)?
+        return .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_custom_arg_value(
+    toks: Vec<LexedTok>,
+    mut p: u64,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Expr fails { Error } {
+    check_depth(depth, opts, line, col)?
+    if toks[p].tok is .LBracket {
+        p = p + 1
+        let items: Vec<Expr> = []
+        if !(toks[p].tok is .RBracket) {
+            loop {
+                let item = parse_custom_arg_value(toks, mut p, line, col, opts, depth + 1)?
+                items.push(move item)
+                if toks[p].tok is .Comma {
+                    p = p + 1
+                    if toks[p].tok is .RBracket {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+        if !(toks[p].tok is .RBracket) {
+            fail parse_err("expected ']' in array literal", line, col)
+        }
+        p = p + 1
+        return .LitArray(move items)
+    }
+    parse_primary(toks, mut p, line, col, opts, depth, false)?
+}
+
+priv fn parse_custom_args(
+    rest: str,
+    tag: str,
+    line: u64,
+    col: u64,
+    opts: ParserOptions,
+    depth: u64,
+) -> Vec<FilterArg> fails { Error } {
+    let args: Vec<FilterArg> = []
+    if rest.is_empty() {
+        return move args
+    }
+    let toks = lex_expr(rest, line, col, opts)?
+    let p: u64 = 0
+    while !(toks[p].tok is .Eof) {
+        let arg_name = ""
+        if toks[p].tok is .Ident(aname) && p + 1 < toks.len() && toks[p + 1].tok is .Colon {
+            arg_name = aname.clone()
+            p = p + 2
+        }
+        let val = parse_custom_arg_value(toks, mut p, line, col, opts, depth + 1)?
+        args.push(FilterArg { name: move arg_name, value: move val })
+        if toks[p].tok is .Comma {
+            p = p + 1
+            if toks[p].tok is .Eof {
+                break
+            }
+        } else if toks[p].tok is .Eof {
+            break
+        } else if toks[p].tok is .Ident(_) && p + 1 < toks.len() && toks[p + 1].tok is .Colon {
+            // Allow space-separated named arguments (e.g. `{% link 'Home' url: '/home' %}`)
+        } else {
+            fail parse_err("expected ',' between arguments in tag '$tag'", line, col)
+        }
+    }
+    move args
 }

@@ -95,6 +95,20 @@ pub struct ParsedInclude {
     pub template: liquid.Template,
 }
 
+/// Pre-parsed file-based shortcode definition discovered from `site.shortcodes` (matching Douze's `ShortcodeDefinition`).
+pub struct ShortcodeDef {
+    pub name: str,
+    pub path: str,
+    pub is_block: bool,
+    pub is_display_block: bool,
+    pub arg_names: Vec<str>,
+    pub param_names: Vec<str>,
+    pub body: str,
+    pub has_liquid: bool,
+    pub template: liquid.Template,
+    pub line_offset: u64,
+}
+
 /// Build-wide context shared across all steps.
 pub struct BuildContext {
     pub source_dir: str,
@@ -113,7 +127,10 @@ pub struct BuildContext {
     /// Pre-parsed include bodies stored in a Vec indexed by `parsed_include_idx` so callers borrow ASTs without cloning.
     pub parsed_includes: Vec<ParsedInclude>,
     pub parsed_include_idx: Map<str, u64>,
-    /// Source file texts cached for `excerpt` / `page_content` / `reading_time` / `feed` filters.
+    /// Pre-parsed file-based shortcodes (`_includes/shortcodes/`), indexed by tag name for O(1) lookup.
+    pub shortcodes: Vec<ShortcodeDef>,
+    pub shortcode_idx: Map<str, u64>,
+    /// Source file texts cached for `excerpt` / `page_content` / `reading_time` / `feed` filters and `include_markdown`.
     pub source_texts: Map<str, str>,
     /// O(1) URL -> index lookup tables per collection signature (indexed Vec so lookups borrow without cloning).
     pub collection_indices: Vec<Map<str, u64>>,

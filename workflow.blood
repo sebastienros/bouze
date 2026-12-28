@@ -82,13 +82,22 @@ pub fn SiteOptions.default() -> SiteOptions {
         content_folder: "/_content/",
         data_folder: "/_data/",
         includes_folder: "/_includes/",
-        shortcodes_folder: "/_shortcodes/",
+        shortcodes_folder: "",
         output_folder: "_site",
         url: "",
         theme: "",
         sitemap: true,
         liquid_tag: false,
         parallelism: 0,
+    }
+}
+
+/// Effective shortcodes folder: explicit `site.shortcodes`, or `<includes>/shortcodes/` by default (matching Douze).
+pub fn SiteOptions.effective_shortcodes_folder(s: SiteOptions) -> str {
+    if !s.shortcodes_folder.is_empty() {
+        s.shortcodes_folder.clone()
+    } else {
+        "${s.includes_folder}shortcodes/"
     }
 }
 

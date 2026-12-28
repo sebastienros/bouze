@@ -32,9 +32,33 @@ pub fn TrimmingFlags.contains(a: TrimmingFlags, b: TrimmingFlags) -> bool {
     (a.bits & b.bits) == b.bits
 }
 
-/// Parser options matching Fluid's `FluidParserOptions`.
-/// Whitespace trimming (`trimming`, `greedy`) is configured at render time on `TemplateOptions`.
+/// Syntax grammar for a Fluid-style custom simple or block tag.
 @derive(Copy, Eq, Show)
+pub enum CustomTagKind {
+    /// `{% tag %}` — accepts no arguments.
+    Empty,
+    /// `{% tag ident %}` — accepts a single Liquid identifier.
+    Identifier,
+    /// `{% tag expr %}` — accepts a single Liquid expression (supports filters and operators).
+    Expression,
+    /// `{% tag a, key: val %}` — accepts zero or more positional and/or named Liquid arguments.
+    Arguments,
+    /// `{% tag <raw text> %}` — passes the raw trimmed argument text verbatim to the handler.
+    Raw,
+}
+
+/// Immutable registration entry for a custom simple or block tag on `ParserOptions`.
+@derive(Eq, Show)
+pub struct CustomTagDef {
+    pub name: str,
+    pub kind: CustomTagKind,
+    pub is_block: bool,
+}
+
+/// Parser options matching Fluid's `FluidParserOptions`.
+/// Immutable once configured and `std.Shareable` across threads; pass to `parse_with` and `TemplateOptions.with_parser_options`.
+/// Whitespace trimming (`trimming`, `greedy`) is configured at render time on `TemplateOptions`.
+@derive(Eq, Show)
 pub struct ParserOptions {
     /// Allow the `{% liquid ... %}` multi-line tag (default `true`; `false` in `fluid_default()`).
     pub allow_liquid_tag: bool = true,
@@ -48,6 +72,8 @@ pub struct ParserOptions {
     pub max_recursion_depth: u64 = 200u64,
     /// Record source byte offsets and lengths on AST statements (`Template.locations()`).
     pub track_statement_locations: bool = false,
+    /// Registered custom simple and block tag definitions (immutable, `std.Shareable`).
+    pub custom_tags: Vec<CustomTagDef> = [],
 }
 
 /// Standard Liquid parser options (`allow_liquid_tag: true`).
@@ -59,6 +85,7 @@ pub fn ParserOptions.default() -> ParserOptions {
         allow_string_escape_sequences: false,
         max_recursion_depth: 200u64,
         track_statement_locations: false,
+        custom_tags: [],
     }
 }
 
@@ -71,42 +98,223 @@ pub fn ParserOptions.fluid_default() -> ParserOptions {
         allow_string_escape_sequences: false,
         max_recursion_depth: 200u64,
         track_statement_locations: false,
+        custom_tags: [],
     }
 }
 
-pub fn ParserOptions.with_liquid_tag(o: ParserOptions, allow: bool) -> ParserOptions {
+pub fn ParserOptions.with_liquid_tag(move o: ParserOptions, allow: bool) -> ParserOptions {
     ParserOptions { allow_liquid_tag: allow, ..o }
 }
 
-pub fn ParserOptions.with_parentheses(o: ParserOptions, allow: bool) -> ParserOptions {
+pub fn ParserOptions.with_parentheses(move o: ParserOptions, allow: bool) -> ParserOptions {
     ParserOptions { allow_parentheses: allow, ..o }
 }
 
-pub fn ParserOptions.with_trailing_question_mark(o: ParserOptions, allow: bool) -> ParserOptions {
+pub fn ParserOptions.with_trailing_question_mark(move o: ParserOptions, allow: bool) -> ParserOptions {
     ParserOptions { allow_trailing_question_mark: allow, ..o }
 }
 
-pub fn ParserOptions.with_string_escape_sequences(o: ParserOptions, allow: bool) -> ParserOptions {
+pub fn ParserOptions.with_string_escape_sequences(move o: ParserOptions, allow: bool) -> ParserOptions {
     ParserOptions { allow_string_escape_sequences: allow, ..o }
 }
 
-pub fn ParserOptions.with_max_recursion_depth(o: ParserOptions, depth: u64) -> ParserOptions {
+pub fn ParserOptions.with_max_recursion_depth(move o: ParserOptions, depth: u64) -> ParserOptions {
     ParserOptions { max_recursion_depth: depth, ..o }
 }
 
-pub fn ParserOptions.with_statement_locations(o: ParserOptions, track: bool) -> ParserOptions {
+pub fn ParserOptions.with_statement_locations(move o: ParserOptions, track: bool) -> ParserOptions {
     ParserOptions { track_statement_locations: track, ..o }
 }
 
-/// Function-pointer custom filter entry registered on `TemplateOptions`.
+/// Register (or replace) a custom simple or block tag definition on `ParserOptions`.
+pub fn ParserOptions.with_custom_tag(
+    move o: ParserOptions,
+    name: str,
+    kind: CustomTagKind,
+    is_block: bool,
+) -> ParserOptions {
+    let tags = move o.custom_tags
+    let replaced = false
+    for i in 0..tags.len() {
+        if tags[i].name == name {
+            tags[i] = CustomTagDef { name: name.clone(), kind, is_block }
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        tags.push(CustomTagDef { name: name.clone(), kind, is_block })
+    }
+    ParserOptions { custom_tags: move tags, ..o }
+}
+
+/// Register a Fluid-style empty simple tag: `{% name %}`.
+pub fn ParserOptions.with_empty_tag(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Empty, false)
+}
+
+/// Register a Fluid-style identifier simple tag: `{% name ident %}`.
+pub fn ParserOptions.with_identifier_tag(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Identifier, false)
+}
+
+/// Register a Fluid-style expression simple tag: `{% name expr %}`.
+pub fn ParserOptions.with_expression_tag(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Expression, false)
+}
+
+/// Register a Fluid-style arguments simple tag: `{% name arg1, key: val %}`.
+pub fn ParserOptions.with_arguments_tag(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Arguments, false)
+}
+
+/// Register a raw-argument simple tag: `{% name <raw text> %}`.
+pub fn ParserOptions.with_raw_tag(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Raw, false)
+}
+
+/// Register a Fluid-style empty block tag: `{% name %}...{% endname %}`.
+pub fn ParserOptions.with_empty_block(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Empty, true)
+}
+
+/// Register a Fluid-style identifier block tag: `{% name ident %}...{% endname %}`.
+pub fn ParserOptions.with_identifier_block(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Identifier, true)
+}
+
+/// Register a Fluid-style expression block tag: `{% name expr %}...{% endname %}`.
+pub fn ParserOptions.with_expression_block(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Expression, true)
+}
+
+/// Register a Fluid-style arguments block tag: `{% name arg1, key: val %}...{% endname %}`.
+pub fn ParserOptions.with_arguments_block(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Arguments, true)
+}
+
+/// Register a raw-argument block tag: `{% name <raw text> %}...{% endname %}`.
+pub fn ParserOptions.with_raw_block(move o: ParserOptions, name: str) -> ParserOptions {
+    o.with_custom_tag(name, .Raw, true)
+}
+
+/// Function-pointer custom filter entry registered on `TemplateContext`.
 pub struct CustomFilterEntry {
     pub name: str,
     pub func: fn(Value, [FilterArgValue]) -> Result<Value, Error>,
 }
 
+/// Evaluated argument payload passed to custom simple and block tag handlers.
+pub enum TagArg {
+    Empty,
+    Identifier(str),
+    Value(Value),
+    Arguments(Vec<FilterArgValue>),
+    Raw(str),
+}
+
+pub fn TagArg.as_identifier(a: TagArg) -> Option<str> {
+    match a {
+        .Identifier(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn TagArg.as_value(a: TagArg) -> Option<Value> {
+    match a {
+        .Value(v) => .Some(v.clone())
+        _ => .None
+    }
+}
+
+pub fn TagArg.as_raw(a: TagArg) -> Option<str> {
+    match a {
+        .Raw(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn TagArg.as_args(a: TagArg) -> Option<[FilterArgValue]> from { a } {
+    match a {
+        .Arguments(xs) => .Some(xs)
+        _ => .None
+    }
+}
+
+/// Return the Nth positional (unnamed) argument from a `TagArg.Arguments` payload.
+pub fn TagArg.positional(a: TagArg, index: u64) -> Option<Value> {
+    if a is .Arguments(xs) {
+        let seen: u64 = 0
+        for item in xs {
+            if item.name.is_empty() {
+                if seen == index {
+                    return .Some(item.value.clone())
+                }
+                seen = seen + 1
+            }
+        }
+    }
+    .None
+}
+
+/// Return the first named argument matching `key` from a `TagArg.Arguments` payload.
+pub fn TagArg.named(a: TagArg, key: str) -> Option<Value> {
+    if a is .Arguments(xs) {
+        for item in xs {
+            if item.name == key {
+                return .Some(item.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Completion signal matching Fluid's `Completion` enum for custom tags and control flow.
+@derive(Copy, Eq, Show)
+pub enum TagCompletion {
+    Normal,
+    Break,
+    Continue,
+}
+
+/// Action returned by `Tags.begin_block` to direct how the engine renders a custom block's body.
+@derive(Copy, Eq, Show)
+pub enum BlockStep {
+    /// Block tag name was not handled by this layer.
+    Unhandled,
+    /// Do not render the body (skip on `iter == 0`, or terminate a repeating block).
+    Done,
+    /// Render the block body directly into `out`, then invoke `end_block` with `captured = ""`.
+    Render,
+    /// Render the block body into a temporary buffer, then invoke `end_block` with the captured `str`.
+    Capture,
+}
+
+/// Continuation returned by `Tags.end_block` after a block body has finished rendering.
+@derive(Copy, Eq, Show)
+pub enum BlockNext {
+    /// Finish this custom block.
+    Done,
+    /// Run another iteration (`begin_block` will be called with `iter + 1`).
+    Repeat,
+}
+
+/// Function-pointer custom simple tag entry registered on `TemplateContext`.
+pub struct CustomTagEntry {
+    pub name: str,
+    pub func: fn(TagArg, mut TemplateContext, mut std.text.Builder) -> Result<TagCompletion, Error>,
+}
+
+/// Function-pointer custom block tag entry registered on `TemplateContext`.
+pub struct CustomBlockEntry {
+    pub name: str,
+    pub begin: fn(TagArg, u64, mut TemplateContext, mut std.text.Builder) -> Result<BlockStep, Error>,
+    pub end: fn(TagArg, u64, str, mut TemplateContext, mut std.text.Builder) -> Result<BlockNext, Error>,
+}
+
 /// Shared, reusable template configuration (construct once and borrow across concurrent renders).
 /// Mirrors Fluid's `TemplateOptions`: holds limits, trimming, encoding, timezone, globals,
-/// shared partials / pre-parsed partial AST cache, and registered custom filters.
+/// parser options (including custom tag definitions), and shared partials / pre-parsed partial AST cache.
 pub struct TemplateOptions {
     pub strict_variables: bool = false,
     pub strict_filters: bool = false,
@@ -145,6 +353,7 @@ pub struct TemplateOptions {
         allow_string_escape_sequences: false,
         max_recursion_depth: 200u64,
         track_statement_locations: false,
+        custom_tags: [],
     },
     /// Shared in-memory partial sources (e.g. `"header.liquid" -> "..."`).
     pub partials: Map<str, str>,
@@ -228,7 +437,21 @@ pub fn TemplateOptions.with_case_insensitive_keys(move o: TemplateOptions, ci: b
 }
 
 pub fn TemplateOptions.with_parser_options(move o: TemplateOptions, parser_options: ParserOptions) -> TemplateOptions {
-    TemplateOptions { parser_options, ..o }
+    TemplateOptions { parser_options: parser_options.clone(), ..o }
+}
+
+/// Fluent builder to add/replace a global variable on `TemplateOptions`.
+pub fn TemplateOptions.with_global(move o: TemplateOptions, name: str, move value: Value) -> TemplateOptions {
+    let opts = move o
+    opts.set_global(name, move value)
+    move opts
+}
+
+/// Fluent builder to register raw partial source on `TemplateOptions`.
+pub fn TemplateOptions.with_partial(move o: TemplateOptions, name: str, source: str) -> TemplateOptions {
+    let opts = move o
+    opts.add_partial(name, source)
+    move opts
 }
 
 pub fn TemplateOptions.set_global(mut options: TemplateOptions, name: str, move value: Value) {
@@ -239,6 +462,15 @@ pub fn TemplateOptions.set_global(mut options: TemplateOptions, name: str, move 
         }
     }
     options.global_values.push(Entry { key: name.clone(), value: move value })
+}
+
+pub fn TemplateOptions.get_global(options: TemplateOptions, name: str) -> Option<Value> {
+    for e in options.global_values {
+        if key_matches(e.key, name, options.case_insensitive_keys) {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
 }
 
 /// Register raw partial source on shared options (parsed lazily per context unless pre-parsed).
@@ -351,8 +583,66 @@ pub layer TimeZoneResolver.None: TimeZoneResolver {
     @inline(always) fn resolve_time_zone(_id: str) -> Option<TimeZone> { .None }
 }
 
+/// Thread-safe custom simple and block tag dispatch (paired with `ParserOptions.with_*_tag` / `.with_*_block`).
+/// All rendering primitives receive the active `mut ctx: TemplateContext` and `mut out: std.text.Builder`.
+/// Block bodies are evaluated by the engine itself, so nested custom blocks and stacked `Tags` layers compose automatically.
+pub shareable service Tags default Tags.None {
+    /// Render a custom simple tag (`{% name ... %}`). Return `.Some(completion)` if handled, or `.None` if unhandled.
+    fn render_tag(
+        name: str,
+        arg: TagArg,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> Option<TagCompletion> fails { Error };
+
+    /// Begin (or continue when `iter > 0`) a custom block tag (`{% name ... %}...{% endname %}`).
+    fn begin_block(
+        name: str,
+        arg: TagArg,
+        iter: u64,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockStep fails { Error };
+
+    /// Finalize a custom block iteration after its body finished rendering (`captured` is non-empty for `BlockStep.Capture`).
+    fn end_block(
+        name: str,
+        arg: TagArg,
+        iter: u64,
+        captured: str,
+        mut ctx: TemplateContext,
+        mut out: std.text.Builder,
+    ) -> BlockNext fails { Error };
+}
+
+pub layer Tags.None: Tags {
+    @inline(always) fn render_tag(
+        _name: str,
+        _arg: TagArg,
+        mut _ctx: TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> Option<TagCompletion> fails { Error } { .None }
+
+    @inline(always) fn begin_block(
+        _name: str,
+        _arg: TagArg,
+        _iter: u64,
+        mut _ctx: TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> BlockStep fails { Error } { .Unhandled }
+
+    @inline(always) fn end_block(
+        _name: str,
+        _arg: TagArg,
+        _iter: u64,
+        _captured: str,
+        mut _ctx: TemplateContext,
+        mut _out: std.text.Builder,
+    ) -> BlockNext fails { Error } { .Done }
+}
+
 /// Full bundle of all Liquid extension services.
-pub bundle Host = { Resolver, Filters, TemplateLoader, Hooks, OutputEncoder, Clock, TimeZoneResolver }
+pub bundle Host = { Resolver, Filters, TemplateLoader, Hooks, OutputEncoder, Clock, TimeZoneResolver, Tags }
 
 /// Default zero-overhead layers for every service in `Host`.
 /// Override a single service by nesting `provide { liquid.DefaultHost } { provide { MyLayer } { ... } }`.
@@ -364,14 +654,15 @@ pub bundle DefaultHost = {
     OutputEncoder.None,
     Clock.None,
     TimeZoneResolver.None,
+    Tags.None,
 }
 
 // ============================================================
 // Per-Render TemplateContext
 // ============================================================
 
-/// Cheap per-render context holding root template variables, captured outputs, optional per-render
-/// overrides, and lazy partial cache. Pair with a shared immutable `TemplateOptions` for concurrent rendering.
+/// Cheap per-render context holding root template variables, captured outputs, ambient values,
+/// optional per-render overrides, and lazy partial cache. Pair with a shared immutable `TemplateOptions` for concurrent rendering.
 pub struct TemplateContext {
     /// Root template variables (model/data).
     pub data: Vec<Entry>,
@@ -379,12 +670,18 @@ pub struct TemplateContext {
     priv data_index: Map<str, u64>,
     /// Values captured by `{% capture %}` tags during the most recent render (cleared on each render).
     pub captured: Vec<Entry>,
+    /// Render-wide ambient key-value store (matching Fluid's `AmbientValues`; shared across `{% render %}` isolation).
+    pub ambient: Vec<Entry> = [],
     /// Optional per-render partial sources (checked after `TemplateOptions.parsed_partials` and `partials`).
     pub partials: Map<str, str>,
     /// Per-render cache for lazily parsed raw partials.
     pub parsed_partials: Map<str, Template>,
     /// Optional per-context stateless custom filters (for concurrent/shared filters across threads, implement `service Filters`).
     pub custom_filters: Vec<CustomFilterEntry> = [],
+    /// Optional per-context stateless custom simple tags (for concurrent/shared tags across threads, implement `service Tags`).
+    pub custom_tags: Vec<CustomTagEntry> = [],
+    /// Optional per-context stateless custom block tags (for concurrent/shared tags across threads, implement `service Tags`).
+    pub custom_blocks: Vec<CustomBlockEntry> = [],
     /// Optional per-render timezone override (overrides `TemplateOptions.time_zone`).
     pub time_zone: Option<TimeZone> = .None,
     /// Optional per-render clock override (overrides `TemplateOptions.now_unix_sec`).
@@ -397,6 +694,9 @@ pub struct TemplateContext {
     pub max_output_size: Option<u64> = .None,
     /// Optional per-render collection size limit override.
     pub max_collection_size: Option<u64> = .None,
+    /// Live evaluation state temporarily swapped into `TemplateContext` during custom tag callbacks (zero alloc when idle).
+    priv eval: EvalState,
+    priv eval_active: bool = false,
 }
 
 pub fn TemplateContext.new() -> TemplateContext {
@@ -404,15 +704,20 @@ pub fn TemplateContext.new() -> TemplateContext {
         data: [],
         data_index: Map.new(),
         captured: [],
+        ambient: [],
         partials: Map.new(),
         parsed_partials: Map.new(),
         custom_filters: [],
+        custom_tags: [],
+        custom_blocks: [],
         time_zone: .None,
         now_unix_sec: .None,
         encoder: .None,
         max_steps: .None,
         max_output_size: .None,
         max_collection_size: .None,
+        eval: eval_state_empty(),
+        eval_active: false,
     }
 }
 
@@ -443,7 +748,7 @@ priv fn ctx_lookup_data_idx(ctx: TemplateContext, name: str, ci: bool) -> Option
     .None
 }
 
-pub fn TemplateContext.set_value(mut ctx: TemplateContext, name: str, move value: Value) {
+priv fn ctx_set_root_data(mut ctx: TemplateContext, name: str, move value: Value) {
     if !ctx.data_index.is_empty() && ctx.data_index.len() == ctx.data.len() {
         if ctx.data_index.lookup(name) is .Some(idx) {
             ctx.data[idx].value = move value
@@ -466,6 +771,25 @@ pub fn TemplateContext.set_value(mut ctx: TemplateContext, name: str, move value
             ctx.data_index.insert(ctx.data[j].key.clone(), j)
         }
     }
+}
+
+/// Set a variable on `TemplateContext`.
+/// Outside rendering, writes to root `ctx.data`. Inside a custom tag callback, writes to the active top scope frame.
+pub fn TemplateContext.set_value(mut ctx: TemplateContext, name: str, move value: Value) {
+    if ctx.eval_active {
+        eval_state_set_own(mut ctx.eval, name, move value)
+        return
+    }
+    ctx_set_root_data(mut ctx, name, move value)
+}
+
+/// Assign a variable as `{% assign %}` does (writing through loop/include frames to the owning template scope when rendering).
+pub fn TemplateContext.assign_value(mut ctx: TemplateContext, name: str, move value: Value) {
+    if ctx.eval_active {
+        eval_state_set_assign(mut ctx.eval, name, move value)
+        return
+    }
+    ctx_set_root_data(mut ctx, name, move value)
 }
 
 pub fn TemplateContext.set_str(mut ctx: TemplateContext, name: str, value: str) {
@@ -495,20 +819,180 @@ pub fn TemplateContext.set_data_object(mut ctx: TemplateContext, move obj: Value
     }
 }
 
-pub fn TemplateContext.get_value(ctx: TemplateContext, name: str) -> Option<Value> {
-    if ctx_lookup_data_idx(ctx, name, false) is .Some(i) {
+priv fn ctx_get_value_with_ci(ctx: TemplateContext, name: str, ci: bool) -> Option<Value> {
+    if ctx.eval_active {
+        if eval_state_lookup_live_value(ctx.eval, name, ctx, ci) is .Some(v) {
+            return .Some(move v)
+        }
+        return .None
+    }
+    if ctx_lookup_data_idx(ctx, name, ci) is .Some(i) {
         .Some(ctx.data[i].value.clone())
     } else {
         .None
     }
 }
 
+/// Look up a variable by name. During custom tag execution, searches active scopes (`assign`, `for`, child scopes),
+/// root `ctx.data` (unless inside an isolated `{% render %}`), and `increment`/`decrement` counters.
+pub fn TemplateContext.get_value(ctx: TemplateContext, name: str) -> Option<Value> {
+    let ci = if ctx.eval_active { ctx.eval.case_insensitive_keys } else { false }
+    ctx_get_value_with_ci(ctx, name, ci)
+}
+
 pub fn TemplateContext.get_value_case_insensitive(ctx: TemplateContext, name: str) -> Option<Value> {
-    if ctx_lookup_data_idx(ctx, name, true) is .Some(i) {
-        .Some(ctx.data[i].value.clone())
-    } else {
-        .None
+    ctx_get_value_with_ci(ctx, name, true)
+}
+
+/// Push a new child scope frame (matching Fluid's `EnterChildScope()`). Variables written via `ctx.set_value`
+/// are isolated to this frame until `ctx.release_scope()` is called.
+pub fn TemplateContext.enter_child_scope(mut ctx: TemplateContext) {
+    if ctx.eval_active {
+        ctx.eval.frames.push(scope_frame_empty(false))
     }
+}
+
+/// Pop the top child scope frame (matching Fluid's `ReleaseScope()`). Never pops the root template frame.
+pub fn TemplateContext.release_scope(mut ctx: TemplateContext) {
+    if ctx.eval_active && ctx.eval.frames.len() > 1u64 {
+        let _ = try { ctx.eval.frames.pop()? }
+    }
+}
+
+/// Current loop/block completion signal (`Normal`, `Break`, or `Continue`).
+pub fn TemplateContext.completion(ctx: TemplateContext) -> TagCompletion {
+    if !ctx.eval_active {
+        return .Normal
+    }
+    match ctx.eval.signal {
+        .Normal => .Normal
+        .Break => .Break
+        .Continue => .Continue
+    }
+}
+
+/// Set the active completion signal (`Normal`, `Break`, or `Continue`).
+pub fn TemplateContext.set_completion(mut ctx: TemplateContext, c: TagCompletion) {
+    if !ctx.eval_active {
+        return
+    }
+    ctx.eval.signal = match c {
+        .Normal => .Normal
+        .Break => .Break
+        .Continue => .Continue
+    }
+}
+
+/// If a `{% break %}` signal is active, consume it (resetting to `.Normal`) and return `true`.
+/// Useful in custom looping block tags' `end_block` handlers.
+pub fn TemplateContext.take_break(mut ctx: TemplateContext) -> bool {
+    if ctx.eval_active && ctx.eval.signal is .Break {
+        ctx.eval.signal = .Normal
+        return true
+    }
+    false
+}
+
+/// If a `{% continue %}` signal is active, consume it (resetting to `.Normal`) and return `true`.
+/// Useful in custom looping block tags' `end_block` handlers.
+pub fn TemplateContext.take_continue(mut ctx: TemplateContext) -> bool {
+    if ctx.eval_active && ctx.eval.signal is .Continue {
+        ctx.eval.signal = .Normal
+        return true
+    }
+    false
+}
+
+/// Active output encoder for the current render (or `ctx.encoder ?? .None` outside rendering).
+pub fn TemplateContext.active_encoder(ctx: TemplateContext) -> EncoderKind {
+    if ctx.eval_active { ctx.eval.enc } else { ctx.encoder ?? .None }
+}
+
+/// Active timezone for the current render (or `ctx.time_zone ?? TimeZone.utc()` outside rendering).
+pub fn TemplateContext.active_time_zone(ctx: TemplateContext) -> TimeZone {
+    if ctx.eval_active {
+        ctx.eval.tz.clone()
+    } else if ctx.time_zone is .Some(t) {
+        t.clone()
+    } else {
+        TimeZone.utc()
+    }
+}
+
+/// Active Unix epoch timestamp in seconds for the current render.
+pub fn TemplateContext.active_now_unix_sec(ctx: TemplateContext) -> i64 {
+    if ctx.eval_active { ctx.eval.now_sec } else { ctx.now_unix_sec ?? 0i64 }
+}
+
+/// Source location (`offset`, `length`, 1-based `line` and `col`) of the currently executing custom tag.
+pub fn TemplateContext.tag_span(ctx: TemplateContext) -> SourceSpan {
+    if ctx.eval_active {
+        ctx.eval.cur_tag_span
+    } else {
+        SourceSpan { offset: 0u64, length: 0u64, line: 0u64, col: 0u64 }
+    }
+}
+
+/// Text on the same line preceding the currently executing custom tag's `{%` (for Markdown container indentation).
+pub fn TemplateContext.tag_line_prefix(ctx: TemplateContext) -> str {
+    if ctx.eval_active { ctx.eval.cur_tag_line_prefix.clone() } else { "" }
+}
+
+/// Write `text` to `out` using the active built-in `EncoderKind` and enforce `max_output_size`.
+pub fn TemplateContext.encode_str(ctx: TemplateContext, text: str, mut out: std.text.Builder) fails { Error } {
+    let enc = ctx.active_encoder()
+    push_encoded_str(mut out, text, enc)
+    if ctx.eval_active {
+        budget_check_output(ctx.eval.budget, out.len())?
+    }
+}
+
+/// Write `text` to `out` using the active `OutputEncoder` service (falling back to `EncoderKind`) and enforce `max_output_size`.
+pub fn TemplateContext.write_encoded(
+    ctx: TemplateContext,
+    text: str,
+    mut out: std.text.Builder,
+) needs { OutputEncoder } fails { Error } {
+    if !OutputEncoder.encode_output(text, mut out) {
+        push_encoded_str(mut out, text, ctx.active_encoder())
+    }
+    if ctx.eval_active {
+        budget_check_output(ctx.eval.budget, out.len())?
+    }
+}
+
+/// Write a `Value` to `out` using Liquid's output formatting, active `OutputEncoder`, and `max_output_size`.
+pub fn TemplateContext.write_value(
+    ctx: TemplateContext,
+    val: Value,
+    mut out: std.text.Builder,
+) needs { OutputEncoder } fails { Error } {
+    write_output_val(val, ctx.active_encoder(), mut out, ctx.eval.budget)?
+}
+
+/// Store a render-wide ambient value (persists across `{% render %}` scope isolation).
+pub fn TemplateContext.set_ambient(mut ctx: TemplateContext, name: str, move value: Value) {
+    for i in 0..ctx.ambient.len() {
+        if ctx.ambient[i].key == name {
+            ctx.ambient[i].value = move value
+            return
+        }
+    }
+    ctx.ambient.push(Entry { key: name.clone(), value: move value })
+}
+
+/// Retrieve a render-wide ambient value by key.
+pub fn TemplateContext.get_ambient(ctx: TemplateContext, name: str) -> Option<Value> {
+    for e in ctx.ambient {
+        if e.key == name {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn TemplateContext.clear_ambient(mut ctx: TemplateContext) {
+    ctx.ambient.clear()
 }
 
 pub fn TemplateContext.add_partial(mut ctx: TemplateContext, name: str, source: str) {
@@ -529,6 +1013,40 @@ pub fn TemplateContext.add_filter(
         }
     }
     ctx.custom_filters.push(CustomFilterEntry { name: name.clone(), func: f })
+}
+
+/// Register a stateless custom simple tag handler on this context (paired with `ParserOptions.with_*_tag`).
+/// For custom tags shared across `std.tasks.PoolTasks` threads, implement `pub shareable service Tags`.
+pub fn TemplateContext.add_tag(
+    mut ctx: TemplateContext,
+    name: str,
+    f: fn(TagArg, mut TemplateContext, mut std.text.Builder) -> Result<TagCompletion, Error>,
+) {
+    for i in 0..ctx.custom_tags.len() {
+        if ctx.custom_tags[i].name == name {
+            ctx.custom_tags[i].func = f
+            return
+        }
+    }
+    ctx.custom_tags.push(CustomTagEntry { name: name.clone(), func: f })
+}
+
+/// Register a stateless custom block tag handler on this context (paired with `ParserOptions.with_*_block`).
+/// For custom blocks shared across `std.tasks.PoolTasks` threads, implement `pub shareable service Tags`.
+pub fn TemplateContext.add_block(
+    mut ctx: TemplateContext,
+    name: str,
+    begin: fn(TagArg, u64, mut TemplateContext, mut std.text.Builder) -> Result<BlockStep, Error>,
+    end: fn(TagArg, u64, str, mut TemplateContext, mut std.text.Builder) -> Result<BlockNext, Error>,
+) {
+    for i in 0..ctx.custom_blocks.len() {
+        if ctx.custom_blocks[i].name == name {
+            ctx.custom_blocks[i].begin = begin
+            ctx.custom_blocks[i].end = end
+            return
+        }
+    }
+    ctx.custom_blocks.push(CustomBlockEntry { name: name.clone(), begin, end })
 }
 
 pub fn TemplateContext.clear_captured(mut ctx: TemplateContext) {

@@ -66,7 +66,7 @@ Configures site directories and settings exposed under `site` in templates.
 | `url` | string | none | Site origin or base URL (for example `https://example.com` or `https://user.github.io/project`). Exposed as `site.url`, used by `absolute_url`, `feed`, `sitemap`, `redirects`, and `links` (`base-path: true`). Enables the `sitemap` step in the default workflow. |
 | `sitemap` | boolean | `true` | Set to `false` to omit the `sitemap` step from the default workflow even when `site.url` is set. |
 | `parallelism` | positive integer | CPU count | Maximum number of worker threads. Overridden by `-p` / `--parallelism`. |
-| `shortcodes` | folder | `_shortcodes` | Accepted in `site` configuration. |
+| `shortcodes` | folder | `<includes>/shortcodes` | Folder containing file-based Liquid [shortcodes](liquid.md#shortcodes) (`*.liquid` and `*.html`). |
 | `theme` | string | none | Accepted in `site` configuration. |
 | `liquid-tag` | boolean | `false` | Accepted in `site` configuration (`{% liquid %}` is enabled in Bouze's template parser). |
 | `locales` | mapping | none | Accepted in `site` configuration. |

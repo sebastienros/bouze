@@ -74,7 +74,11 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         e => fail err("cannot scan source directory '$source_dir': $e")
     }
 
-    // 3. Preload and pre-parse `_includes/` templates once into indexed zero-copy storage.
+    // 3. Scan file-based shortcodes first so every include/layout/page parses with shortcode tags registered.
+    let (shortcodes, shortcode_idx) = scan_shortcodes(disk_files, loaded.site.effective_shortcodes_folder())?
+    let inc_parser_opts = douze_parser_options_with_shortcodes(shortcodes)
+
+    // Preload and pre-parse `_includes/` templates once into indexed zero-copy storage.
     // Source `.md` texts for `collect` are captured once when steps read disk inputs (avoiding double reads).
     let has_collect = false
     for s in loaded.workflow.steps {
@@ -97,7 +101,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                 if fm_res is .Ok(fm) {
                     let has_liq = has_liquid_syntax(fm.body)
                     if has_liq {
-                        let p_res = try { parse_douze_liquid(fm.body)? }
+                        let p_res = try { liquid.parse_with(fm.body, inc_parser_opts)? }
                         if p_res is .Ok(parsed) {
                             let pidx = parsed_includes.len()
                             parsed_includes.push(ParsedInclude {
@@ -141,6 +145,8 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         includes: move includes,
         parsed_includes: move parsed_includes,
         parsed_include_idx: move parsed_include_idx,
+        shortcodes: move shortcodes,
+        shortcode_idx: move shortcode_idx,
         source_texts: Map.new(),
         collection_indices: [],
         collection_index_ids: Map.new(),
@@ -344,6 +350,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                 }
                 "liquid" => {
                     ensure_excerpt_cache(mut ctx, incoming)
+                    ensure_include_markdown_sources(mut ctx, incoming)
                     res = run_liquid_step(def, move incoming, scopes, ctx)?
                 }
                 "check-markdown" => {
@@ -363,6 +370,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                 }
                 "layout" => {
                     ensure_excerpt_cache(mut ctx, incoming)
+                    ensure_include_markdown_sources(mut ctx, incoming)
                     res = run_layout_step(def, move incoming, scopes, ctx)?
                 }
                 "links" => {
@@ -631,5 +639,47 @@ priv fn ensure_excerpt_cache(
     })
     for i in 0..n {
         ctx.excerpt_cache.insert(keys[i].clone(), excerpts[i].clone())
+    }
+}
+
+/// Lazily populate `ctx.source_texts` with all `.md` files on disk when any file, include, or shortcode
+/// references `include_markdown` (zero extra disk reads on sites that do not use `include_markdown`).
+priv fn ensure_include_markdown_sources(
+    mut ctx: BuildContext,
+    files: Vec<VirtualFile>,
+) needs { std.sys.Fs } {
+    let uses_inc_md = false
+    for inc in ctx.parsed_includes {
+        if inc.has_liquid && inc.body.contains("include_markdown") {
+            uses_inc_md = true
+            break
+        }
+    }
+    if !uses_inc_md {
+        for sc in ctx.shortcodes {
+            if sc.has_liquid && sc.body.contains("include_markdown") {
+                uses_inc_md = true
+                break
+            }
+        }
+    }
+    if !uses_inc_md {
+        for f in files {
+            if !f.is_binary && f.text.contains("include_markdown") {
+                uses_inc_md = true
+                break
+            }
+        }
+    }
+    if !uses_inc_md {
+        return
+    }
+    for df in ctx.disk_files {
+        if vpath_ext(df.vpath) == ".md" && !ctx.source_texts.contains(df.vpath) {
+            let txt_opt: Option<str> = try { std.sys.Fs.read_text(df.abs_path)? }
+            if txt_opt is .Some(txt) {
+                ctx.source_texts.insert(df.vpath.clone(), move txt)
+            }
+        }
     }
 }

@@ -4,9 +4,9 @@ description: Complete reference of Liquid tags, standard filters, built-in site 
 liquid: false
 ---
 
-Bouze embeds its own pure-Blood Liquid engine ([`pkg/liquid`](https://github.com/sebastienros/bouze/tree/main/pkg/liquid)) together with site-specific filters for navigation, taxonomies, collections, tables of contents, excerpts, reading time, and feeds (`liquid/filters.blood`).
+Bouze embeds its own pure-Blood Liquid engine ([`pkg/liquid`](https://github.com/sebastienros/bouze/tree/main/pkg/liquid)) together with site-specific tags, shortcodes, and filters for navigation, taxonomies, collections, tables of contents, excerpts, reading time, and feeds (`liquid/tags.blood`, `liquid/filters.blood`).
 
-Templates are evaluated by [liquid](steps/liquid.md) (for pages and text outputs) and [layout](steps/layout.md) (for `_includes/` layout chains). All files in `_includes/` are pre-parsed once at build startup and shared across worker threads.
+Templates are evaluated by [liquid](steps/liquid.md) (for pages and text outputs) and [layout](steps/layout.md) (for `_includes/` layout chains). All files in `_includes/` and `_includes/shortcodes/` are pre-parsed once at build startup and shared across worker threads.
 
 ## Output encoding and `raw`
 
@@ -35,10 +35,100 @@ Filters that already produce markup or encoded text (`newline_to_br`, `xml_escap
 | Control flow | `if` / `elsif` / `else` / `endif`, `unless` / `endunless`, `case` / `when` / `else` / `endcase` |
 | Loops | `for` / `endfor` (supports `limit`, `offset`, `reversed`, `else`, and `forloop`), `tablerow` / `endtablerow` (`tablerowloop`), `break`, `continue`, `cycle` |
 | Templates & comments | `include`, `render`, `raw` / `endraw`, `comment` / `endcomment`, `liquid`, `#` inline comments |
+| Bouze site tags | [`error`](#error-and-warn), [`warn`](#error-and-warn), [`markdown` / `endmarkdown`](#markdown), [`slot` / `endslot`](#slot), [`include_markdown`](#include_markdown), and [shortcodes](#shortcodes) |
 
 Whitespace trimming delimiters `{%-`, `-%}`, `{{-`, and `-}}` are supported on all tags and outputs. `include` and `render` resolve files relative to `site.includes` (default `_includes/`).
 
 Variables created with `{% capture name %}...{% endcapture %}` inside a page during `uses: liquid` are stored back into the page's own metadata so layouts can read `{{ name }}`.
+
+## Site tags
+
+Added by Bouze on top of standard Liquid (`liquid/tags.blood`):
+
+### `error` and `warn`
+
+```liquid
+{% unless title %}
+  {% error "missing page title" %}
+{% endunless %}
+
+{% if draft %}
+  {% warn "draft page: " | append: page.url %}
+{% endif %}
+```
+
+Both take any Liquid expression (including filters):
+- `error` fails the build with the template path, 1-based `(line,column)`, and evaluated message.
+- `warn` logs a `warn:` message to `stderr` with the page/template path and `(line,column)` (suppressed by `--quiet`) and continues rendering.
+
+### `markdown`
+
+```liquid
+{% markdown %}
+Hello **{{ author }}**!
+{% endmarkdown %}
+```
+
+Renders its block body through Bouze's Markdown pipeline into HTML. Inside a Markdown page, the resulting HTML is encoded as a raw region so the outer Markdown pass preserves it untouched (even with blank lines or inside list items and block quotes).
+
+### `slot`
+
+```liquid
+{% slot "header" %}
+**Heads up** — read this first.
+{% endslot %}
+```
+
+Takes a single positional slot name and wraps its body in `<div data-slot="...">...</div>` (HTML-encoding the name). Inside a Markdown page, the body is rendered as Markdown and emitted as a raw region; in HTML pages, the rendered Liquid body is wrapped directly.
+
+### `include_markdown`
+
+```liquid
+{% include_markdown "snippets/note.md", version: "2.0" %}
+{% include_markdown "./shared.md" %}
+```
+
+Includes a Markdown file and renders it as a Liquid template with the calling page's context:
+- Paths starting with `./` or `../` resolve relative to the including file; all other paths resolve relative to `site.content` (default `_content/`). Paths escaping the source root are rejected.
+- Front matter keys from the included file act as defaults beneath the caller's scope; named arguments override both.
+- In a Markdown page, the rendered Markdown is indented to match the tag's container prefix (list item or block quote). In an HTML page or layout, it is rendered directly to HTML.
+- Nested includes are bounded to a maximum depth of 16.
+
+### Shortcodes
+
+Every `.liquid` or `.html` file placed directly inside `site.shortcodes` (default `<includes>/shortcodes/`, e.g. `_includes/shortcodes/`) becomes a custom Liquid tag named after its file stem (`callout.liquid` → `{% callout %}`).
+
+Optional YAML front matter configures how the shortcode behaves:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `block` | boolean | `false` | When `true`, registers a paired block tag (`{% name ... %}...{% endname %}`). |
+| `display` | `"block"` or `"inline"` | `"block"` if `block: true`, else `"inline"` | In Markdown pages, `"block"` output is emitted as a raw region; `"inline"` block bodies unwrap a single `<p>...</p>`. |
+| `args` | list of names | `[]` | Names assigned to positional arguments in order. |
+| `params` | list of names | `[]` | Optional named arguments initialized to `nil` when omitted (preventing page variables of the same name from leaking in). |
+
+Inside a shortcode template:
+- Positional arguments are available by their `args` names and as the `args` array; named arguments override positional arguments of the same name.
+- Paired shortcodes also receive `body` (HTML-rendered Markdown in Markdown pages, raw text otherwise) and `source` (the raw Liquid-rendered body), both marked raw so HTML is not double-escaped.
+- Other variables fall back to the calling page's scope (`site`, `page`, `collections`, etc.). Shortcodes may call other shortcodes (up to nesting depth 16) and cannot shadow built-in tags.
+
+```liquid title="_includes/shortcodes/callout.liquid"
+---
+block: true
+args: [kind]
+params: [title]
+---
+<aside class="callout callout--{{ kind | default: 'note' }}">
+  {% if title %}<strong>{{ title }}</strong>{% endif %}
+  {{ body }}
+</aside>
+```
+
+```liquid title="_content/guide/example.md"
+{% callout "tip", title: "Shortcut" %}
+Use **shortcodes** for reusable components.
+{% endcallout %}
+```
 
 ## Standard filters
 
