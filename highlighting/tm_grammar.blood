@@ -790,6 +790,10 @@ pub struct TmCompiledRegex {
     pub has_backref: bool,
     pub need_captures: bool,
     pub need: TmNeed,
+    /// `raw` after `normalize_onig_pattern`, with both anchors allowed.
+    pub norm: str,
+    /// `true` until `tm_regex_compile` fills the matchers.
+    pub is_pending: bool,
     // Variants: [allow_a=true & allow_g=true, allow_a=false & allow_g=true, allow_a=true & allow_g=false, allow_a=false & allow_g=false]
     // When !has_a && !has_g, only slot 0 is populated.
     pub m_tt: Option<regex.PcreMatcher>,
@@ -806,6 +810,8 @@ pub fn tm_compiled_regex_empty() -> TmCompiledRegex {
         has_backref: false,
         need_captures: false,
         need: tm_need_none(),
+        norm: "",
+        is_pending: false,
         m_tt: .None,
         m_ft: .None,
         m_tf: .None,
@@ -824,49 +830,37 @@ priv fn try_compile_pcre(norm: str, need_captures: bool) -> Option<regex.PcreMat
     try { regex.compile_pcre_with(norm, opts)? }
 }
 
-pub fn tm_compile_regex(raw: str, check_backref: bool) -> TmCompiledRegex {
-    tm_compile_regex_opts(raw, check_backref, true)
-}
-
-pub fn tm_compile_regex_opts(raw: str, check_backref: bool, need_captures: bool) -> TmCompiledRegex {
-    if raw.is_empty() {
-        return tm_compiled_regex_empty()
-    }
-    let has_br = if check_backref { pattern_has_backref(raw) } else { false }
-    if has_br {
+/// Normalize `raw` and find its required bytes. Do not compile it: most regexes in a grammar never pass the prefilter.
+pub fn tm_regex_prepare(raw: str, check_backref: bool, need_captures: bool) -> TmCompiledRegex {
+    let rx = tm_compiled_regex_empty()
+    if raw.is_empty() { return rx }
+    rx.raw = raw.clone()
+    rx.need_captures = need_captures
+    if check_backref && pattern_has_backref(raw) {
         // Compiled dynamically after substituting `\1`..`\9` from `begin` match.
-        return TmCompiledRegex {
-            raw: raw.clone(),
-            has_a: false,
-            has_g: false,
-            has_backref: true,
-            need_captures: need_captures,
-            need: tm_need_none(),
-            m_tt: .None,
-            m_ft: .None,
-            m_tf: .None,
-            m_ff: .None,
-        }
+        rx.has_backref = true
+        return rx
     }
     let info = scan_onig_anchors(raw)
-    let norm = normalize_onig_pattern(raw, true, true)
-    let need = tm_pattern_need(norm)
-    let m_tt: Option<regex.PcreMatcher> = try_compile_pcre(norm, need_captures)
-    let m_ft: Option<regex.PcreMatcher> = if info.has_a { try_compile_pcre(normalize_onig_pattern(raw, false, true), need_captures) } else { .None }
-    let m_tf: Option<regex.PcreMatcher> = if info.has_g { try_compile_pcre(normalize_onig_pattern(raw, true, false), need_captures) } else { .None }
-    let m_ff: Option<regex.PcreMatcher> = if info.has_a && info.has_g { try_compile_pcre(normalize_onig_pattern(raw, false, false), need_captures) } else { .None }
-    TmCompiledRegex {
-        raw: raw.clone(),
-        has_a: info.has_a,
-        has_g: info.has_g,
-        has_backref: false,
-        need_captures: need_captures,
-        need: need,
-        m_tt: move m_tt,
-        m_ft: move m_ft,
-        m_tf: move m_tf,
-        m_ff: move m_ff,
-    }
+    rx.has_a = info.has_a
+    rx.has_g = info.has_g
+    rx.norm = normalize_onig_pattern(raw, true, true)
+    rx.need = tm_pattern_need(rx.norm)
+    rx.is_pending = true
+    rx
+}
+
+/// Compile the anchor variants of a prepared regex.
+pub fn tm_regex_compile(prepared: TmCompiledRegex) -> TmCompiledRegex {
+    let rx = prepared.clone()
+    if !rx.is_pending { return rx }
+    let nc = rx.need_captures
+    rx.m_tt = try_compile_pcre(rx.norm, nc)
+    if rx.has_a { rx.m_ft = try_compile_pcre(normalize_onig_pattern(rx.raw, false, true), nc) }
+    if rx.has_g { rx.m_tf = try_compile_pcre(normalize_onig_pattern(rx.raw, true, false), nc) }
+    if rx.has_a && rx.has_g { rx.m_ff = try_compile_pcre(normalize_onig_pattern(rx.raw, false, false), nc) }
+    rx.is_pending = false
+    rx
 }
 
 pub fn tm_regex_pick(r: TmCompiledRegex, allow_a: bool, allow_g: bool) -> Option<view regex.PcreMatcher> {

@@ -256,14 +256,10 @@ priv fn ensure_grammar_loaded(eng: TmEngine, mut worker: TmWorker, scope: str) -
 }
 
 priv fn push_rx_pool(mut worker: TmWorker, move compiled: TmCompiledRegex) -> u64 {
-    let sc: regex.PcreScratch = match compiled.m_tt {
-        .Some(m) => m.scratch()
-        .None => worker.scratch.clone()
-    }
     let rx_idx = worker.rx_pool.len()
     worker.rx_needs.push(compiled.need)
     worker.rx_pool.push(move compiled)
-    worker.rx_scratches.push(move sc)
+    worker.rx_scratches.push(worker.scratch.clone())
     worker.rx_cache.push(TmLineCacheEntry {
         gen: 0u64,
         query_pos: 0u64,
@@ -277,7 +273,7 @@ priv fn push_rx_pool(mut worker: TmWorker, move compiled: TmCompiledRegex) -> u6
     rx_idx
 }
 
-/// Lazily compile a rule's pattern slot (`0=match`, `1=begin`, `2=end`, `3=while`) into `worker.rx_pool`
+/// Lazily prepare a rule's pattern slot (`0=match`, `1=begin`, `2=end`, `3=while`) in `worker.rx_pool`
 /// and return its index (O(1) direct field lookup on subsequent calls, zero `PcreMatcher` cloning).
 priv fn ensure_rule_rx_idx(mut worker: TmWorker, gid: u64, rid: u64, slot: u64, check_backref: bool) -> u64 {
     let existing = if slot == 0u64 {
@@ -302,7 +298,7 @@ priv fn ensure_rule_rx_idx(mut worker: TmWorker, gid: u64, rid: u64, slot: u64, 
     } else {
         (worker.grammars[gid].rules[rid].while_pat.clone(), worker.grammars[gid].rules[rid].while_need_caps)
     }
-    let compiled = tm_compile_regex_opts(pat, check_backref, need_caps)
+    let compiled = tm_regex_prepare(pat, check_backref, need_caps)
     let rx_idx = push_rx_pool(mut worker, move compiled)
     if slot == 0u64 {
         worker.grammars[gid].rules[rid].match_rx_idx = rx_idx
@@ -560,7 +556,7 @@ priv fn get_dyn_rx_idx(mut worker: TmWorker, pat: str, need_caps: bool) -> u64 {
     if worker.dyn_rx_index.lookup(pat) is .Some(idx) {
         return idx
     }
-    let compiled = tm_compile_regex_opts(pat, false, need_caps)
+    let compiled = tm_regex_prepare(pat, false, need_caps)
     let idx = push_rx_pool(mut worker, move compiled)
     if worker.dyn_rx_index.len() < 2048u64 {
         worker.dyn_rx_index.insert(pat.clone(), idx)
@@ -576,6 +572,11 @@ priv fn run_rx_at(
     allow_a: bool,
     allow_g: bool,
 ) -> TmRunResult {
+    if worker.rx_pool[rx_idx].is_pending {
+        let compiled = tm_regex_compile(worker.rx_pool[rx_idx])
+        if compiled.m_tt is .Some(m) { worker.rx_scratches[rx_idx] = m.scratch() }
+        worker.rx_pool[rx_idx] = move compiled
+    }
     let need_caps = worker.rx_pool[rx_idx].need_captures
     let m_opt = tm_regex_pick(worker.rx_pool[rx_idx], allow_a, allow_g)
     let .Some(m) = m_opt else {
