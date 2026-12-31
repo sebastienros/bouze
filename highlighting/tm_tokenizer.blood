@@ -182,6 +182,7 @@ pub struct TmWorker {
     priv failed_scopes: Set<str>,
     priv rx_pool: Vec<TmCompiledRegex>,
     priv rx_scratches: Vec<regex.PcreScratch>,
+    priv rx_needs: Vec<TmNeed>,
     priv rx_cache: Vec<TmLineCacheEntry>,
     priv line_gen: u64,
     priv dyn_rx_index: Map<str, u64>,
@@ -203,6 +204,7 @@ pub fn tm_worker_new() -> TmWorker fails { BouzeError } {
         failed_scopes: Set.new(),
         rx_pool: [],
         rx_scratches: [],
+        rx_needs: [],
         rx_cache: [],
         line_gen: 0u64,
         dyn_rx_index: Map.new(),
@@ -259,6 +261,7 @@ priv fn push_rx_pool(mut worker: TmWorker, move compiled: TmCompiledRegex) -> u6
         .None => worker.scratch.clone()
     }
     let rx_idx = worker.rx_pool.len()
+    worker.rx_needs.push(compiled.need)
     worker.rx_pool.push(move compiled)
     worker.rx_scratches.push(move sc)
     worker.rx_cache.push(TmLineCacheEntry {
@@ -920,6 +923,7 @@ priv fn tokenize_line_core(
     worker.line_gen = worker.line_gen + 1u64
     let my_gen = worker.line_gen
 
+    let line_bytes = tm_line_bytes(hay)
     let max_iters = line_len * 4 + 256
     let iters: u64 = 0
 
@@ -977,6 +981,9 @@ priv fn tokenize_line_core(
                     }
                 }
             }
+
+            // Skip a regex that needs a byte that is not in this line.
+            if !tm_need_met(worker.rx_needs[rx_idx], line_bytes) { continue }
 
             // Cross-frame per-line match cache: survives stack pushes & pops across the entire line!
             let can_reuse = worker.rx_cache[rx_idx].gen == my_gen

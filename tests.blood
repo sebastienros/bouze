@@ -492,6 +492,52 @@ test "strip_unused_captures rewrites unused groups, remaps captures, and guards 
     assert !nccls
 }
 
+/// Return `true` if the prefilter lets `pat` run on `line`.
+priv fn prefilter_runs(pat: str, line: str) -> bool {
+    tm_need_met(tm_pattern_need(pat), tm_line_bytes(std.bytes.of_str(line)))
+}
+
+test "tm_pattern_need skips a line only when the regex cannot match it" {
+    // 1. Literals, classes, and alternatives give a requirement
+    assert !prefilter_runs("foo:", "foo bar")
+    assert prefilter_runs("foo:", "foo: bar")
+    assert !prefilter_runs("[{(]\\s*x", "x = 1")
+    assert prefilter_runs("[{(]\\s*x", "( x")
+    assert !prefilter_runs("a;|b#", "a b")
+    assert prefilter_runs("a;|b#", "b#")
+    assert !prefilter_runs("(?=\\w+\\s*:)", "word")
+
+    // 2. Optional parts and empty alternatives give no requirement
+    assert prefilter_runs("a:?", "a")
+    assert prefilter_runs("a:*b", "ab")
+    assert prefilter_runs("a:{0,3}b", "ab")
+    assert !prefilter_runs("a:{1,3}b", "ab")
+    assert prefilter_runs("(?:x:|)", "y")
+    assert prefilter_runs("(?:a|b:)?c", "c")
+
+    // 3. A lookbehind or a negative lookahead gives no requirement
+    assert prefilter_runs("(?<=:)a", "a")
+    assert prefilter_runs("(?<!:)a", "a")
+    assert prefilter_runs("a(?!:)", "a")
+
+    // 4. Ignored case accepts both cases, and `k` and `s` accept their Unicode folds
+    assert prefilter_runs("(?i)and", "AND")
+    assert !prefilter_runs("(?i)and", "or")
+    assert !prefilter_runs("and", "AND")
+    assert prefilter_runs("(?i:q)|z", "Q")
+    assert tm_pattern_need("(?i)ks") == tm_need_none()
+
+    // 5. A backreference number is not a literal. `\\.` is a literal
+    assert tm_pattern_need("\\12") == tm_need_none()
+    assert !prefilter_runs("a\\.b", "ab")
+    assert prefilter_runs("\\{", "{")
+
+    // 6. Unknown syntax gives no requirement
+    for pat in ["(?x) a # b", "(?(1)a|b)", "(a", "[a", "a)", "[a&&[b]]", "[^:]", "[[:alpha:]]", "\\p{L}", "\\Qa\\E"] {
+        assert tm_pattern_need(pat) == tm_need_none()
+    }
+}
+
 test "related index, terms filter, excerpt cache, nav url_titles, and borrowed collections loop" {
     let p1 = Node.empty_obj()
     p1.obj_set("url", .Str("/posts/p1/"))

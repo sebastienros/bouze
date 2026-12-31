@@ -789,6 +789,7 @@ pub struct TmCompiledRegex {
     pub has_g: bool,
     pub has_backref: bool,
     pub need_captures: bool,
+    pub need: TmNeed,
     // Variants: [allow_a=true & allow_g=true, allow_a=false & allow_g=true, allow_a=true & allow_g=false, allow_a=false & allow_g=false]
     // When !has_a && !has_g, only slot 0 is populated.
     pub m_tt: Option<regex.PcreMatcher>,
@@ -804,6 +805,7 @@ pub fn tm_compiled_regex_empty() -> TmCompiledRegex {
         has_g: false,
         has_backref: false,
         need_captures: false,
+        need: tm_need_none(),
         m_tt: .None,
         m_ft: .None,
         m_tf: .None,
@@ -839,6 +841,7 @@ pub fn tm_compile_regex_opts(raw: str, check_backref: bool, need_captures: bool)
             has_g: false,
             has_backref: true,
             need_captures: need_captures,
+            need: tm_need_none(),
             m_tt: .None,
             m_ft: .None,
             m_tf: .None,
@@ -846,7 +849,9 @@ pub fn tm_compile_regex_opts(raw: str, check_backref: bool, need_captures: bool)
         }
     }
     let info = scan_onig_anchors(raw)
-    let m_tt: Option<regex.PcreMatcher> = try_compile_pcre(normalize_onig_pattern(raw, true, true), need_captures)
+    let norm = normalize_onig_pattern(raw, true, true)
+    let need = tm_pattern_need(norm)
+    let m_tt: Option<regex.PcreMatcher> = try_compile_pcre(norm, need_captures)
     let m_ft: Option<regex.PcreMatcher> = if info.has_a { try_compile_pcre(normalize_onig_pattern(raw, false, true), need_captures) } else { .None }
     let m_tf: Option<regex.PcreMatcher> = if info.has_g { try_compile_pcre(normalize_onig_pattern(raw, true, false), need_captures) } else { .None }
     let m_ff: Option<regex.PcreMatcher> = if info.has_a && info.has_g { try_compile_pcre(normalize_onig_pattern(raw, false, false), need_captures) } else { .None }
@@ -856,6 +861,7 @@ pub fn tm_compile_regex_opts(raw: str, check_backref: bool, need_captures: bool)
         has_g: info.has_g,
         has_backref: false,
         need_captures: need_captures,
+        need: need,
         m_tt: move m_tt,
         m_ft: move m_ft,
         m_tf: move m_tf,
