@@ -1083,6 +1083,27 @@ test "fluid: GHSA-6372-x95p-4w6h direct array output HTML encoding" {
     }
 }
 
+test "fluid: output of objects and lists with characters of 2, 3, and 4 bytes" {
+    let ctx = TemplateContext.new()
+
+    // Use each pair of these characters in a key and in a value
+    let chars: Vec<(str, str)> = [("n", "n"), ("\"", "\\\""), ("\\", "\\\\"), ("\n", "\\n"), ("ü", "ü"), ("€", "€"), ("😀", "😀")]
+    let tmpl = parse("{{ object }}")?
+    for (a, a_out) in chars {
+        for (b, b_out) in chars {
+            ctx.set_value("object", Value.object([Entry.str("$a$b", "$b$a")]))
+            assert render(tmpl, mut ctx)? == "{\"$a_out$b_out\"=>\"$b_out$a_out\"}"
+        }
+    }
+
+    let city = Value.object([Entry.str("größe", "5 €")])
+    ctx.set_value("list", Value.array([.Str("Zürich"), city.clone()]))
+    ctx.set_value("nested", Value.object([Entry.new("😀", Value.array([.Str("ü"), move city]))]))
+    assert render(parse("{{ list }}")?, mut ctx)? == "Zürich{\"größe\"=>\"5 €\"}"
+    assert render(parse("{{ nested }}")?, mut ctx)? == "{\"😀\"=>[\"ü\", {\"größe\"=>\"5 €\"}]}"
+    assert render(parse("{{ nested | append: '!' }}")?, mut ctx)? == "{\"😀\"=>[\"ü\", {\"größe\"=>\"5 €\"}]}!"
+}
+
 // ============================================================
 // 13. GHSA-pj8w-94wg-g4hv: max_output_size and max_collection_size across filters
 // ============================================================

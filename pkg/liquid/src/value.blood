@@ -753,7 +753,9 @@ priv fn write_hash_inspect_checked(entries: Vec<Entry>, mut out: std.text.Builde
 priv fn write_ruby_inspect_str(s: str, mut out: std.text.Builder) {
     out.push_byte('"')
     let raw: [u8] = s
-    for i in 0..raw.len() {
+    let i: u64 = 0
+    while i < raw.len() {
+        let w: u64 = 1
         match raw[i] {
             '"' => out.push_str("\\\"")
             '\\' => out.push_str("\\\\")
@@ -766,9 +768,12 @@ priv fn write_ruby_inspect_str(s: str, mut out: std.text.Builder) {
                 let dec = std.text.decode_char(s, i)
                 if dec.len > 0 {
                     out.push_str_range(s, i, dec.len)
+                    // `decode_char` accepts only the first byte of a character
+                    w = dec.len
                 }
             }
         }
+        i = i + w
     }
     out.push_byte('"')
 }
