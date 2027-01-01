@@ -336,6 +336,11 @@ priv fn parse_need_class(p: [u8], mut i: u64, ci: bool, mut ok: bool) -> TmNeed 
             if i >= p.len() { break }
             c = p[i]
             i = i + 1
+            if c == 'c' || c == 'Q' {
+                // `\c]` and `\Q]\E` contain a `]` that does not end the class
+                ok = false
+                return tm_need_none()
+            }
             if c == 't' {
                 c = '\t'
             } else if is_ascii_letter(c) || is_ascii_digit_byte(c) {

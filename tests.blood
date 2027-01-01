@@ -538,7 +538,7 @@ test "tm_pattern_need skips a line only when the regex cannot match it" {
     assert prefilter_runs("\\{", "{")
 
     // 6. Unknown syntax gives no requirement
-    for pat in ["(?x) a # b", "(?(1)a|b)", "(a", "[a", "a)", "[a&&[b]]", "[^:]", "[[:alpha:]]", "\\p{L}", "\\Qa\\E"] {
+    for pat in ["(?x) a # b", "(?(1)a|b)", "(a", "[a", "a)", "[a&&[b]]", "[^:]", "[[:alpha:]]", "\\p{L}", "\\Qa\\E", "[a\\c]]bar", "[a\\Q]\\E]bar"] {
         assert tm_pattern_need(pat) == tm_need_none()
     }
 }
