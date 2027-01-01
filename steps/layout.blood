@@ -49,7 +49,16 @@ pub fn run_layout_step(
     }
 
     let shared_opts = make_douze_options_with_partials(0u64, ctx, .Html)
-    let sources_map = build_sources_map(scopes)
+    let needs_sources = !ctx.shortcodes.is_empty()
+    if !needs_sources {
+        for inc in ctx.parsed_includes {
+            if inc.has_liquid && (inc.body.contains("include_markdown") || inc.body.contains("markdown")) {
+                needs_sources = true
+                break
+            }
+        }
+    }
+    let sources_map: Map<str, str> = if needs_sources { build_sources_map(scopes) } else { Map.new() }
     let warnings: Vec<str> = []
 
     let workers = effective_workers(ctx.parallelism, files.len(), 16u64)
@@ -128,13 +137,14 @@ priv fn render_file_with_chain(
             continue
         }
         let locals: Vec<(str, LiquidVal)> = [("content", LiquidVal { node: .Str(move cur_content), raw: true })]
+        let fb_opt: Option<Node> = if layer.fallback.obj_len() == 0u64 { .None } else { .Some(layer.fallback.clone()) }
         let rendered = try {
             render_parsed_liquid_page_opts(
                 layer.template,
                 shared_opts,
                 scopes,
                 f.metadata,
-                .Some(layer.fallback.clone()),
+                fb_opt,
                 ctx,
                 move locals,
                 f.path,

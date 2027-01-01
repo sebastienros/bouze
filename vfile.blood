@@ -109,6 +109,12 @@ pub struct ShortcodeDef {
     pub line_offset: u64,
 }
 
+/// Shared pagination `hrefs` and `pages` summary lists stored once per paginated source file to prevent O(P^2) cloning.
+pub struct PaginationSet {
+    pub hrefs: Node,
+    pub pages: Node,
+}
+
 /// Build-wide context shared across all steps.
 pub struct BuildContext {
     pub source_dir: str,
@@ -141,6 +147,14 @@ pub struct BuildContext {
     pub related_index: RelatedIndex,
     /// Precomputed HTML excerpts keyed by `inputPath`, populated lazily when templates use `excerpt`.
     pub excerpt_cache: Map<str, str>,
+    /// Precomputed body word counts keyed by `inputPath`, populated lazily when templates use `reading_time`.
+    pub word_count_cache: Map<str, u64>,
+    /// Shared pagination hrefs/pages lists indexed by `pagination._set_id` (avoids O(P^2) cloning across paginated pages).
+    pub pagination_sets: Vec<PaginationSet>,
+    /// Guards to avoid re-scanning all files repeatedly across `liquid` and `layout` steps.
+    pub checked_excerpts: bool,
+    pub checked_include_md: bool,
+    pub checked_word_counts: bool,
     /// Redirect rules produced by the `redirects` step (for `check-links`).
     pub redirect_froms: Vec<str>,
     pub redirect_prefixes: Vec<str>,

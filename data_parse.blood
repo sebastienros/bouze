@@ -46,32 +46,37 @@ priv fn yaml_node_to_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Node fa
             .List(move items)
         }
         .Map => {
-            let obj = Node.empty_obj()
+            let entries: Vec<NodeEntry> = []
+            let key_idx: Map<str, u64> = Map.new()
             let cur = doc.first_child(id)
             while cur is .Some(kid) {
                 let .Some(vid) = doc.next_child(id, kid) else { break }
                 let key_node = yaml_node_to_node(doc, kid, depth + 1)?
-                let key = match key_node {
-                    .Str(k) => k
+                let key = match move key_node {
+                    .Str(k) => move k
                     other => other.to_display_str()
                 }
                 let val = yaml_node_to_node(doc, vid, depth + 1)?
                 if key == "<<" {
-                    // YAML merge key support
-                    match val {
-                        .Obj(entries) => {
-                            for e in entries {
-                                if !obj.obj_has(e.key) {
-                                    obj.obj_set(e.key, e.value.clone())
+                    // YAML merge key support (only inserts keys not already present)
+                    match move val {
+                        .Obj(merge_entries) => {
+                            for e in move merge_entries {
+                                if !key_idx.contains(e.key) {
+                                    let idx = entries.len()
+                                    key_idx.insert(e.key.clone(), idx)
+                                    entries.push(move e)
                                 }
                             }
                         }
                         .List(list_vals) => {
-                            for lv in list_vals {
-                                if lv is .Obj(entries) {
-                                    for e in entries {
-                                        if !obj.obj_has(e.key) {
-                                            obj.obj_set(e.key, e.value.clone())
+                            for lv in move list_vals {
+                                if lv is .Obj(merge_entries) {
+                                    for e in move merge_entries {
+                                        if !key_idx.contains(e.key) {
+                                            let idx = entries.len()
+                                            key_idx.insert(e.key.clone(), idx)
+                                            entries.push(move e)
                                         }
                                     }
                                 }
@@ -80,11 +85,17 @@ priv fn yaml_node_to_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Node fa
                         _ => {}
                     }
                 } else {
-                    obj.obj_set(key, move val)
+                    if key_idx.get_view(key) is .Some(idx_v) {
+                        entries[idx_v].value = move val
+                    } else {
+                        let idx = entries.len()
+                        key_idx.insert(key.clone(), idx)
+                        entries.push(NodeEntry { key: move key, value: move val })
+                    }
                 }
                 cur = doc.next_child(id, vid)
             }
-            obj
+            .Obj(move entries)
         }
     }
 }
@@ -290,16 +301,24 @@ pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
                 headers.push(move s)
             }
         } else {
-            let row_obj = Node.empty_obj()
+            let row_entries: Vec<NodeEntry> = Vec.with_capacity(headers.len())
+            let col_idx: Map<str, u64> = Map.new()
             for i in 0..headers.len() {
                 let val_str = if i < rec.len() {
                     std.text.from_utf8_lossy(rec.field(i))
                 } else {
                     ""
                 }
-                row_obj.obj_set(headers[i], .Str(move val_str))
+                let h = headers[i]
+                if col_idx.get_view(h) is .Some(idx) {
+                    row_entries[idx].value = .Str(move val_str)
+                } else {
+                    let idx = row_entries.len()
+                    col_idx.insert(h.clone(), idx)
+                    row_entries.push(NodeEntry { key: h.clone(), value: .Str(move val_str) })
+                }
             }
-            rows.push(move row_obj)
+            rows.push(.Obj(move row_entries))
         }
     }
     .List(move rows)

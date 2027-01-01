@@ -16,6 +16,17 @@ pub fn run_collect_step(
     def: StepDefinition,
     files: Vec<VirtualFile>,
     scopes: ScopeSet,
+    ctx: BuildContext,
+) -> StepResult fails { BouzeError } {
+    run_collect_step_groups(def, [files.clone()], [0u64], scopes, ctx)?
+}
+
+/// Zero-clone multi-dependency variant of `uses: collect`.
+pub fn run_collect_step_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    scopes: ScopeSet,
     _ctx: BuildContext,
 ) -> StepResult fails { BouzeError } {
     let name = if def.with_opts.obj_get("name") is .Some(.Str(s)) && !s.is_empty() { s } else { "collections" }
@@ -29,57 +40,63 @@ pub fn run_collect_step(
     let source_entries: Vec<NodeEntry> = []
     let folder_cache_idx: Map<str, u64> = Map.new()
     let folder_cache_vals: Vec<Vec<NodeEntry>> = []
+    let global_idx: u64 = 0
 
-    for i in 0..files.len() {
-        let f = files[i]
-        // Record source path -> output URL mapping for relative Markdown/image/file link rewriting
-        if name == "collections" && !f.source_path.is_empty() {
-            if !seen_sources.contains(f.source_path) {
-                seen_sources.insert(f.source_path.clone())
-                let val_str = if f.metadata.get_own("url") is .Some(.Str(u)) && !u.is_empty() {
-                    normalize_url(u)
-                } else {
-                    f.path.clone()
+    for dep_i in dep_indices {
+        let group = step_files[dep_i]
+        for i in 0..group.len() {
+            let f = group[i]
+            let idx_now = global_idx
+            global_idx = global_idx + 1
+            // Record source path -> output URL mapping for relative Markdown/image/file link rewriting
+            if name == "collections" && !f.source_path.is_empty() {
+                if !seen_sources.contains(f.source_path) {
+                    seen_sources.insert(f.source_path.clone())
+                    let val_str = if f.metadata.get_own("url") is .Some(.Str(u)) && !u.is_empty() {
+                        normalize_url(u)
+                    } else {
+                        f.path.clone()
+                    }
+                    source_entries.push(NodeEntry { key: f.source_path.clone(), value: .Str(move val_str) })
                 }
-                source_entries.push(NodeEntry { key: f.source_path.clone(), value: .Str(move val_str) })
             }
-        }
 
-        if !match_set.is_match(f.path) {
-            continue
-        }
+            if !match_set.is_match(f.path) {
+                continue
+            }
 
-        let (dt, dt_node) = resolve_collect_date(f.metadata, scopes)
-        // Item node: { data: <merged own + folder metadata>, date, url, inputPath }
-        let data_obj = build_item_data_obj_cached(f.metadata, scopes, mut folder_cache_idx, mut folder_cache_vals)
-        let item_entries: Vec<NodeEntry> = []
-        item_entries.push(NodeEntry { key: "data", value: move data_obj })
-        if dt_node is .Some(dn) {
-            item_entries.push(NodeEntry { key: "date", value: move dn })
-        }
-        let url_str = ""
-        if f.metadata.get_own("url") is .Some(.Str(u)) && !u.is_empty() {
-            url_str = u.clone()
-            item_entries.push(NodeEntry { key: "url", value: .Str(move u) })
-        }
-        let inp = if f.source_path.is_empty() { f.path.clone() } else { f.source_path.clone() }
-        item_entries.push(NodeEntry { key: "inputPath", value: .Str(move inp) })
-        if include_content && !f.is_binary {
-            item_entries.push(NodeEntry { key: "content", value: .Str(f.text.clone()) })
-        }
-        let item_node = Node.Obj(move item_entries)
+            let (dt, dt_node) = resolve_collect_date(f.metadata, scopes)
+            // Item node: { data: <merged own + folder metadata>, date, url, inputPath }
+            let data_obj = build_item_data_obj_cached(f.metadata, scopes, mut folder_cache_idx, mut folder_cache_vals)
+            let item_entries: Vec<NodeEntry> = []
+            item_entries.push(NodeEntry { key: "data", value: move data_obj })
+            if dt_node is .Some(dn) {
+                item_entries.push(NodeEntry { key: "date", value: move dn })
+            }
+            let url_str = ""
+            if f.metadata.get_own("url") is .Some(.Str(u)) && !u.is_empty() {
+                url_str = u.clone()
+                item_entries.push(NodeEntry { key: "url", value: .Str(move u) })
+            }
+            let inp = if f.source_path.is_empty() { f.path.clone() } else { f.source_path.clone() }
+            item_entries.push(NodeEntry { key: "inputPath", value: .Str(move inp) })
+            if include_content && !f.is_binary {
+                item_entries.push(NodeEntry { key: "content", value: .Str(f.text.clone()) })
+            }
+            let item_node = Node.Obj(move item_entries)
 
-        let coll = scopes.resolve(f.metadata, "collection", .None)
-        let tags = scopes.resolve(f.metadata, "tags", .None)
-        items.push(CollectItem {
-            node: move item_node,
-            date: dt,
-            path: f.path.clone(),
-            idx: i,
-            url: move url_str,
-            collection: move coll,
-            tags: move tags,
-        })
+            let coll = scopes.resolve(f.metadata, "collection", .None)
+            let tags = scopes.resolve(f.metadata, "tags", .None)
+            items.push(CollectItem {
+                node: move item_node,
+                date: dt,
+                path: f.path.clone(),
+                idx: idx_now,
+                url: move url_str,
+                collection: move coll,
+                tags: move tags,
+            })
+        }
     }
 
     // Sort by (date, path, idx)
@@ -124,7 +141,7 @@ pub fn run_collect_step(
     let coll_entries: Vec<NodeEntry> = []
     coll_entries.push(NodeEntry { key: "all", value: .List(move all_list) })
     for tn in tag_names {
-        if tag_to_idx.lookup(tn) is .Some(tidx) {
+        if tag_to_idx.get_view(tn) is .Some(tidx) {
             let list = std.mem.take(mut tag_vecs[tidx])
             coll_entries.push(NodeEntry { key: tn.clone(), value: .List(move list) })
         }
@@ -139,7 +156,7 @@ pub fn run_collect_step(
 
     StepResult {
         files: [],
-        site_scope: .Some(SiteScope { source: "step:${def.name}", values: .Obj(move val_entries) }),
+        site_scope: .Some(SiteScope.new("step:${def.name}", .Obj(move val_entries))),
         folder_scopes: [],
         default_scope: .None,
     }
@@ -152,7 +169,7 @@ priv fn add_to_tag_buckets(
     mut tag_to_idx: Map<str, u64>,
     mut tag_vecs: Vec<Vec<Node>>,
 ) {
-    if tag_to_idx.lookup(tag) is .Some(idx) {
+    if tag_to_idx.get_view(tag) is .Some(idx) {
         tag_vecs[idx].push(move node)
     } else {
         let idx = tag_vecs.len()
@@ -222,11 +239,9 @@ priv fn resolve_collect_date(meta: Metadata, scopes: ScopeSet) -> (DateTimeOffse
             return (dt, .Some(.Date(dt)))
         }
     }
-    if scopes.resolve(meta, "page", .None) is .Some(pv) {
-        if pv.obj_get("date") is .Some(pdv) {
-            if pdv.as_date() is .Some(dt) {
-                return (dt, .Some(.Date(dt)))
-            }
+    if scopes.resolve_props_borrowed(meta, "page", ["date"], .None) is .Some(pdv) {
+        if pdv.as_date() is .Some(dt) {
+            return (dt, .Some(.Date(dt)))
         }
     }
     (DateTimeOffset.min_value(), .None)

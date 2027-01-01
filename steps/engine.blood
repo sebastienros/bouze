@@ -153,12 +153,34 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }
 
-    // 4. Topological order + downstream consumer reference counts so intermediate step buffers
-    // are moved directly and freed as soon as their last consumer finishes.
+    // Check upfront whether any include/shortcode references `related` (to avoid cloning all pages into RelatedIndex unnecessarily).
+    let includes_use_related = false
+    for inc in ctx.parsed_includes {
+        if inc.has_liquid && inc.body.contains("related") {
+            includes_use_related = true
+            break
+        }
+    }
+    if !includes_use_related {
+        for sc in ctx.shortcodes {
+            if sc.has_liquid && sc.body.contains("related") {
+                includes_use_related = true
+                break
+            }
+        }
+    }
+
+    // 4. Topological order + downstream consumer reference counts (separately for files and scopes)
+    // so intermediate step buffers and ScopeSets are moved/borrowed directly and freed promptly.
     let wf = loaded.workflow
     let order = topo_sort_steps(wf)?
     let n = wf.steps.len()
@@ -166,19 +188,35 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
     let step_files: Vec<Vec<VirtualFile>> = []
     let step_scopes: Vec<ScopeSet> = []
     let remaining_consumers: Vec<u64> = []
+    let remaining_scope_consumers: Vec<u64> = []
+    let step_needs_scopes: Vec<bool> = []
     let name_to_idx: Map<str, u64> = Map.new()
     for i in 0..n {
         step_files.push([])
         step_scopes.push(ScopeSet.empty())
         remaining_consumers.push(0u64)
+        remaining_scope_consumers.push(0u64)
+        step_needs_scopes.push(false)
         name_to_idx.insert(wf.steps[i].name.clone(), i)
     }
-    for step_idx in order {
+
+    // Reverse topological pass to determine which steps actually need scopes (directly or for a downstream step).
+    let rev = order.len()
+    while rev > 0u64 {
+        rev = rev - 1u64
+        let step_idx = order[rev]
         let def = wf.steps[step_idx]
         if !def.enabled { continue }
+        let reads = step_reads_scopes(def.uses, !ctx.site.url.is_empty())
+        let need_sc = reads || step_needs_scopes[step_idx]
+        step_needs_scopes[step_idx] = need_sc
         for dep_name in def.needs {
-            if name_to_idx.lookup(dep_name) is .Some(dep_i) {
+            if name_to_idx.get_view(dep_name) is .Some(dep_i) {
                 remaining_consumers[dep_i] = remaining_consumers[dep_i] + 1
+                if need_sc {
+                    step_needs_scopes[dep_i] = true
+                    remaining_scope_consumers[dep_i] = remaining_scope_consumers[dep_i] + 1
+                }
             }
         }
     }
@@ -194,58 +232,77 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         }
         let step_timer = std.time.Timer.start()
 
-        // Merge scopes from needs (earlier `needs` in list have higher precedence, merged over base_scopes).
-        // Move `step_scopes[dep_i]` without cloning when this step is its last consumer.
-        let scopes = base_scopes.clone()
-        let k = def.needs.len()
-        while k > 0 {
-            k = k - 1
-            if name_to_idx.lookup(def.needs[k]) is .Some(dep_i) {
-                if remaining_consumers[dep_i] == 1u64 {
-                    let moved_sc = std.mem.replace(mut step_scopes[dep_i], ScopeSet.empty())
-                    scopes.merge_over_move(move moved_sc)
-                } else {
-                    scopes.merge_over(step_scopes[dep_i])
-                }
-            }
-        }
-
-        // Check if this step is a read-only step with zero disk inputs and at most one non-empty upstream dep:
-        // if so, borrow `step_files[dep_i]` directly without cloning thousands of VirtualFiles!
         let is_readonly = def.uses == "collect"
             || def.uses == "sitemap"
             || def.uses == "redirects"
             || def.uses == "check-links"
             || def.uses == "minisearch"
 
-        let single_borrow_dep: Option<u64> = .None
-        if is_readonly && def.inputs.is_empty() {
-            let non_empty_count: u64 = 0
-            let found_dep: u64 = 0
-            for dep_name in def.needs {
-                if name_to_idx.lookup(dep_name) is .Some(dep_i) {
-                    if !step_files[dep_i].is_empty() {
-                        non_empty_count = non_empty_count + 1
-                        found_dep = dep_i
+        // Borrow `step_scopes[dep_i]` directly without cloning when possible, or move on last consumer.
+        let borrow_scope_dep: Option<u64> = .None
+        let scopes = ScopeSet.empty()
+        let produces_scopes = def.uses == "data" || def.uses == "collect"
+        let has_downstream_scope_need = remaining_scope_consumers[step_idx] > 0u64
+        let need_sc_here = step_reads_scopes(def.uses, !ctx.site.url.is_empty()) || has_downstream_scope_need
+
+        if need_sc_here {
+            if def.needs.is_empty() {
+                scopes = base_scopes.clone()
+            } else if def.needs.len() == 1u64 {
+                if name_to_idx.lookup(def.needs[0]) is .Some(dep_i) {
+                    if is_readonly && !produces_scopes && !has_downstream_scope_need {
+                        borrow_scope_dep = .Some(dep_i)
+                    } else if remaining_scope_consumers[dep_i] == 1u64 {
+                        scopes = std.mem.replace(mut step_scopes[dep_i], ScopeSet.empty())
+                    } else {
+                        scopes = step_scopes[dep_i].clone()
+                    }
+                } else {
+                    scopes = base_scopes.clone()
+                }
+            } else {
+                scopes = base_scopes.clone()
+                let k = def.needs.len()
+                while k > 0 {
+                    k = k - 1
+                    if name_to_idx.get_view(def.needs[k]) is .Some(dep_i) {
+                        if remaining_scope_consumers[dep_i] == 1u64 {
+                            let moved_sc = std.mem.replace(mut step_scopes[dep_i], ScopeSet.empty())
+                            scopes.merge_over_move(move moved_sc)
+                        } else {
+                            scopes.merge_over(step_scopes[dep_i])
+                        }
                     }
                 }
             }
-            if non_empty_count == 1u64 {
-                single_borrow_dep = .Some(found_dep)
-            }
         }
 
+        let can_borrow_groups = is_readonly && def.inputs.is_empty()
         let res = StepResult.files_only([])
         let file_count: u64 = 0
 
-        if single_borrow_dep is .Some(bdep) {
-            file_count = step_files[bdep].len()
+        if can_borrow_groups {
+            let dep_indices: Vec<u64> = []
+            for dep_name in def.needs {
+                if name_to_idx.lookup(dep_name) is .Some(dep_i) {
+                    if !step_files[dep_i].is_empty() {
+                        file_count = file_count + step_files[dep_i].len()
+                        dep_indices.push(dep_i)
+                    }
+                }
+            }
             match def.uses {
                 "collect" => {
-                    res = run_collect_step(def, step_files[bdep], scopes, ctx)?
+                    res = if borrow_scope_dep is .Some(sdep) {
+                        run_collect_step_groups(def, step_files, dep_indices, step_scopes[sdep], ctx)?
+                    } else {
+                        run_collect_step_groups(def, step_files, dep_indices, scopes, ctx)?
+                    }
                     if res.site_scope is .Some(ss) {
+                        let build_rel = includes_use_related || groups_mention_related(step_files, dep_indices)
                         index_collected_lists(
                             ss.values,
+                            build_rel,
                             mut ctx.collection_indices,
                             mut ctx.collection_index_ids,
                             mut ctx.collection_url_titles,
@@ -254,29 +311,46 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     }
                 }
                 "redirects" => {
-                    res = run_redirects_step(def, step_files[bdep], scopes, mut ctx)?
+                    res = if borrow_scope_dep is .Some(sdep) {
+                        run_redirects_step_groups(def, step_files, dep_indices, step_scopes[sdep], mut ctx)?
+                    } else {
+                        run_redirects_step_groups(def, step_files, dep_indices, scopes, mut ctx)?
+                    }
                     file_count = res.files.len()
                 }
                 "check-links" => {
-                    res = run_check_links_step(def, step_files[bdep], ctx)?
+                    res = run_check_links_step_groups(def, step_files, dep_indices, ctx)?
                 }
                 "minisearch" => {
-                    res = run_minisearch_step(def, step_files[bdep], scopes, ctx.parallelism)?
+                    res = if borrow_scope_dep is .Some(sdep) {
+                        run_minisearch_step_groups(def, step_files, dep_indices, step_scopes[sdep], ctx.parallelism)?
+                    } else {
+                        run_minisearch_step_groups(def, step_files, dep_indices, scopes, ctx.parallelism)?
+                    }
                     file_count = res.files.len()
                 }
                 "sitemap" => {
-                    res = run_sitemap_step(def, step_files[bdep], scopes, ctx)?
+                    res = if borrow_scope_dep is .Some(sdep) {
+                        run_sitemap_step_groups(def, step_files, dep_indices, step_scopes[sdep], ctx)?
+                    } else {
+                        run_sitemap_step_groups(def, step_files, dep_indices, scopes, ctx)?
+                    }
                     file_count = res.files.len()
                 }
                 _ => {}
             }
-            // Decrement consumer counts and immediately release any finished upstream buffers
+            // Decrement consumer counts and immediately release finished upstream buffers/scopes
             for dep_name in def.needs {
-                if name_to_idx.lookup(dep_name) is .Some(dep_i) {
+                if name_to_idx.get_view(dep_name) is .Some(dep_i) {
                     if remaining_consumers[dep_i] > 0u64 {
                         remaining_consumers[dep_i] = remaining_consumers[dep_i] - 1
                         if remaining_consumers[dep_i] == 0u64 {
                             step_files[dep_i] = []
+                        }
+                    }
+                    if need_sc_here && remaining_scope_consumers[dep_i] > 0u64 {
+                        remaining_scope_consumers[dep_i] = remaining_scope_consumers[dep_i] - 1
+                        if remaining_scope_consumers[dep_i] == 0u64 {
                             step_scopes[dep_i] = ScopeSet.empty()
                         }
                     }
@@ -292,7 +366,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
 
             // Move upstream step files when this is their last consumer; clone only when another step still needs them.
             for dep_name in def.needs {
-                if name_to_idx.lookup(dep_name) is .Some(dep_i) {
+                if name_to_idx.get_view(dep_name) is .Some(dep_i) {
                     let is_last = false
                     if remaining_consumers[dep_i] > 0u64 {
                         remaining_consumers[dep_i] = remaining_consumers[dep_i] - 1
@@ -300,9 +374,14 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                             is_last = true
                         }
                     }
+                    if need_sc_here && remaining_scope_consumers[dep_i] > 0u64 {
+                        remaining_scope_consumers[dep_i] = remaining_scope_consumers[dep_i] - 1
+                        if remaining_scope_consumers[dep_i] == 0u64 {
+                            step_scopes[dep_i] = ScopeSet.empty()
+                        }
+                    }
                     if is_last {
                         let taken = std.mem.take(mut step_files[dep_i])
-                        step_scopes[dep_i] = ScopeSet.empty()
                         if incoming.is_empty() {
                             incoming = move taken
                         } else {
@@ -334,10 +413,12 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     res = run_permalink_step(def, move incoming, scopes, ctx)?
                 }
                 "collect" => {
+                    let build_rel = includes_use_related || files_mention_related(incoming)
                     res = run_collect_step(def, incoming, scopes, ctx)?
                     if res.site_scope is .Some(ss) {
                         index_collected_lists(
                             ss.values,
+                            build_rel,
                             mut ctx.collection_indices,
                             mut ctx.collection_index_ids,
                             mut ctx.collection_url_titles,
@@ -346,10 +427,12 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     }
                 }
                 "paginate" => {
-                    res = run_paginate_step(def, move incoming, scopes, ctx)?
+                    res = run_paginate_step(def, move incoming, scopes, mut ctx)?
+                    file_count = res.files.len()
                 }
                 "liquid" => {
                     ensure_excerpt_cache(mut ctx, incoming)
+                    ensure_word_count_cache(mut ctx, incoming)
                     ensure_include_markdown_sources(mut ctx, incoming)
                     res = run_liquid_step(def, move incoming, scopes, ctx)?
                 }
@@ -363,13 +446,14 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     res = run_headings_step_par(def, move incoming, ctx.parallelism)?
                 }
                 "check-code" => {
-                    res = run_check_code_step(def, move incoming, ctx.parallelism)?
+                    res = run_check_code_step_with_ctx(def, move incoming, ctx)?
                 }
                 "highlight" => {
                     res = run_highlight_step_ctx(def, move incoming, ctx)?
                 }
                 "layout" => {
                     ensure_excerpt_cache(mut ctx, incoming)
+                    ensure_word_count_cache(mut ctx, incoming)
                     ensure_include_markdown_sources(mut ctx, incoming)
                     res = run_layout_step(def, move incoming, scopes, ctx)?
                 }
@@ -397,25 +481,30 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     total_written = total_written + wcount
                     file_count = wcount
                 }
-                _ => {
-                    res = StepResult.files_only(move incoming)
+                other => {
+                    if !def.run_cmd.is_empty() {
+                        fail err("step '${def.name}': 'run:' command steps are not yet implemented in bouze")
+                    }
+                    fail err("step '${def.name}': built-in step '$other' is not yet implemented in bouze")
                 }
             }
         }
 
-        // Propagate step's outputs & scopes ONLY if at least one downstream step depends on this step
+        // Propagate step's outputs & scopes ONLY if at least one downstream step depends on them
         if remaining_consumers[step_idx] > 0u64 {
-            let out_scopes = scopes
+            step_files[step_idx] = move res.files
+        }
+        if remaining_scope_consumers[step_idx] > 0u64 {
+            let out_scopes = move scopes
             if !res.folder_scopes.is_empty() {
                 out_scopes.add_folders(move res.folder_scopes)
             }
             if res.site_scope is .Some(ss) {
-                out_scopes.add_site(ss.source, move ss.values)
+                out_scopes.add_site_scope(move ss)
             }
             if res.default_scope is .Some(ds) {
                 out_scopes.set_default(move ds)
             }
-            step_files[step_idx] = move res.files
             step_scopes[step_idx] = move out_scopes
         }
         steps_run = steps_run + 1
@@ -440,6 +529,32 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
     }
 
     BuildSummary { steps_run, files_written: total_written, elapsed_ms: elapsed, output_dir: ctx.output_dir }
+}
+
+priv fn step_reads_scopes(uses: str, has_site_url: bool) -> bool {
+    match uses {
+        "frontmatter" | "permalink" | "collect" | "paginate" | "liquid" | "markdown" | "layout" | "minisearch" | "sitemap" => true
+        "redirects" => !has_site_url
+        _ => false
+    }
+}
+
+priv fn files_mention_related(files: Vec<VirtualFile>) -> bool {
+    for f in files {
+        if !f.is_binary && has_liquid_syntax(f.text) && f.text.contains("related") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn groups_mention_related(step_files: Vec<Vec<VirtualFile>>, dep_indices: Vec<u64>) -> bool {
+    for dep_i in dep_indices {
+        if files_mention_related(step_files[dep_i]) {
+            return true
+        }
+    }
+    false
 }
 
 /// Match `input_globs` against `disk_files` and read matched files in parallel across workers via `std.sys.Fs`.
@@ -525,6 +640,7 @@ priv fn read_one_disk_file(df: DiskFile) -> VirtualFile needs { std.sys.Fs } fai
 
 priv fn index_collected_lists(
     values: Node,
+    build_related: bool,
     mut indices: Vec<Map<str, u64>>,
     mut index_ids: Map<str, u64>,
     mut url_titles: Map<str, str>,
@@ -532,7 +648,7 @@ priv fn index_collected_lists(
 ) {
     let .Obj(top_entries) = values else { return }
     for te in top_entries {
-        if te.key == "collections" && te.value is .Obj(_) {
+        if build_related && te.key == "collections" && te.value is .Obj(_) {
             related_index = RelatedIndex.from_collections(te.value)
         }
         if te.value is .Obj(colls) {
@@ -581,14 +697,15 @@ priv fn index_collected_lists(
 }
 
 /// Lazily precompute HTML excerpts for every source document in parallel when any include or file uses `excerpt`.
-/// Zero cost on sites that never call the `excerpt` filter.
+/// Zero cost on sites that never call the `excerpt` filter; scans at most once per build.
 priv fn ensure_excerpt_cache(
     mut ctx: BuildContext,
     files: Vec<VirtualFile>,
 ) needs { std.tasks.Tasks } {
-    if !ctx.excerpt_cache.is_empty() || ctx.source_texts.is_empty() {
+    if ctx.checked_excerpts || !ctx.excerpt_cache.is_empty() || ctx.source_texts.is_empty() {
         return
     }
+    ctx.checked_excerpts = true
     let uses_excerpt = false
     for inc in ctx.parsed_includes {
         if inc.has_liquid && (inc.body.contains("| excerpt") || inc.body.contains("|excerpt")) {
@@ -616,7 +733,7 @@ priv fn ensure_excerpt_cache(
     let workers = effective_workers(ctx.parallelism, n, 32u64)
     if workers <= 1u64 {
         for k in keys {
-            if ctx.source_texts.lookup(k) is .Some(raw) {
+            if ctx.source_texts.get_view(k) is .Some(raw) {
                 ctx.excerpt_cache.insert(k.clone(), compute_excerpt_from_source(raw))
             }
         }
@@ -632,13 +749,72 @@ priv fn ensure_excerpt_cache(
         let base = chunk_idx * cl
         for j in 0..chunk.len() {
             let gi = base + j
-            if ctx.source_texts.lookup(keys[gi]) is .Some(raw) {
+            if ctx.source_texts.get_view(keys[gi]) is .Some(raw) {
                 chunk[j] = compute_excerpt_from_source(raw)
             }
         }
     })
     for i in 0..n {
-        ctx.excerpt_cache.insert(keys[i].clone(), excerpts[i].clone())
+        ctx.excerpt_cache.insert(keys[i].clone(), std.mem.take(mut excerpts[i]))
+    }
+}
+
+/// Lazily precompute body word counts (stripping front matter) for every source document when any template uses `reading_time`.
+priv fn ensure_word_count_cache(
+    mut ctx: BuildContext,
+    files: Vec<VirtualFile>,
+) needs { std.tasks.Tasks } {
+    if ctx.checked_word_counts || !ctx.word_count_cache.is_empty() || ctx.source_texts.is_empty() {
+        return
+    }
+    ctx.checked_word_counts = true
+    let uses_rt = false
+    for inc in ctx.parsed_includes {
+        if inc.has_liquid && inc.body.contains("reading_time") {
+            uses_rt = true
+            break
+        }
+    }
+    if !uses_rt {
+        for f in files {
+            if !f.is_binary && has_liquid_syntax(f.text) && f.text.contains("reading_time") {
+                uses_rt = true
+                break
+            }
+        }
+    }
+    if !uses_rt {
+        return
+    }
+
+    let keys: Vec<str> = Vec.with_capacity(ctx.source_texts.len())
+    for k in ctx.source_texts.keys_view() {
+        keys.push(k.clone())
+    }
+    let n = keys.len()
+    let workers = effective_workers(ctx.parallelism, n, 32u64)
+    if workers <= 1u64 {
+        for k in keys {
+            if ctx.source_texts.get_view(k) is .Some(raw) {
+                ctx.word_count_cache.insert(k.clone(), count_source_body_words(raw))
+            }
+        }
+        return
+    }
+
+    let counts: Vec<u64> = Vec.filled(n, 0u64)
+    let cl = par_chunk_len(ctx.parallelism, workers, n)
+    std.tasks.par_for_chunks_mut(mut counts, cl, |chunk_idx, mut chunk| {
+        let base = chunk_idx * cl
+        for j in 0..chunk.len() {
+            let gi = base + j
+            if ctx.source_texts.get_view(keys[gi]) is .Some(raw) {
+                chunk[j] = count_source_body_words(raw)
+            }
+        }
+    })
+    for i in 0..n {
+        ctx.word_count_cache.insert(keys[i].clone(), counts[i])
     }
 }
 
@@ -648,6 +824,10 @@ priv fn ensure_include_markdown_sources(
     mut ctx: BuildContext,
     files: Vec<VirtualFile>,
 ) needs { std.sys.Fs } {
+    if ctx.checked_include_md {
+        return
+    }
+    ctx.checked_include_md = true
     let uses_inc_md = false
     for inc in ctx.parsed_includes {
         if inc.has_liquid && inc.body.contains("include_markdown") {

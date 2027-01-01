@@ -16,6 +16,17 @@ pub fn run_redirects_step(
     scopes: ScopeSet,
     mut ctx: BuildContext,
 ) -> StepResult needs { std.sys.Fs } fails { BouzeError } {
+    run_redirects_step_groups(def, [files.clone()], [0u64], scopes, mut ctx)?
+}
+
+/// Zero-clone multi-dependency variant of `uses: redirects`.
+pub fn run_redirects_step_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    scopes: ScopeSet,
+    mut ctx: BuildContext,
+) -> StepResult needs { std.sys.Fs } fails { BouzeError } {
     let data_file = if def.with_opts.obj_get("data") is .Some(.Str(s)) { s } else { "" }
     let manifest_path = if def.with_opts.obj_get("manifest") is .Some(.Str(s)) { s } else { "" }
 
@@ -49,6 +60,43 @@ pub fn run_redirects_step(
         }
     }
 
+    // Validate duplicate `from` entries and redirect cycles
+    let exact_from_to: Map<str, str> = Map.new()
+    let seen_prefix_from: Set<str> = Set.new()
+    for e in entries {
+        if e.is_prefix {
+            if seen_prefix_from.contains(e.from) {
+                fail err("redirects: duplicate prefix redirect from '${e.from}*'")
+            }
+            if e.from == e.to {
+                fail err("redirects: prefix redirect '${e.from}*' redirects to itself")
+            }
+            seen_prefix_from.insert(e.from.clone())
+        } else {
+            let nf = normalize_url(e.from)
+            let nt = normalize_url(e.to)
+            if exact_from_to.contains(nf) {
+                fail err("redirects: duplicate redirect from '${e.from}'")
+            }
+            if nf == nt {
+                fail err("redirects: '${e.from}' redirects to itself")
+            }
+            exact_from_to.insert(move nf, move nt)
+        }
+    }
+    // Check redirect cycles (A -> B -> ... -> A)
+    for start in exact_from_to.keys_view() {
+        let visited: Set<str> = Set.new()
+        let cur = start.clone()
+        while exact_from_to.get_view(cur) is .Some(next) {
+            if visited.contains(cur) {
+                fail err("redirects: redirect cycle involving '$start'")
+            }
+            visited.insert(cur.clone())
+            cur = next.to_owned()
+        }
+    }
+
     // Sort entries by `from` ascending (matching Douze's RedirectsStep)
     entries.sort_by { a, b => cmp_str(a.from, b.from) }
 
@@ -61,26 +109,50 @@ pub fn run_redirects_step(
     }
     let site_root = if site_url.ends_with("/") { site_url[0..site_url.len() - 1].clone() } else { site_url }
 
+    // Pre-collect existing site paths and normalized HTML URLs ONCE (eliminating O(P * N) normalize_url calls!)
+    let has_prefix = false
+    for e in entries {
+        if e.is_prefix {
+            has_prefix = true
+            break
+        }
+    }
+    let existing_paths: Set<str> = Set.new()
+    let html_urls: Vec<str> = []
+    for dep_i in dep_indices {
+        for f in step_files[dep_i] {
+            existing_paths.insert(f.path.clone())
+            if has_prefix && f.path.ends_with(".html") {
+                html_urls.push(normalize_url(f.path))
+            }
+        }
+    }
+
     let outputs: Vec<VirtualFile> = []
 
     for e in entries {
         if e.is_prefix {
             ctx.redirect_prefixes.push(e.from.clone())
-            // Expand prefix redirect for every existing page under `to`
-            for f in files {
-                let norm = normalize_url(f.path)
-                if f.path.ends_with(".html") && norm.starts_with(e.to) {
-                    let tail = norm[e.to.len()..norm.len()].clone()
+            // Expand prefix redirect for every existing HTML page under `to`
+            for norm in html_urls {
+                if norm.starts_with(e.to) {
+                    let tail: view str = norm[e.to.len()..norm.len()]
                     let old_url = "${e.from}$tail"
                     let stub_path = redirect_stub_path(old_url)
+                    if existing_paths.contains(stub_path) {
+                        continue
+                    }
                     let stub_html = build_redirect_stub_html(stub_path, norm, site_root, .None)
-                    ctx.redirect_froms.push(old_url.clone())
+                    ctx.redirect_froms.push(move old_url)
                     outputs.push(VirtualFile.from_text(stub_path, "", stub_html, Metadata.new(vpath_get_dir(stub_path)), .None))
                 }
             }
         } else {
-            ctx.redirect_froms.push(e.from.clone())
             let stub_path = redirect_stub_path(e.from)
+            if existing_paths.contains(stub_path) {
+                fail err("redirects: '${e.from}' collides with existing site page '$stub_path'")
+            }
+            ctx.redirect_froms.push(e.from.clone())
             let stub_html = build_redirect_stub_html(stub_path, e.to, site_root, e.fragments)
             outputs.push(VirtualFile.from_text(stub_path, "", stub_html, Metadata.new(vpath_get_dir(stub_path)), .None))
         }
@@ -121,6 +193,37 @@ priv fn redirect_stub_path(from_url: str) -> str {
     }
 }
 
+/// Escape characters that are unsafe inside single-quoted HTML attributes or `<script>` tags (`'`, `<`, `>`, `&`)
+/// using valid JSON Unicode escapes (matching .NET's `JavaScriptEncoder.Default` used by Douze's `NodeJson.ToText`).
+priv fn escape_json_for_sq_attr(json: str) -> str {
+    let raw = std.bytes.of_str(json)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let seg: u64 = 0
+    for i in 0..n {
+        let b = raw[i]
+        let esc = match b {
+            '\'' => "\\u0027"
+            '<' => "\\u003c"
+            '>' => "\\u003e"
+            '&' => "\\u0026"
+            _ => ""
+        }
+        if !esc.is_empty() {
+            if i > seg { out.push_bytes(raw[seg..i]) }
+            out.push_str(esc)
+            seg = i + 1
+        }
+    }
+    if seg == 0u64 {
+        return json.clone()
+    }
+    if seg < n {
+        out.push_bytes(raw[seg..n])
+    }
+    out.to_str() ?? json.clone()
+}
+
 priv fn build_redirect_stub_html(stub_path: str, to_url: str, site_root: str, fragments: Option<Node>) -> str {
     let rel_url = vpath_relative_url(stub_path, to_url)
     let canonical = if to_url.contains("://") {
@@ -143,7 +246,7 @@ priv fn build_redirect_stub_html(stub_path: str, to_url: str, site_root: str, fr
             let r_path = vpath_relative_url(stub_path, t_path)
             rel_frags.obj_set(fe.key, .Str("$r_path$t_hash"))
         }
-        let j = rel_frags.to_json()
+        let j = escape_json_for_sq_attr(rel_frags.to_json())
         data_frags = " data-fragments='$j'"
     }
 

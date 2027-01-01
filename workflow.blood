@@ -241,6 +241,57 @@ pub fn load_workflow_yaml(text: str, source_file: str) -> LoadedWorkflow fails {
     LoadedWorkflow { site, markdown: md_opts, workflow: wf }
 }
 
+priv fn is_workflow_steps_excerpt(root: Node) -> bool {
+    let .Obj(entries) = root else { return false }
+    if entries.is_empty() { return false }
+    for e in entries {
+        if e.key == "site" || e.key == "vars" || e.key == "markdown" || e.key == "steps" {
+            return false
+        }
+        let .Obj(fields) = e.value else { return false }
+        let has_marker = false
+        for f in fields {
+            if f.key == "uses" || f.key == "run" || f.key == "needs" || f.key == "inputs" {
+                has_marker = true
+                break
+            }
+        }
+        if !has_marker {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate a `bouze.yml` / `douze.yml` documentation snippet (schema only, no DAG `needs` check,
+/// and bare `steps:` excerpts are accepted as the content of `steps:`, matching Douze `WorkflowSnippet`).
+pub fn validate_workflow_snippet(text: str, source_file: str) fails { BouzeError } {
+    let root = parse_yaml(text)?
+    let site = SiteOptions.default()
+    let md_opts = MarkdownOptions.default()
+    let steps: Vec<StepDefinition> = []
+
+    match root {
+        .Null => return ()
+        .Obj(entries) => {
+            if is_workflow_steps_excerpt(root) {
+                parse_steps_section(root, mut steps)?
+                return ()
+            }
+            for e in entries {
+                match e.key {
+                    "site" => parse_site_section(e.value, mut site)?
+                    "vars" => {}
+                    "markdown" => parse_markdown_section(e.value, mut md_opts)?
+                    "steps" => parse_steps_section(e.value, mut steps)?
+                    other => fail err("$source_file: unknown top-level key '$other'; expected 'site', 'vars', 'markdown' or 'steps'")
+                }
+            }
+        }
+        _ => fail err("$source_file: workflow file must be a YAML mapping")
+    }
+}
+
 priv fn parse_site_section(val: Node, mut site: SiteOptions) fails { BouzeError } {
     let .Obj(entries) = val else {
         fail err("'site' must be a mapping")

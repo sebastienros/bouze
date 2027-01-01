@@ -1,35 +1,92 @@
 namespace bouze
 
+/// Pre-compiled brace-free glob pattern for allocation-free matching.
+pub enum CompiledGlob {
+    Exact(str),
+    /// Matches `**/*.ext` (any path ending with the literal suffix, e.g. `.html`, `.md`).
+    Suffix(str),
+    /// Matches `prefix/**` (exact `prefix` or starting with `prefix/`).
+    PrefixAny(str),
+    /// General pre-split segment pattern.
+    Segments(Vec<str>),
+}
+
 /// A single compiled glob rule (with optional leading `!` negation).
 pub struct GlobRule {
     pub negated: bool,
-    pub expanded: Vec<str>,
+    pub patterns: Vec<CompiledGlob>,
 }
 
 /// Ordered list of glob rules: a path matches if it matches an inclusion rule and is not excluded by a later `!` rule.
 pub struct GlobSet {
     pub rules: Vec<GlobRule>,
+    pub has_positive: bool,
+    pub has_segments: bool,
 }
 
 pub fn GlobSet.empty() -> GlobSet {
-    GlobSet { rules: [] }
+    GlobSet { rules: [], has_positive: false, has_segments: false }
 }
 
 pub fn GlobSet.is_empty(gs: GlobSet) -> bool {
     gs.rules.is_empty()
 }
 
+priv fn has_glob_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' || b == '[' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_glob_pat(pat: str) -> CompiledGlob {
+    if !has_glob_meta(pat) {
+        return .Exact(pat.clone())
+    }
+    // Fast path: `**/*<literal>` (e.g. `**/*.html`, `**/*.md`)
+    if pat.starts_with("**/*") && pat.len() > 4u64 {
+        let suffix: view str = pat[4..pat.len()]
+        if !suffix.contains("/") && !has_glob_meta(suffix) {
+            return .Suffix(suffix.to_owned())
+        }
+    }
+    // Fast path: `<literal>/**` (e.g. `_content/**`)
+    if pat.ends_with("/**") && pat.len() > 3u64 {
+        let prefix: view str = pat[0..pat.len() - 3]
+        if !has_glob_meta(prefix) {
+            return .PrefixAny(prefix.to_owned())
+        }
+    }
+    .Segments(split_glob_segs(pat))
+}
+
 pub fn GlobSet.parse(patterns: Vec<str>) -> GlobSet {
-    let rules: Vec<GlobRule> = []
+    let rules: Vec<GlobRule> = Vec.with_capacity(patterns.len())
+    let has_positive = false
+    let has_segments = false
     for raw in patterns {
         let negated = raw.starts_with("!")
+        if !negated {
+            has_positive = true
+        }
         let pat = if negated { raw[1..raw.len()].clone() } else { raw.clone() }
         // Strip leading `/` for matching against relative paths
         let clean = if pat.starts_with("/") { pat[1..pat.len()].clone() } else { move pat }
         let expanded = expand_braces(clean)
-        rules.push(GlobRule { negated, expanded })
+        let compiled: Vec<CompiledGlob> = Vec.with_capacity(expanded.len())
+        for e in expanded {
+            let c = compile_glob_pat(e)
+            if c is .Segments(_) {
+                has_segments = true
+            }
+            compiled.push(move c)
+        }
+        rules.push(GlobRule { negated, patterns: move compiled })
     }
-    GlobSet { rules }
+    GlobSet { rules, has_positive, has_segments }
 }
 
 /// Expand `{a,b,c}` brace groups (supports single or nested braces).
@@ -90,20 +147,27 @@ pub fn GlobSet.is_match(gs: GlobSet, path: str) -> bool {
     if gs.rules.is_empty() {
         return true
     }
-    let rel = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
-    // If all rules are negated, start matched; otherwise start unmatched.
-    let has_positive = false
-    for r in gs.rules {
-        if !r.negated {
-            has_positive = true
-            break
-        }
+    let rel: view str = if path.starts_with("/") { path[1..path.len()] } else { path[0..path.len()] }
+    let t_start: u64 = if path.starts_with("/") && !rel.is_empty() { 1u64 } else { 0u64 }
+    let t_segs: Vec<view str> = if gs.has_segments && !rel.is_empty() {
+        std.text.split_views(path, "/")
+    } else {
+        []
     }
-    let matched = !has_positive
+    let matched = !gs.has_positive
     for rule in gs.rules {
+        // Skip rule if it cannot change current `matched` state
+        if rule.negated && !matched { continue }
+        if !rule.negated && matched { continue }
         let hit = false
-        for pat in rule.expanded {
-            if glob_match_str(pat, rel) {
+        for pat in rule.patterns {
+            let ok = match pat {
+                .Exact(lit) => rel == lit
+                .Suffix(suf) => !rel.is_empty() && rel.ends_with(suf)
+                .PrefixAny(pre) => rel == pre || (rel.len() > pre.len() && rel.starts_with(pre) && rel.byte(pre.len()) == '/')
+                .Segments(p_segs) => match_segs_views(p_segs, 0, t_segs, t_start)
+            }
+            if ok {
                 hit = true
                 break
             }
@@ -118,8 +182,8 @@ pub fn GlobSet.is_match(gs: GlobSet, path: str) -> bool {
 /// Match a single brace-free glob pattern against a relative path (using `/` separators).
 pub fn glob_match_str(pat: str, text: str) -> bool {
     let p_segs = split_glob_segs(pat)
-    let t_segs = split_glob_segs(text)
-    match_segs(p_segs, 0, t_segs, 0)
+    let t_segs: Vec<view str> = if text.is_empty() { [] } else { std.text.split_views(text, "/") }
+    match_segs_views(p_segs, 0, t_segs, 0)
 }
 
 priv fn split_glob_segs(s: str) -> Vec<str> {
@@ -129,7 +193,7 @@ priv fn split_glob_segs(s: str) -> Vec<str> {
     s.split("/")
 }
 
-priv fn match_segs(p: Vec<str>, pi: u64, t: Vec<str>, ti: u64) -> bool {
+priv fn match_segs_views(p: Vec<str>, pi: u64, t: Vec<view str>, ti: u64) -> bool {
     let pc = pi
     let tc = ti
     while pc < p.len() {
@@ -143,7 +207,7 @@ priv fn match_segs(p: Vec<str>, pi: u64, t: Vec<str>, ti: u64) -> bool {
             }
             let k = tc
             while k <= t.len() {
-                if match_segs(p, pc + 1, t, k) {
+                if match_segs_views(p, pc + 1, t, k) {
                     return true
                 }
                 k = k + 1

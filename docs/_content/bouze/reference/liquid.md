@@ -124,7 +124,7 @@ params: [title]
 </aside>
 ```
 
-```liquid title="_content/guide/example.md"
+```liquid title="_content/guide/example.md" nocheck
 {% callout "tip", title: "Shortcut" %}
 Use **shortcodes** for reusable components.
 {% endcallout %}

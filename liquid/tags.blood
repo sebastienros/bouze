@@ -873,6 +873,11 @@ test "douze tags: error, warn, markdown, slot, include_markdown, and raw regions
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }
@@ -996,6 +1001,11 @@ test "douze shortcodes: inline, block, display inline, params shadowing, nesting
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }

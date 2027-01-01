@@ -13,6 +13,17 @@ pub fn run_sitemap_step(
     scopes: ScopeSet,
     ctx: BuildContext,
 ) -> StepResult fails { BouzeError } {
+    run_sitemap_step_groups(def, [files.clone()], [0u64], scopes, ctx)?
+}
+
+/// Zero-clone multi-dependency variant of `uses: sitemap`.
+pub fn run_sitemap_step_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    scopes: ScopeSet,
+    ctx: BuildContext,
+) -> StepResult fails { BouzeError } {
     let out_raw = if def.with_opts.obj_get("output") is .Some(.Str(s)) && !s.is_empty() { s } else { "sitemap.xml" }
     let out_path = vpath_file(out_raw)
     let folder = vpath_get_dir(out_path)
@@ -31,9 +42,11 @@ pub fn run_sitemap_step(
 
     let has_sitemap = false
     let has_robots = false
-    for f in files {
-        if f.path == out_path { has_sitemap = true }
-        if f.path == "/robots.txt" { has_robots = true }
+    for dep_i in dep_indices {
+        for f in step_files[dep_i] {
+            if f.path == out_path { has_sitemap = true }
+            if f.path == "/robots.txt" { has_robots = true }
+        }
     }
 
     let outputs: Vec<VirtualFile> = []
@@ -41,22 +54,28 @@ pub fn run_sitemap_step(
     if !has_sitemap {
         let rows: Vec<SitemapRow> = []
         let not_found_idx = "${folder}404/index.html"
-        for f in files {
-            if !f.path.ends_with(".html") { continue }
-            if !f.path.starts_with(folder) { continue }
-            if f.path.ends_with("/404.html") || f.path == not_found_idx { continue }
-            if scopes.resolve(f.metadata, "sitemap", .None) == .Some(.Bool(false)) { continue }
-            if scopes.resolve(f.metadata, "noindex", .None) == .Some(.Bool(true)) { continue }
-            if f.metadata.get_own("redirect") is .Some(.Str(r)) && !r.is_empty() { continue }
-            if scopes.resolve(f.metadata, "robots", .None) is .Some(.Str(rb)) {
-                let low = to_ascii_lower(rb)
-                if low.contains("noindex") || low.contains("none") { continue }
-            }
+        for dep_i in dep_indices {
+            for f in step_files[dep_i] {
+                if !f.path.ends_with(".html") { continue }
+                if !f.path.starts_with(folder) { continue }
+                if f.path.ends_with("/404.html") || f.path == not_found_idx { continue }
+                if scopes.resolve_bool(f.metadata, "sitemap") == .Some(false) { continue }
+                if scopes.resolve_bool(f.metadata, "noindex") == .Some(true) { continue }
+                if f.metadata.has_own("redirect") {
+                    if f.metadata.get_own("redirect") is .Some(.Str(r)) && !r.is_empty() { continue }
+                }
+                if scopes.has_non_null(f.metadata, "robots") {
+                    if scopes.resolve(f.metadata, "robots", .None) is .Some(.Str(rb)) {
+                        let low = to_ascii_lower(rb)
+                        if low.contains("noindex") || low.contains("none") { continue }
+                    }
+                }
 
-            let norm = normalize_url(f.path)
-            let loc = "$site_root$norm"
-            let lastmod = resolve_sitemap_lastmod(f.metadata, scopes)
-            rows.push(SitemapRow { loc, lastmod })
+                let norm = normalize_url(f.path)
+                let loc = "$site_root$norm"
+                let lastmod = resolve_sitemap_lastmod(f.metadata)
+                rows.push(SitemapRow { loc, lastmod })
+            }
         }
 
         rows.sort_by { a, b => cmp_str(a.loc, b.loc) }
@@ -88,23 +107,41 @@ pub fn run_sitemap_step(
     StepResult.files_only(move outputs)
 }
 
-/// Resolve lastmod from `lastmod`, `updated`, `page.updated`, or `date` (never `page.date` file mtime).
-priv fn resolve_sitemap_lastmod(meta: Metadata, scopes: ScopeSet) -> str {
-    if meta.get_own("lastmod") is .Some(v) && v.as_date() is .Some(dt) {
-        return format_sitemap_dt(dt)
-    }
-    if meta.get_own("updated") is .Some(v) && v.as_date() is .Some(dt) {
-        return format_sitemap_dt(dt)
-    }
-    if meta.get_own("page") is .Some(p) {
-        if p.obj_get("updated") is .Some(v) && v.as_date() is .Some(dt) {
-            return format_sitemap_dt(dt)
+/// Resolve lastmod from `lastmod`, `updated`, `page.updated`, or `date` without cloning `page` objects.
+priv fn resolve_sitemap_lastmod(meta: Metadata) -> str {
+    let .Obj(entries) = meta.own else { return "" }
+    let lastmod_dt: Option<DateTimeOffset> = .None
+    let updated_dt: Option<DateTimeOffset> = .None
+    let page_upd_dt: Option<DateTimeOffset> = .None
+    let date_dt: Option<DateTimeOffset> = .None
+    for e in entries {
+        match e.key {
+            "lastmod" => {
+                if e.value.as_date() is .Some(dt) { lastmod_dt = .Some(dt) }
+            }
+            "updated" => {
+                if e.value.as_date() is .Some(dt) { updated_dt = .Some(dt) }
+            }
+            "page" => {
+                if e.value is .Obj(p_entries) {
+                    for pe in p_entries {
+                        if pe.key == "updated" {
+                            if pe.value.as_date() is .Some(dt) { page_upd_dt = .Some(dt) }
+                            break
+                        }
+                    }
+                }
+            }
+            "date" => {
+                if e.value.as_date() is .Some(dt) { date_dt = .Some(dt) }
+            }
+            _ => {}
         }
     }
-    if meta.get_own("date") is .Some(v) && v.as_date() is .Some(dt) {
-        return format_sitemap_dt(dt)
-    }
-    let _ = scopes
+    if lastmod_dt is .Some(dt) { return format_sitemap_dt(dt) }
+    if updated_dt is .Some(dt) { return format_sitemap_dt(dt) }
+    if page_upd_dt is .Some(dt) { return format_sitemap_dt(dt) }
+    if date_dt is .Some(dt) { return format_sitemap_dt(dt) }
     ""
 }
 

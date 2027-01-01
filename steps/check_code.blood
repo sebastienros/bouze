@@ -37,35 +37,109 @@ pub fn run_check_markdown_step(
 
 priv fn check_one_markdown_file(f: VirtualFile, match_set: GlobSet) fails { BouzeError } {
     if f.is_binary || !match_set.is_match(f.path) { return }
-    let lines = split_lines_keep_nl(f.text)
+    let src = f.text
+    let n = src.len()
     let in_fence = false
     let fence_ch: u8 = 0u8
     let fence_len: u64 = 0
+    let fence_bq: u64 = 0
     let open_line: u64 = 0
-    for idx in 0..lines.len() {
-        let line = lines[idx]
-        let s: u64 = 0
-        while s < line.len() && s < 3 && line.byte(s) == ' ' { s = s + 1 }
+    let in_html_comment = false
+    let line_num: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        line_num = line_num + 1
+        let nl_opt: Option<u64> = try { src.find_from("\n", pos)? }
+        let line_end = if nl_opt is .Some(nl) { nl } else { n }
+        let end_trim = if line_end > pos && src.byte(line_end - 1) == '\r' { line_end - 1 } else { line_end }
+        let line: view str = src[pos..end_trim]
+        pos = if nl_opt is .Some(nl) { nl + 1 } else { n }
+
         if !in_fence {
-            if s < line.len() && (line.byte(s) == '`' || line.byte(s) == '~') {
-                let ch = line.byte(s)
-                let k = s
+            if in_html_comment {
+                if line.contains("-->") {
+                    in_html_comment = false
+                }
+                continue
+            }
+            // Strip optional blockquote prefixes `>` (with up to 3 leading spaces)
+            let s: u64 = 0
+            let bq: u64 = 0
+            while s < line.len() {
+                let sp = s
+                while sp < line.len() && sp - s < 3 && line.byte(sp) == ' ' { sp = sp + 1 }
+                if sp < line.len() && line.byte(sp) == '>' {
+                    bq = bq + 1
+                    s = sp + 1
+                    if s < line.len() && line.byte(s) == ' ' { s = s + 1 }
+                } else {
+                    break
+                }
+            }
+            // Count leading spaces (4+ spaces or leading tab = indented code block, NOT a fence)
+            let sp = s
+            while sp < line.len() && line.byte(sp) == ' ' { sp = sp + 1 }
+            if sp - s >= 4 || (sp < line.len() && line.byte(sp) == '\t') {
+                continue
+            }
+            // Track multi-line HTML comments
+            if line[sp..line.len()].starts_with("<!--") {
+                if !line[sp + 4..line.len()].contains("-->") {
+                    in_html_comment = true
+                }
+                continue
+            }
+            if sp < line.len() && (line.byte(sp) == '`' || line.byte(sp) == '~') {
+                let ch = line.byte(sp)
+                let k = sp
                 while k < line.len() && line.byte(k) == ch { k = k + 1 }
-                if k - s >= 3 {
-                    let info = line[k..line.len()].trim()
+                if k - sp >= 3 {
+                    let info: view str = line[k..line.len()]
                     if ch != '`' || !info.contains("`") {
                         in_fence = true
                         fence_ch = ch
-                        fence_len = k - s
-                        open_line = idx + 1
+                        fence_len = k - sp
+                        fence_bq = bq
+                        open_line = line_num
                     }
                 }
             }
         } else {
-            let k = s
-            while k < line.len() && line.byte(k) == fence_ch { k = k + 1 }
-            if k - s >= fence_len && line[k..line.len()].trim().is_empty() {
+            let s: u64 = 0
+            let bq: u64 = 0
+            while s < line.len() && bq < fence_bq {
+                let sp = s
+                while sp < line.len() && sp - s < 3 && line.byte(sp) == ' ' { sp = sp + 1 }
+                if sp < line.len() && line.byte(sp) == '>' {
+                    bq = bq + 1
+                    s = sp + 1
+                    if s < line.len() && line.byte(s) == ' ' { s = s + 1 }
+                } else {
+                    break
+                }
+            }
+            // Leaving a blockquote implicitly closes any fence opened inside that blockquote
+            if bq < fence_bq {
                 in_fence = false
+                continue
+            }
+            let sp = s
+            while sp < line.len() && sp - s < 3 && line.byte(sp) == ' ' { sp = sp + 1 }
+            let k = sp
+            while k < line.len() && line.byte(k) == fence_ch { k = k + 1 }
+            if k - sp >= fence_len {
+                let tail_blank = true
+                for t in k..line.len() {
+                    let tb = line.byte(t)
+                    if tb != ' ' && tb != '\t' {
+                        tail_blank = false
+                        break
+                    }
+                }
+                if tail_blank {
+                    in_fence = false
+                }
             }
         }
     }
@@ -74,13 +148,26 @@ priv fn check_one_markdown_file(f: VirtualFile, match_set: GlobSet) fails { Bouz
     }
 }
 
-/// `uses: check-code`: validates code blocks in HTML pages (JSON, YAML, TOML, and `bouze.yml` workflow schemas).
+/// `uses: check-code`: validates code blocks in HTML pages (JSON, YAML, TOML, XML, Liquid, and `bouze.yml`/`douze.yml` workflow schemas).
 pub fn run_check_code_step(
     def: StepDefinition,
     move files: Vec<VirtualFile>,
     parallelism: u64,
 ) -> StepResult needs { std.sys.Stdio, std.tasks.Tasks } fails { BouzeError } {
-    let warnings = check_code_validate_files_par(def, files, parallelism)?
+    let warnings = check_code_validate_files_par(def, files, parallelism, douze_parser_options())?
+    for w in warnings {
+        std.sys.Stdio.eprintln("warn: $w")
+    }
+    StepResult.files_only(move files)
+}
+
+pub fn run_check_code_step_with_ctx(
+    def: StepDefinition,
+    move files: Vec<VirtualFile>,
+    ctx: BuildContext,
+) -> StepResult needs { std.sys.Stdio, std.tasks.Tasks } fails { BouzeError } {
+    let lopts = douze_parser_options_for_ctx(ctx)
+    let warnings = check_code_validate_files_par(def, files, ctx.parallelism, lopts)?
     for w in warnings {
         std.sys.Stdio.eprintln("warn: $w")
     }
@@ -91,13 +178,14 @@ pub fn check_code_validate_files(
     def: StepDefinition,
     files: Vec<VirtualFile>,
 ) -> Vec<str> needs { std.tasks.Tasks } fails { BouzeError } {
-    check_code_validate_files_par(def, files, 0u64)?
+    check_code_validate_files_par(def, files, 0u64, douze_parser_options())?
 }
 
 pub fn check_code_validate_files_par(
     def: StepDefinition,
     files: Vec<VirtualFile>,
     parallelism: u64,
+    liquid_opts: liquid.ParserOptions,
 ) -> Vec<str> needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
@@ -126,7 +214,7 @@ pub fn check_code_validate_files_par(
                 continue
             }
             if !f.text.contains("<pre") { continue }
-            check_html_code_fences(f.path, f.text, skip_word, warn_only, mut warnings)?
+            check_html_code_fences(f.path, f.text, skip_word, warn_only, liquid_opts, mut warnings)?
         }
         return warnings
     }
@@ -140,7 +228,7 @@ pub fn check_code_validate_files_par(
                 continue
             }
             if !f.text.contains("<pre") { continue }
-            let r = try { check_html_code_fences(f.path, f.text, skip_word, warn_only, mut local_warns)? }
+            let r = try { check_html_code_fences(f.path, f.text, skip_word, warn_only, liquid_opts, mut local_warns)? }
             if r is .Err(ev) {
                 return (local_warns, Option.Some(ev.msg.clone()))
             }
@@ -160,28 +248,112 @@ pub fn check_code_validate_files_par(
     warnings
 }
 
-priv fn check_html_code_fences(page_path: str, html: str, skip_word: str, warn_only: bool, mut warnings: Vec<str>) fails { BouzeError } {
-    let i: u64 = 0
-    while i < html.len() {
-        let start_opt: Option<u64> = try { html.find_from("<pre><code", i)? }
-        let .Some(ps) = start_opt else { break }
-        let gt_opt: Option<u64> = try { html.find_from(">", ps + 10)? }
-        let .Some(gt) = gt_opt else { break }
-        let close_opt: Option<u64> = try { html.find_from("</code></pre>", gt + 1)? }
-        let .Some(ce) = close_opt else { break }
+priv fn validate_xml_syntax(text: str) -> bool {
+    let sc = xml.Scanner.new()
+    sc.push(std.bytes.of_str(text))
+    sc.finish()
+    let stack: Vec<str> = []
+    loop {
+        let step_opt: Option<xml.Step> = try { sc.next()? }
+        let .Some(step) = step_opt else { return false }
+        match step {
+            .Eof | .NeedMore => break
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        stack.push(std.text.from_utf8_lossy(token.local(buf)))
+                    }
+                    .EndTag => {
+                        let expected = std.text.from_utf8_lossy(token.local(buf))
+                        if stack.is_empty() { return false }
+                        let popped = try { stack.pop()? } catch { _ => "" }
+                        if popped != expected { return false }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    stack.is_empty()
+}
 
-        let attrs = html[ps + 10..gt].clone()
+priv fn meta_has_token(meta: str, token: str) -> bool {
+    if token.is_empty() || meta.is_empty() { return false }
+    let tlen = token.len()
+    let n = meta.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (meta.byte(i) == ' ' || meta.byte(i) == '\t' || meta.byte(i) == '\n' || meta.byte(i) == '\r') {
+            i = i + 1
+        }
+        let start = i
+        while i < n && meta.byte(i) != ' ' && meta.byte(i) != '\t' && meta.byte(i) != '\n' && meta.byte(i) != '\r' {
+            i = i + 1
+        }
+        if i - start == tlen && meta[start..i] == token {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_code_lang_from_class(cls: str) -> str {
+    let n = cls.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (cls.byte(i) == ' ' || cls.byte(i) == '\t') { i = i + 1 }
+        let start = i
+        while i < n && cls.byte(i) != ' ' && cls.byte(i) != '\t' { i = i + 1 }
+        if i > start + 9 && cls[start..i].starts_with("language-") {
+            return to_ascii_lower(cls[start + 9..i].clone())
+        }
+    }
+    ""
+}
+
+priv fn check_html_code_fences(
+    page_path: str,
+    html: str,
+    skip_word: str,
+    warn_only: bool,
+    liquid_opts: liquid.ParserOptions,
+    mut warnings: Vec<str>,
+) fails { BouzeError } {
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<pre", i)? }
+        let .Some(ps) = lt_opt else { break }
+        if !match_html_open_tag_ci(html, ps, "pre") {
+            i = ps + 4
+            continue
+        }
+        let .Some(pre_gt) = find_html_tag_end(html, ps + 4) else { break }
+        // Advance past whitespace between `<pre ...>` and `<code ...>`
+        let code_pos = pre_gt + 1
+        while code_pos < n && (html.byte(code_pos) == ' ' || html.byte(code_pos) == '\t' || html.byte(code_pos) == '\n' || html.byte(code_pos) == '\r') {
+            code_pos = code_pos + 1
+        }
+        if !match_html_open_tag_ci(html, code_pos, "code") {
+            i = pre_gt + 1
+            continue
+        }
+        let .Some(code_gt) = find_html_tag_end(html, code_pos + 5) else { break }
+        let .Some(ce) = find_html_close_tag_ci(html, "code", code_gt + 1) else { break }
+
+        let attrs: view str = html[code_pos + 5..code_gt]
         let cls = extract_html_attr(attrs, "class")
         let meta = extract_html_attr(attrs, "data-meta")
-        let lang = if cls.starts_with("language-") { to_ascii_lower(cls[9..cls.len()].clone()) } else { "" }
-        let raw_code = html_decode_basic(html[gt + 1..ce].clone())
+        let lang = extract_code_lang_from_class(cls)
+        let raw_code = html_decode_basic(html[code_gt + 1..ce].clone())
 
-        let skip = (!skip_word.is_empty() && meta.contains(skip_word))
-            || meta.contains("no-check")
-            || meta.contains("invalid")
+        let skip = meta_has_token(meta, skip_word)
+            || meta_has_token(meta, "no-check")
+            || meta_has_token(meta, "invalid")
         if !skip && !raw_code.trim().is_empty() {
             let err_msg: str = ""
-            if lang == "json" {
+            if lang == "json" || lang == "webmanifest" {
                 let res: Option<Node> = try { parse_json(raw_code)? }
                 if res is .None {
                     err_msg = "invalid json fence"
@@ -191,10 +363,24 @@ priv fn check_html_code_fences(page_path: str, html: str, skip_word: str, warn_o
                 if res is .None {
                     err_msg = "invalid toml fence"
                 }
+            } else if lang == "xml" || lang == "svg" || lang == "rss" || lang == "atom" || lang == "xsl" || lang == "xslt" {
+                if !validate_xml_syntax(raw_code) {
+                    err_msg = "invalid xml fence"
+                }
+            } else if lang == "liquid" {
+                let lres: Option<liquid.Template> = try { liquid.parse_with(raw_code, liquid_opts)? }
+                if lres is .None {
+                    err_msg = "invalid liquid fence"
+                }
             } else if lang == "yaml" || lang == "yml" {
                 let yres: Option<yaml.Doc> = try { yaml.parse_all(raw_code)? }
                 if yres is .None {
                     err_msg = "invalid yaml fence"
+                } else if meta.contains("bouze.yml") || meta.contains("douze.yml") {
+                    let wf_res = try { validate_workflow_snippet(raw_code, page_path)? }
+                    if wf_res is .Err(e) {
+                        err_msg = "invalid workflow fence: ${e.msg}"
+                    }
                 }
             }
             if !err_msg.is_empty() {
@@ -206,6 +392,7 @@ priv fn check_html_code_fences(page_path: str, html: str, skip_word: str, warn_o
                 }
             }
         }
-        i = ce + 13
+        let pre_end = skip_html_raw_element_end(html, "pre", ce)
+        i = if pre_end > ce { pre_end } else { ce + 7 }
     }
 }

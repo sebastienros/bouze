@@ -34,6 +34,51 @@ pub struct FolderScope {
 pub struct SiteScope {
     pub source: str,
     pub values: Node,
+    /// O(1) key->entry-index lookup tables for large objects (>= 24 keys) at depth 0, 1, or 2.
+    pub obj_indices: Vec<Map<str, u64>>,
+    pub obj_index_paths: Map<str, u64>,
+}
+
+priv fn index_large_obj(
+    path_key: str,
+    entries: [NodeEntry],
+    mut indices: Vec<Map<str, u64>>,
+    mut paths: Map<str, u64>,
+) {
+    if entries.len() < 24u64 {
+        return
+    }
+    let m: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        m.insert(entries[i].key.clone(), i)
+    }
+    let idx = indices.len()
+    indices.push(move m)
+    paths.insert(path_key.clone(), idx)
+}
+
+pub fn SiteScope.new(source: str, move values: Node) -> SiteScope {
+    let indices: Vec<Map<str, u64>> = []
+    let paths: Map<str, u64> = Map.new()
+    if values is .Obj(top) {
+        index_large_obj("", top, mut indices, mut paths)
+        for te in top {
+            if te.value is .Obj(lvl1) {
+                index_large_obj(te.key, lvl1, mut indices, mut paths)
+                for l1 in lvl1 {
+                    if l1.value is .Obj(lvl2) {
+                        index_large_obj("${te.key}\x00${l1.key}", lvl2, mut indices, mut paths)
+                    }
+                }
+            }
+        }
+    }
+    SiteScope {
+        source: source.clone(),
+        values: move values,
+        obj_indices: move indices,
+        obj_index_paths: move paths,
+    }
 }
 
 /// Layered read-only scopes matching Douze's ScopeSet resolution order:
@@ -72,11 +117,28 @@ pub fn ScopeSet.from_settings(move settings_obj: Node) -> ScopeSet {
     }
 }
 
-/// Push a new site scope at highest precedence (front).
+/// Push a new site scope at highest precedence (front), replacing any existing scope from the same `source`.
 pub fn ScopeSet.add_site(mut sc: ScopeSet, source: str, move values: Node) {
-    let next: Vec<SiteScope> = [SiteScope { source: source.clone(), values: move values }]
+    let next: Vec<SiteScope> = [SiteScope.new(source, move values)]
     let prev = std.mem.take(mut sc.site)
     for existing in move prev {
+        if !source.is_empty() && existing.source == source {
+            continue
+        }
+        next.push(move existing)
+    }
+    sc.site = move next
+}
+
+/// Push a pre-built `SiteScope` at highest precedence (front), replacing any existing scope from the same `source`.
+pub fn ScopeSet.add_site_scope(mut sc: ScopeSet, move scope: SiteScope) {
+    let src = scope.source.clone()
+    let next: Vec<SiteScope> = [move scope]
+    let prev = std.mem.take(mut sc.site)
+    for existing in move prev {
+        if !src.is_empty() && existing.source == src {
+            continue
+        }
         next.push(move existing)
     }
     sc.site = move next
@@ -111,7 +173,7 @@ pub fn ScopeSet.set_default(mut sc: ScopeSet, move values: Node) {
     sc.default_scope = .Some(move values)
 }
 
-/// Merge `other` over `sc` (other has higher precedence).
+/// Merge `other` over `sc` (other has higher precedence), deduplicating site scopes by `source`.
 pub fn ScopeSet.merge_over(mut sc: ScopeSet, other: ScopeSet) {
     // Folders: other wins
     if !other.folders.is_empty() {
@@ -120,21 +182,31 @@ pub fn ScopeSet.merge_over(mut sc: ScopeSet, other: ScopeSet) {
     if other.default_scope is .Some(d) {
         sc.default_scope = .Some(d.clone())
     }
-    // Site scopes: prepend other's scopes in order so other.site[0] is highest
+    // Site scopes: prepend other's scopes in order so other.site[0] is highest; deduplicate by source
     if !other.site.is_empty() {
-        let combined: Vec<SiteScope> = []
+        let seen_sources: Set<str> = Set.new()
+        let combined: Vec<SiteScope> = Vec.with_capacity(other.site.len() + sc.site.len())
         for s in other.site {
+            if !s.source.is_empty() {
+                if seen_sources.contains(s.source) { continue }
+                seen_sources.insert(s.source.clone())
+            }
             combined.push(s.clone())
         }
         let prev = std.mem.take(mut sc.site)
         for s in move prev {
+            if !s.source.is_empty() {
+                if seen_sources.contains(s.source) { continue }
+                seen_sources.insert(s.source.clone())
+            }
             combined.push(move s)
         }
         sc.site = move combined
     }
 }
 
-/// Merge `other` over `sc` by moving its owned folders, site scopes, and default scope (zero cloning).
+/// Merge `other` over `sc` by moving its owned folders, site scopes, and default scope (zero cloning),
+/// deduplicating site scopes by `source`.
 pub fn ScopeSet.merge_over_move(mut sc: ScopeSet, move other: ScopeSet) {
     if !other.folders.is_empty() {
         sc.add_folders(move other.folders)
@@ -143,9 +215,21 @@ pub fn ScopeSet.merge_over_move(mut sc: ScopeSet, move other: ScopeSet) {
         sc.default_scope = .Some(move d)
     }
     if !other.site.is_empty() {
-        let combined: Vec<SiteScope> = move other.site
+        let seen_sources: Set<str> = Set.new()
+        let combined: Vec<SiteScope> = Vec.with_capacity(other.site.len() + sc.site.len())
+        for s in move other.site {
+            if !s.source.is_empty() {
+                if seen_sources.contains(s.source) { continue }
+                seen_sources.insert(s.source.clone())
+            }
+            combined.push(move s)
+        }
         let prev = std.mem.take(mut sc.site)
         for s in move prev {
+            if !s.source.is_empty() {
+                if seen_sources.contains(s.source) { continue }
+                seen_sources.insert(s.source.clone())
+            }
             combined.push(move s)
         }
         sc.site = move combined
@@ -241,7 +325,7 @@ pub fn ScopeSet.resolve_dotted(sc: ScopeSet, meta: Metadata, dotted: str, fallba
 }
 
 /// Walk a read-borrowed `Node` down a list of property names, cloning ONLY the final value.
-priv fn walk_node_props(node: Node, props: [str], idx: u64) -> Option<Node> {
+pub fn walk_node_props(node: Node, props: [str], idx: u64) -> Option<Node> {
     if idx >= props.len() {
         return .Some(node.clone())
     }
@@ -337,6 +421,176 @@ priv fn walk_node_list_elem_props(
     }
 }
 
+/// Walk a read-borrowed `SiteScope` using its O(1) hash indices when available for large maps (>= 24 keys).
+priv fn walk_site_scope_props(s: SiteScope, root: str, props: [str]) -> Option<Node> {
+    let .Obj(top) = s.values else { return .None }
+    let root_idx: Option<u64> = if s.obj_index_paths.get_view("") is .Some(iidx) {
+        s.obj_indices[iidx].lookup(root)
+    } else {
+        let found: Option<u64> = .None
+        for i in 0..top.len() {
+            if top[i].key == root {
+                found = .Some(i)
+                break
+            }
+        }
+        found
+    }
+    let .Some(ri) = root_idx else { return .None }
+    if props.is_empty() {
+        return .Some(top[ri].value.clone())
+    }
+    if top[ri].value is .Obj(lvl1) {
+        let p0 = props[0]
+        let idx1: Option<u64> = if s.obj_index_paths.get_view(root) is .Some(iidx) {
+            s.obj_indices[iidx].lookup(p0)
+        } else {
+            let found: Option<u64> = .None
+            for i in 0..lvl1.len() {
+                if lvl1[i].key == p0 {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        }
+        if idx1 is .Some(i1) {
+            if props.len() == 1u64 {
+                return .Some(lvl1[i1].value.clone())
+            }
+            if lvl1[i1].value is .Obj(lvl2) {
+                let p1 = props[1]
+                let path2 = "$root\x00$p0"
+                let idx2: Option<u64> = if s.obj_index_paths.get_view(path2) is .Some(iidx) {
+                    s.obj_indices[iidx].lookup(p1)
+                } else {
+                    let found: Option<u64> = .None
+                    for i in 0..lvl2.len() {
+                        if lvl2[i].key == p1 {
+                            found = .Some(i)
+                            break
+                        }
+                    }
+                    found
+                }
+                if idx2 is .Some(i2) {
+                    return walk_node_props(lvl2[i2].value, props, 2u64)
+                }
+                if p1 == "size" && props.len() == 2u64 {
+                    return .Some(.Int(lvl2.len().to_i64()))
+                }
+                return .None
+            }
+            return walk_node_props(lvl1[i1].value, props, 1u64)
+        }
+        if p0 == "size" && props.len() == 1u64 {
+            return .Some(.Int(lvl1.len().to_i64()))
+        }
+        return .None
+    }
+    walk_node_props(top[ri].value, props, 0u64)
+}
+
+/// Zero-copy borrowed boolean resolution: checks own -> folders -> site -> settings -> default without cloning any Node.
+pub fn ScopeSet.resolve_bool(sc: ScopeSet, meta: Metadata, key: str) -> Option<bool> {
+    if meta.own is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return e.value.as_bool()
+            }
+        }
+    }
+    let cur = vpath_dir(meta.directory)
+    while !cur.is_empty() {
+        for f in sc.folders {
+            if f.directory == cur {
+                if f.values is .Obj(entries) {
+                    for e in entries {
+                        if e.key == key {
+                            return e.value.as_bool()
+                        }
+                    }
+                }
+            }
+        }
+        cur = vpath_parent(cur)
+    }
+    for s in sc.site {
+        if s.values is .Obj(entries) {
+            for e in entries {
+                if e.key == key {
+                    return e.value.as_bool()
+                }
+            }
+        }
+    }
+    if sc.settings is .Some(sn) && sn is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return e.value.as_bool()
+            }
+        }
+    }
+    if sc.default_scope is .Some(def) && def is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return e.value.as_bool()
+            }
+        }
+    }
+    .None
+}
+
+/// Zero-copy borrowed check for whether `key` resolves to a non-null value (used for `frontmatter` `with.require`).
+pub fn ScopeSet.has_non_null(sc: ScopeSet, meta: Metadata, key: str) -> bool {
+    if meta.own is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return !e.value.is_null()
+            }
+        }
+    }
+    let cur = vpath_dir(meta.directory)
+    while !cur.is_empty() {
+        for f in sc.folders {
+            if f.directory == cur {
+                if f.values is .Obj(entries) {
+                    for e in entries {
+                        if e.key == key {
+                            return !e.value.is_null()
+                        }
+                    }
+                }
+            }
+        }
+        cur = vpath_parent(cur)
+    }
+    for s in sc.site {
+        if s.values is .Obj(entries) {
+            for e in entries {
+                if e.key == key {
+                    return !e.value.is_null()
+                }
+            }
+        }
+    }
+    if sc.settings is .Some(sn) && sn is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return !e.value.is_null()
+            }
+        }
+    }
+    if sc.default_scope is .Some(def) && def is .Obj(entries) {
+        for e in entries {
+            if e.key == key {
+                return !e.value.is_null()
+            }
+        }
+    }
+    false
+}
+
 /// Zero-copy borrowed property chain lookup in `ScopeSet`: avoids cloning intermediate objects/arrays (e.g. `collections`).
 pub fn ScopeSet.resolve_props_borrowed(sc: ScopeSet, meta: Metadata, root: str, props: [str], fallback: Option<Node>) -> Option<Node> {
     // 1. Own metadata
@@ -367,12 +621,11 @@ pub fn ScopeSet.resolve_props_borrowed(sc: ScopeSet, meta: Metadata, root: str, 
     let has_settings_root = if sc.settings is .Some(sn) { sn.obj_has(root) } else { false }
     if !has_settings_root {
         for s in sc.site {
-            if s.values is .Obj(entries) {
-                for e in entries {
-                    if e.key == root {
-                        return walk_node_props(e.value, props, 0)
-                    }
-                }
+            if walk_site_scope_props(s, root, props) is .Some(v) {
+                return .Some(move v)
+            }
+            if s.values.obj_has(root) {
+                return .None
             }
         }
     } else {

@@ -138,6 +138,26 @@ priv fn liquid_val_to_value(move lv: LiquidVal) -> liquid.Value {
     }
 }
 
+priv fn pagination_set_id(meta: Metadata) -> Option<u64> {
+    let .Obj(entries) = meta.own else { return .None }
+    for e in entries {
+        if e.key == "pagination" {
+            if e.value is .Obj(p_entries) {
+                for pe in p_entries {
+                    if pe.key == "_set_id" {
+                        if pe.value is .Int(id) && id >= 0i64 {
+                            return .Some(id.to_u64())
+                        }
+                        return .None
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
 /// Douze `Resolver` service plugging zero-copy `ScopeSet` lookups and O(1) collection neighbor/related lookup into `pkg/liquid`.
 priv layer DouzeResolver(
     scopes: ScopeSet,
@@ -146,6 +166,29 @@ priv layer DouzeResolver(
     ctx: BuildContext,
 ): liquid.Resolver {
     fn resolve_var(root: str, props: [str]) -> Option<liquid.Value> {
+        if root == "pagination" && !ctx.pagination_sets.is_empty() {
+            if pagination_set_id(meta) is .Some(sid) && sid < ctx.pagination_sets.len() {
+                if !props.is_empty() && (props[0] == "hrefs" || props[0] == "pages") {
+                    let target_node = if props[0] == "hrefs" {
+                        ctx.pagination_sets[sid].hrefs
+                    } else {
+                        ctx.pagination_sets[sid].pages
+                    }
+                    return match walk_node_props(target_node, props, 1u64) {
+                        .Some(n) => .Some(node_to_liquid(move n))
+                        .None => .None
+                    }
+                }
+                if props.is_empty() {
+                    if scopes.resolve(meta, root, fallback) is .Some(n) {
+                        let mat = n
+                        mat.own_materialize_pagination(ctx.pagination_sets[sid])
+                        return .Some(node_to_liquid(move mat))
+                    }
+                    return .None
+                }
+            }
+        }
         if !props.is_empty() {
             match scopes.resolve_props_borrowed(meta, root, props, fallback) {
                 .Some(n) => .Some(node_to_liquid(move n))
@@ -217,15 +260,42 @@ priv layer DouzeResolver(
     }
 
     fn resolve_var_len(root: str, props: [str]) -> Option<u64> {
+        if root == "pagination" && props.len() == 1u64 && !ctx.pagination_sets.is_empty() {
+            if (props[0] == "hrefs" || props[0] == "pages") && pagination_set_id(meta) is .Some(sid) && sid < ctx.pagination_sets.len() {
+                let target = if props[0] == "hrefs" { ctx.pagination_sets[sid].hrefs } else { ctx.pagination_sets[sid].pages }
+                return match target {
+                    .List(items) => .Some(items.len())
+                    _ => .None
+                }
+            }
+        }
         scopes.resolve_list_len_borrowed(meta, root, props, fallback)
     }
 
     fn resolve_var_elem(root: str, props: [str], elem_idx: u64, elem_props: [str]) -> Option<liquid.Value> {
+        if root == "pagination" && props.len() == 1u64 && !ctx.pagination_sets.is_empty() {
+            if (props[0] == "hrefs" || props[0] == "pages") && pagination_set_id(meta) is .Some(sid) && sid < ctx.pagination_sets.len() {
+                let target = if props[0] == "hrefs" { ctx.pagination_sets[sid].hrefs } else { ctx.pagination_sets[sid].pages }
+                if target is .List(items) && elem_idx < items.len() {
+                    return match walk_node_props(items[elem_idx], elem_props, 0u64) {
+                        .Some(n) => .Some(node_to_liquid(move n))
+                        .None => .None
+                    }
+                }
+                return .None
+            }
+        }
         match scopes.resolve_list_elem_props_borrowed(meta, root, props, elem_idx, elem_props, fallback) {
             .Some(n) => .Some(node_to_liquid(move n))
             .None => .None
         }
     }
+}
+
+priv fn Node.own_materialize_pagination(mut n: Node, pset: PaginationSet) {
+    n.obj_remove("_set_id")
+    n.obj_set("hrefs", pset.hrefs.clone())
+    n.obj_set("pages", pset.pages.clone())
 }
 
 /// Douze `Filters` service providing Douze custom filters.
@@ -586,6 +656,11 @@ test "liquid eval end to end" {
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }
@@ -610,7 +685,7 @@ test "liquid douze host integration: custom filters, pre-parsed includes, and fe
     colls.obj_set("post", .List([move p1, move p2, move p3]))
     let site_vals = Node.empty_obj()
     site_vals.obj_set("collections", move colls)
-    scopes.site.push(SiteScope { source: "test", values: move site_vals })
+    scopes.site.push(SiteScope.new("test", move site_vals))
 
     let banner_tmpl = parse_douze_liquid("<b>{{ title | slug }}</b>")?
     let inc_idx: Map<str, u64> = Map.new()
@@ -642,6 +717,11 @@ test "liquid douze host integration: custom filters, pre-parsed includes, and fe
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }

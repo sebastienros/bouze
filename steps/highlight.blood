@@ -312,32 +312,45 @@ priv fn run_highlight_with_loaded(
         tab_width: opts.tab_width,
     }
 
-    let workers = effective_workers(parallelism, files.len(), 16u64)
+    // Pre-filter indices of HTML files that actually contain `<pre` so parallel chunks stay balanced
+    // even when code blocks cluster on a subset of pages.
+    let target_indices: Vec<u64> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        if !f.is_binary && match_set.is_match(f.path) && f.text.contains("<pre") {
+            target_indices.push(i)
+        }
+    }
+
+    let workers = effective_workers(parallelism, target_indices.len(), 8u64)
     if workers <= 1u64 {
         let worker = tm_worker_new()?
-        for i in 0..files.len() {
-            process_highlight_file(mut files[i], match_set, eng, mut worker, settings)
+        for fi in target_indices {
+            if highlight_html_code_blocks(files[fi].text, eng, mut worker, settings) is .Some(rewritten) {
+                files[fi].text = move rewritten
+            }
         }
     } else {
-        let cl = par_chunk_len(parallelism, workers, files.len())
-        let worker_pool: std.sync.Mutex<Vec<TmWorker>> = std.sync.Mutex.new([])
-        std.tasks.par_for_chunks_mut(mut files, cl, |_, mut chunk| {
-            let rented: Option<TmWorker> = worker_pool.with(|mut pool| {
-                try { pool.pop()? }
-            })
-            let worker_opt: Option<TmWorker> = match move rented {
-                .Some(w) => .Some(move w)
-                .None => try { tm_worker_new()? }
+        // Interleaved strided assignment across workers balances uneven code-heavy pages with zero mutex contention!
+        let results = std.tasks.run_workers(workers, |wid| {
+            let local_out: Vec<(u64, str)> = []
+            let worker_opt: Option<TmWorker> = try { tm_worker_new()? }
+            let .Some(worker) = move worker_opt else { return move local_out }
+            let k = wid
+            while k < target_indices.len() {
+                let fi = target_indices[k]
+                if highlight_html_code_blocks(files[fi].text, eng, mut worker, settings) is .Some(rewritten) {
+                    local_out.push((fi, move rewritten))
+                }
+                k = k + workers
             }
-            let .Some(worker) = move worker_opt else { return }
-            for j in 0..chunk.len() {
-                process_highlight_file(mut chunk[j], match_set, eng, mut worker, settings)
-            }
-            worker_pool.with(|mut pool| {
-                pool.push(move worker)
-            })
+            move local_out
         })
-        let _ = worker_pool.into_inner()
+        for batch in move results {
+            for pair in move batch {
+                files[pair.0].text = move pair.1
+            }
+        }
     }
 
     if !opts.stylesheet.is_empty() {
@@ -349,63 +362,50 @@ priv fn run_highlight_with_loaded(
     StepResult.files_only(move files)
 }
 
-priv fn process_highlight_file(
-    mut f: VirtualFile,
-    match_set: GlobSet,
-    eng: TmEngine,
-    mut worker: TmWorker,
-    settings: HighlightSettings,
-) {
-    if f.is_binary || !match_set.is_match(f.path) || !f.text.contains("<pre") {
-        return
-    }
-    f.text = highlight_html_code_blocks(f.text, eng, mut worker, settings)
-}
-
 priv fn highlight_html_code_blocks(
     html: str,
     eng: TmEngine,
     mut worker: TmWorker,
     settings: HighlightSettings,
-) -> str {
-    let out = std.bytes.Bytes.with_capacity(html.len() + html.len() / 2 + 256)
+) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let changed = false
     let i: u64 = 0
-    while i < html.len() {
+    let n = html.len()
+    while i < n {
         let start_opt: Option<u64> = try { html.find_from("<pre", i)? }
         let .Some(ps) = start_opt else {
-            out.push_str(html[i..html.len()])
+            if changed { out.push_str(html[i..n]) }
             break
         }
-        if ps + 4 >= html.len() || (html.byte(ps + 4) != '>' && html.byte(ps + 4) != ' ' && html.byte(ps + 4) != '\t' && html.byte(ps + 4) != '\n') {
-            out.push_str(html[i..ps + 4])
+        if ps + 4 >= n || (html.byte(ps + 4) != '>' && html.byte(ps + 4) != ' ' && html.byte(ps + 4) != '\t' && html.byte(ps + 4) != '\n') {
+            if changed { out.push_str(html[i..ps + 4]) }
             i = ps + 4
             continue
         }
-        let pre_gt_opt: Option<u64> = try { html.find_from(">", ps + 4)? }
-        let .Some(pre_gt) = pre_gt_opt else {
-            out.push_str(html[i..html.len()])
+        let .Some(pre_gt) = find_html_tag_end(html, ps + 4) else {
+            if changed { out.push_str(html[i..n]) }
             break
         }
         let after_pre = pre_gt + 1
         // Skip hidden diagram source blocks (`<pre class="mermaid" hidden>`) or blocks without `<code>`
-        let pre_attrs = html[ps + 4..pre_gt]
-        if pre_attrs.contains("hidden") || after_pre + 5 > html.len() || !html[after_pre..html.len()].starts_with("<code") {
-            out.push_str(html[i..after_pre])
+        let pre_attrs: view str = html[ps + 4..pre_gt]
+        if pre_attrs.contains("hidden") || after_pre + 5 > n || !html[after_pre..n].starts_with("<code") {
+            if changed { out.push_str(html[i..after_pre]) }
             i = after_pre
             continue
         }
-        let code_gt_opt: Option<u64> = try { html.find_from(">", after_pre + 5)? }
-        let .Some(code_gt) = code_gt_opt else {
-            out.push_str(html[i..html.len()])
+        let .Some(code_gt) = find_html_tag_end(html, after_pre + 5) else {
+            if changed { out.push_str(html[i..n]) }
             break
         }
         let close_opt: Option<u64> = try { html.find_from("</code></pre>", code_gt + 1)? }
         let .Some(ce) = close_opt else {
-            out.push_str(html[i..html.len()])
+            if changed { out.push_str(html[i..n]) }
             break
         }
 
-        let code_attrs = html[after_pre + 5..code_gt]
+        let code_attrs: view str = html[after_pre + 5..code_gt]
         let cls = extract_html_attr(code_attrs, "class")
         let meta = extract_html_attr(code_attrs, "data-meta")
         if meta.is_empty() {
@@ -419,18 +419,28 @@ priv fn highlight_html_code_blocks(
         // Only highlight Markdown code fences (<pre><code>) or explicit language/data-lang blocks;
         // leave custom styled <pre class="..."><code> untouched.
         if lang.is_empty() && !pre_attrs.trim().is_empty() {
-            out.push_str(html[i..ce + 13])
+            if changed { out.push_str(html[i..ce + 13]) }
             i = ce + 13
             continue
         }
-        out.push_str(html[i..ps])
+        if !changed {
+            out = std.bytes.Bytes.with_capacity(n + n / 2 + 256)
+            out.push_str(html[0..ps])
+            changed = true
+        } else {
+            out.push_str(html[i..ps])
+        }
         let encoded_code = html[code_gt + 1..ce].clone()
         let raw_code = html_decode_basic(encoded_code)
 
         render_highlighted_code_block(mut out, eng, mut worker, lang, meta, raw_code, settings)
         i = ce + 13
     }
-    out.to_str() ?? html.clone()
+    if !changed {
+        .None
+    } else {
+        .Some(out.to_str() ?? html.clone())
+    }
 }
 
 pub fn push_encoded_data_code(mut out: std.bytes.Bytes, s: str) {

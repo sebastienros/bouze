@@ -191,38 +191,96 @@ pub fn Node.list_len(n: Node) -> u64 {
 
 /// Deep merge `source` into `target`: nested objects merge, arrays & scalars replace.
 pub fn node_merge_into(mut target: Node, source: Node) {
-    match source {
-        .Obj(src_entries) => {
-            for entry in src_entries {
-                if entry.value is .Obj(_) {
-                    if target.obj_get(entry.key) is .Some(existing) && existing is .Obj(_) {
-                        let merged = existing.clone()
-                        node_merge_into(mut merged, entry.value)
-                        target.obj_set(entry.key, move merged)
-                    } else {
-                        target.obj_set(entry.key, entry.value.clone())
-                    }
+    let .Obj(src_entries) = source else { return }
+    let old = std.mem.replace(mut target, .Null)
+    let dst_entries = match move old {
+        .Obj(es) => move es
+        other => {
+            target = move other
+            return
+        }
+    }
+    if dst_entries.len() >= 24u64 || src_entries.len() >= 24u64 {
+        let key_idx: Map<str, u64> = Map.new()
+        for i in 0..dst_entries.len() {
+            key_idx.insert(dst_entries[i].key.clone(), i)
+        }
+        for entry in src_entries {
+            if key_idx.lookup(entry.key) is .Some(idx) {
+                if entry.value is .Obj(_) && dst_entries[idx].value is .Obj(_) {
+                    node_merge_into(mut dst_entries[idx].value, entry.value)
                 } else {
-                    target.obj_set(entry.key, entry.value.clone())
+                    dst_entries[idx].value = entry.value.clone()
                 }
+            } else {
+                let idx = dst_entries.len()
+                key_idx.insert(entry.key.clone(), idx)
+                dst_entries.push(NodeEntry { key: entry.key.clone(), value: entry.value.clone() })
             }
         }
-        _ => {}
+    } else {
+        for entry in src_entries {
+            let found: Option<u64> = .None
+            for i in 0..dst_entries.len() {
+                if dst_entries[i].key == entry.key {
+                    found = .Some(i)
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                if entry.value is .Obj(_) && dst_entries[idx].value is .Obj(_) {
+                    node_merge_into(mut dst_entries[idx].value, entry.value)
+                } else {
+                    dst_entries[idx].value = entry.value.clone()
+                }
+            } else {
+                dst_entries.push(NodeEntry { key: entry.key.clone(), value: entry.value.clone() })
+            }
+        }
     }
+    target = .Obj(move dst_entries)
 }
 
 /// Shallow merge `overrides` on top of `base`, returning a new Obj.
 pub fn node_obj_overlay(base: Node, overrides: Node) -> Node {
     let out = base.clone()
-    match overrides {
-        .Obj(entries) => {
-            for e in entries {
-                out.obj_set(e.key, e.value.clone())
+    let .Obj(src_entries) = overrides else { return out }
+    let old = std.mem.replace(mut out, .Null)
+    let dst_entries = match move old {
+        .Obj(es) => move es
+        other => return move other
+    }
+    if dst_entries.len() >= 24u64 || src_entries.len() >= 24u64 {
+        let key_idx: Map<str, u64> = Map.new()
+        for i in 0..dst_entries.len() {
+            key_idx.insert(dst_entries[i].key.clone(), i)
+        }
+        for e in src_entries {
+            if key_idx.get_view(e.key) is .Some(idx) {
+                dst_entries[idx].value = e.value.clone()
+            } else {
+                let idx = dst_entries.len()
+                key_idx.insert(e.key.clone(), idx)
+                dst_entries.push(NodeEntry { key: e.key.clone(), value: e.value.clone() })
             }
         }
-        _ => {}
+    } else {
+        for e in src_entries {
+            let found: Option<u64> = .None
+            for i in 0..dst_entries.len() {
+                if dst_entries[i].key == e.key {
+                    found = .Some(i)
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                dst_entries[idx].value = e.value.clone()
+            } else {
+                dst_entries.push(NodeEntry { key: e.key.clone(), value: e.value.clone() })
+            }
+        }
     }
-    out
+    .Obj(move dst_entries)
 }
 
 /// Convert a Node to compact JSON string.

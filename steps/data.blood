@@ -50,40 +50,33 @@ pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildCon
             if segs.is_empty() { continue }
             let last_idx = segs.len() - 1
             segs[last_idx] = vpath_stem(segs[last_idx])
-            set_nested_obj(mut site_obj, segs, 0, parsed_vals[i].clone())
+            let val = std.mem.replace(mut parsed_vals[i], .Null)
+            set_nested_obj(mut site_obj, segs, 0, move val)
         }
         StepResult {
             files: [],
-            site_scope: .Some(SiteScope { source: "step:${def.name}", values: move site_obj }),
+            site_scope: .Some(SiteScope.new("step:${def.name}", move site_obj)),
             folder_scopes: [],
             default_scope: .None,
         }
     } else {
         let folders: Vec<FolderScope> = []
+        let folder_idx: Map<str, u64> = Map.new()
         for i in 0..files.len() {
-            let val = parsed_vals[i].clone()
+            let val = std.mem.replace(mut parsed_vals[i], .Null)
             if val.is_null() { continue }
-            let .Obj(entries) = val else {
+            let .Obj(entries) = move val else {
                 fail err("folder data file '${files[i].path}' must contain a mapping")
             }
             let dir = vpath_get_dir(files[i].path)
-            let found_idx: Option<u64> = .None
-            for j in 0..folders.len() {
-                if folders[j].directory == dir {
-                    found_idx = .Some(j)
-                    break
-                }
-            }
-            if found_idx is .Some(j) {
-                for e in entries {
-                    folders[j].values.obj_set(e.key, e.value.clone())
+            if folder_idx.get_view(dir) is .Some(j) {
+                for e in move entries {
+                    folders[j].values.obj_set(e.key, move e.value)
                 }
             } else {
-                let obj = Node.empty_obj()
-                for e in entries {
-                    obj.obj_set(e.key, e.value.clone())
-                }
-                folders.push(FolderScope { directory: dir, values: move obj })
+                let idx = folders.len()
+                folder_idx.insert(dir.clone(), idx)
+                folders.push(FolderScope { directory: move dir, values: .Obj(move entries) })
             }
         }
         StepResult {
@@ -101,10 +94,30 @@ priv fn set_nested_obj(mut target: Node, segs: Vec<str>, idx: u64, move val: Nod
         return
     }
     let key = segs[idx]
-    let child = match target.obj_get(key) {
-        .Some(existing) if existing is .Obj(_) => move existing
-        _ => Node.empty_obj()
+    let old = std.mem.replace(mut target, .Null)
+    let entries = match move old {
+        .Obj(es) => move es
+        other => {
+            target = move other
+            return
+        }
     }
-    set_nested_obj(mut child, segs, idx + 1, move val)
-    target.obj_set(key, move child)
+    let found: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(fi) {
+        if !(entries[fi].value is .Obj(_)) {
+            entries[fi].value = Node.empty_obj()
+        }
+        set_nested_obj(mut entries[fi].value, segs, idx + 1, move val)
+    } else {
+        let child = Node.empty_obj()
+        set_nested_obj(mut child, segs, idx + 1, move val)
+        entries.push(NodeEntry { key: key.clone(), value: move child })
+    }
+    target = .Obj(move entries)
 }

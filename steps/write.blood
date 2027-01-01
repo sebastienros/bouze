@@ -10,15 +10,22 @@ pub fn run_write_step(
     let custom_match = !def.match_globs.is_empty()
     let match_set = GlobSet.parse(def.match_globs)
 
-    // Deduplicate by output path (last wins or identical path written once)
+    // Detect conflicting duplicate output paths; deduplicate identical files.
     let seen: Map<str, u64> = Map.new()
     let dedup: Vec<VirtualFile> = []
     for f in move files {
         if custom_match && !match_set.is_match(f.path) {
             continue
         }
-        if seen.lookup(f.path) is .Some(idx) {
-            dedup[idx] = move f
+        if seen.get_view(f.path) is .Some(idx) {
+            let same = dedup[idx].is_binary == f.is_binary && if f.is_binary {
+                dedup[idx].bytes == f.bytes
+            } else {
+                dedup[idx].text == f.text
+            }
+            if !same {
+                fail err("write: conflicting files write to the same output path '${f.path}'")
+            }
         } else {
             let idx = dedup.len()
             seen.insert(f.path.clone(), idx)
@@ -26,10 +33,10 @@ pub fn run_write_step(
         }
     }
 
-    // Pre-compute target output paths and deduplicate parent directories
-    let out_paths: Vec<str> = []
+    // Pre-compute target output paths and group leaf directories by parent so workers never contend on the same parent inode.
+    let out_paths: Vec<str> = Vec.with_capacity(dedup.len())
     let seen_parents: Set<str> = Set.new()
-    let parent_dirs: Vec<str> = []
+    let parent_dirs: Vec<(str, str)> = [] // (leaf_dir, grandparent_dir)
     let seen_ancestors: Set<str> = Set.new()
     let ancestor_dirs: Vec<str> = []
 
@@ -45,16 +52,21 @@ pub fn run_write_step(
         if parent_res is .Some(pdir) && !pdir.is_empty() && !seen_parents.contains(pdir) {
             seen_parents.insert(pdir.clone())
             let gp_res: Option<str> = try { std.path.parent(pdir)? }
-            if gp_res is .Some(gp) && !gp.is_empty() && !seen_ancestors.contains(gp) {
-                seen_ancestors.insert(gp.clone())
-                ancestor_dirs.push(move gp)
+            let gp_str = if gp_res is .Some(gp) && !gp.is_empty() {
+                if !seen_ancestors.contains(gp) {
+                    seen_ancestors.insert(gp.clone())
+                    ancestor_dirs.push(gp.clone())
+                }
+                move gp
+            } else {
+                ""
             }
-            parent_dirs.push(move pdir)
+            parent_dirs.push((move pdir, move gp_str))
         }
         out_paths.push(move out_path)
     }
 
-    // Create output root and all ancestor (non-leaf) directories first so leaf dir creation has no parent contention.
+    // Create output root and all ancestor (non-leaf) directories first so leaf dir creation has existing parents.
     if !dedup.is_empty() {
         try { std.sys.Fs.make_dir_all(ctx.output_dir)? } catch {
             e => fail err("write: cannot create directory '${ctx.output_dir}': $e")
@@ -66,37 +78,50 @@ pub fn run_write_step(
         }
     }
 
-    // Create remaining leaf directories via single-syscall mkdir (falling back to make_dir_all on EEXIST/nested parent)
-    let leaf_dirs: Vec<str> = []
-    for pdir in move parent_dirs {
-        if !seen_ancestors.contains(pdir) && pdir != ctx.output_dir {
-            leaf_dirs.push(move pdir)
+    // Group leaf directories by their parent directory so parallel workers create disjoint parent subtrees (zero lock contention).
+    let parent_bucket_idx: Map<str, u64> = Map.new()
+    let parent_buckets: Vec<Vec<str>> = []
+    let total_leafs: u64 = 0
+    for pair in move parent_dirs {
+        if !seen_ancestors.contains(pair.0) && pair.0 != ctx.output_dir {
+            total_leafs = total_leafs + 1
+            if parent_bucket_idx.get_view(pair.1) is .Some(bidx) {
+                parent_buckets[bidx].push(move pair.0)
+            } else {
+                let bidx = parent_buckets.len()
+                parent_bucket_idx.insert(move pair.1, bidx)
+                parent_buckets.push([move pair.0])
+            }
         }
     }
-    let dir_workers = if seen_ancestors.len() >= 2u64 {
-        effective_workers(ctx.parallelism, leaf_dirs.len(), 64u64)
+
+    let dir_workers = if parent_buckets.len() >= 2u64 && total_leafs >= 32u64 {
+        std.num.min(effective_workers(ctx.parallelism, total_leafs, 32u64), parent_buckets.len())
     } else {
         1u64
     }
     if dir_workers <= 1u64 {
-        for ldir in leaf_dirs {
-            let r = try { std.sys.Fs.create_dir_mode(ldir, 493u32)? }
-            if r is .Err(_) {
-                try { std.sys.Fs.make_dir_all(ldir)? } catch {
-                    e => fail err("write: cannot create directory '$ldir': $e")
+        for bucket in parent_buckets {
+            for ldir in bucket {
+                let r = try { std.sys.Fs.create_dir_mode(ldir, 493u32)? }
+                if r is .Err(_) {
+                    try { std.sys.Fs.make_dir_all(ldir)? } catch {
+                        e => fail err("write: cannot create directory '$ldir': $e")
+                    }
                 }
             }
         }
     } else {
         let dir_errs = std.tasks.run_workers(dir_workers, |wid| {
-            let (s, e) = worker_range(wid, dir_workers, leaf_dirs.len())
-            for k in s..e {
-                let d = leaf_dirs[k]
-                let r1 = try { std.sys.Fs.create_dir_mode(d, 493u32)? }
-                if r1 is .Err(_) {
-                    let r2 = try { std.sys.Fs.make_dir_all(d)? }
-                    if r2 is .Err(ioe) {
-                        return Option.Some("write: cannot create directory '$d': $ioe")
+            let (s, e) = worker_range(wid, dir_workers, parent_buckets.len())
+            for bi in s..e {
+                for d in parent_buckets[bi] {
+                    let r1 = try { std.sys.Fs.create_dir_mode(d, 493u32)? }
+                    if r1 is .Err(_) {
+                        let r2 = try { std.sys.Fs.make_dir_all(d)? }
+                        if r2 is .Err(ioe) {
+                            return Option.Some("write: cannot create directory '$d': $ioe")
+                        }
                     }
                 }
             }

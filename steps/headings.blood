@@ -9,6 +9,51 @@ priv struct FoundHeading {
     pub existing_id: str,
 }
 
+/// Check if a non-ASCII Unicode code point is punctuation/symbol/emoji to strip from heading slugs.
+priv fn is_unicode_slug_strip(ch: u32) -> bool {
+    if ch <= 0x00BFu32 || ch == 0x00D7u32 || ch == 0x00F7u32 { return true }
+    if ch >= 0x2000u32 && ch <= 0x2BFFu32 { return true } // General punctuation, currency, symbols, arrows, math, box, geometric, dingbats
+    if ch >= 0x2E00u32 && ch <= 0x2E7Fu32 { return true } // Supplemental punctuation
+    if ch >= 0x3000u32 && ch <= 0x303Fu32 { return true } // CJK symbols & punctuation
+    if (ch >= 0xFF00u32 && ch <= 0xFF0Fu32)
+        || (ch >= 0xFF1Au32 && ch <= 0xFF20u32)
+        || (ch >= 0xFF3Bu32 && ch <= 0xFF40u32)
+        || (ch >= 0xFF5Bu32 && ch <= 0xFF65u32)
+    {
+        return true
+    }
+    if ch >= 0x1F000u32 && ch <= 0x1FFFFu32 { return true } // Emoji & pictographs
+    false
+}
+
+/// Lowercase common non-ASCII uppercase letters (Latin-1, Latin Extended-A, Greek, Cyrillic).
+priv fn to_unicode_lower_basic(ch: u32) -> u32 {
+    if (ch >= 0x00C0u32 && ch <= 0x00D6u32) || (ch >= 0x00D8u32 && ch <= 0x00DEu32) {
+        return ch + 32u32
+    }
+    if ch >= 0x0100u32 && ch <= 0x0136u32 && (ch & 1u32) == 0u32 {
+        return ch + 1u32
+    }
+    if ch >= 0x0139u32 && ch <= 0x0147u32 && (ch & 1u32) == 1u32 {
+        return ch + 1u32
+    }
+    if ch >= 0x014Au32 && ch <= 0x0176u32 && (ch & 1u32) == 0u32 {
+        return ch + 1u32
+    }
+    if ch == 0x0178u32 { return 0x00FFu32 }
+    if ch >= 0x0179u32 && ch <= 0x017Du32 && (ch & 1u32) == 1u32 {
+        return ch + 1u32
+    }
+    if (ch >= 0x0391u32 && ch <= 0x03A1u32) || (ch >= 0x03A3u32 && ch <= 0x03ABu32) {
+        return ch + 32u32
+    }
+    if ch >= 0x0410u32 && ch <= 0x042Fu32 {
+        return ch + 32u32
+    }
+    if ch == 0x0401u32 { return 0x0451u32 }
+    ch
+}
+
 /// GitHub-style heading slugger matching `Douze/Markdown/Slugger.cs`.
 pub fn heading_slug(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
@@ -22,20 +67,20 @@ pub fn heading_slug(text: str) -> str {
             } else if b >= 'A' && b <= 'Z' {
                 out.push_byte(b + 32u8)
             }
-        } else {
-            // Keep non-ASCII letters (UTF-8 encode)
-            if ch < 0x800u32 {
-                out.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
-                out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
-            } else if ch < 0x10000u32 {
-                out.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
-                out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        } else if !is_unicode_slug_strip(ch) {
+            let lc = to_unicode_lower_basic(ch)
+            if lc < 0x800u32 {
+                out.push_byte((0xC0u32 | (lc >> 6u32)).to_u8())
+                out.push_byte((0x80u32 | (lc & 0x3Fu32)).to_u8())
+            } else if lc < 0x10000u32 {
+                out.push_byte((0xE0u32 | (lc >> 12u32)).to_u8())
+                out.push_byte((0x80u32 | ((lc >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (lc & 0x3Fu32)).to_u8())
             } else {
-                out.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
-                out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
-                out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+                out.push_byte((0xF0u32 | (lc >> 18u32)).to_u8())
+                out.push_byte((0x80u32 | ((lc >> 12u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | ((lc >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (lc & 0x3Fu32)).to_u8())
             }
         }
     }
@@ -207,37 +252,145 @@ priv fn process_headings_file(
     f.text = rewritten.to_str() ?? f.text.clone()
 }
 
+/// Find the closing `>` of an HTML tag starting at `start`, ignoring `>` inside single- or double-quoted attribute values.
+pub fn find_html_tag_end(html: str, start: u64) -> Option<u64> {
+    let n = html.len()
+    let i = start
+    let quote: u8 = 0u8
+    while i < n {
+        let b = html.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Check if `html[pos..]` starts with an ASCII case-insensitive tag name followed by a tag boundary (`>`, `/`, or whitespace).
+pub fn match_html_open_tag_ci(html: str, pos: u64, tag_lower: str) -> bool {
+    let tlen = tag_lower.len()
+    if pos + 1 + tlen > html.len() || html.byte(pos) != '<' {
+        return false
+    }
+    for k in 0..tlen {
+        let b = html.byte(pos + 1 + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != tag_lower.byte(k) {
+            return false
+        }
+    }
+    if pos + 1 + tlen == html.len() {
+        return true
+    }
+    let after = html.byte(pos + 1 + tlen)
+    after == '>' || after == '/' || after == ' ' || after == '\t' || after == '\n' || after == '\r'
+}
+
+/// Find the start index of a case-insensitive closing tag `</tag_lower>` (followed by `>` or whitespace) from `start`.
+pub fn find_html_close_tag_ci(html: str, tag_lower: str, start: u64) -> Option<u64> {
+    let tlen = tag_lower.len()
+    let n = html.len()
+    let i = start
+    while i + 2 + tlen < n {
+        let lt_opt: Option<u64> = try { html.find_from("</", i)? }
+        let .Some(lt) = lt_opt else { return .None }
+        if lt + 2 + tlen >= n {
+            return .None
+        }
+        let ok = true
+        for k in 0..tlen {
+            let b = html.byte(lt + 2 + k)
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != tag_lower.byte(k) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let after = html.byte(lt + 2 + tlen)
+            if after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r' {
+                return .Some(lt)
+            }
+        }
+        i = lt + 2
+    }
+    .None
+}
+
+/// Find the index right after the closing `>` of `</tag_lower ...>` starting from `start`, or `html.len()`.
+pub fn skip_html_raw_element_end(html: str, tag_lower: str, start: u64) -> u64 {
+    if find_html_close_tag_ci(html, tag_lower, start) is .Some(cpos) {
+        if find_html_tag_end(html, cpos + 2 + tag_lower.len()) is .Some(gt) {
+            return gt + 1
+        }
+    }
+    html.len()
+}
+
 priv fn scan_html_headings(html: str) -> Vec<FoundHeading> {
     let out: Vec<FoundHeading> = []
+    let n = html.len()
     let i: u64 = 0
-    while i < html.len() {
+    while i < n {
         let lt_opt: Option<u64> = try { html.find_from("<", i)? }
         let .Some(lt) = lt_opt else { break }
-        // Skip `<pre`, `<code`, `<script`, `<style`, `<svg`, `<!--`
-        if html[lt..html.len()].starts_with("<!--") {
+        // Skip HTML comments
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
             let cend: Option<u64> = try { html.find_from("-->", lt + 4)? }
-            i = if cend is .Some(ce) { ce + 3 } else { html.len() }
+            i = if cend is .Some(ce) { ce + 3 } else { n }
             continue
         }
-        if lt + 3 < html.len() && (html.byte(lt + 1) == 'p' || html.byte(lt + 1) == 'P') && html[lt..html.len()].starts_with("<pre") {
-            let pend: Option<u64> = try { html.find_from("</pre>", lt + 4)? }
-            i = if pend is .Some(pe) { pe + 6 } else { html.len() }
+        // Skip raw/non-document containers case-insensitively: <pre, <script, <style, <svg, <template, <textarea
+        if match_html_open_tag_ci(html, lt, "pre") {
+            let open_end = find_html_tag_end(html, lt + 4) ?? n
+            i = skip_html_raw_element_end(html, "pre", open_end + 1)
             continue
         }
-        if lt + 4 < html.len() && (html.byte(lt + 1) == 'h' || html.byte(lt + 1) == 'H') {
+        if match_html_open_tag_ci(html, lt, "script") {
+            let open_end = find_html_tag_end(html, lt + 7) ?? n
+            i = skip_html_raw_element_end(html, "script", open_end + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "style") {
+            let open_end = find_html_tag_end(html, lt + 6) ?? n
+            i = skip_html_raw_element_end(html, "style", open_end + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "svg") {
+            let open_end = find_html_tag_end(html, lt + 4) ?? n
+            i = skip_html_raw_element_end(html, "svg", open_end + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "template") {
+            let open_end = find_html_tag_end(html, lt + 9) ?? n
+            i = skip_html_raw_element_end(html, "template", open_end + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "textarea") {
+            let open_end = find_html_tag_end(html, lt + 9) ?? n
+            i = skip_html_raw_element_end(html, "textarea", open_end + 1)
+            continue
+        }
+        if lt + 3 < n && (html.byte(lt + 1) == 'h' || html.byte(lt + 1) == 'H') {
             let d = html.byte(lt + 2)
             let after = html.byte(lt + 3)
             if d >= '1' && d <= '6' && (after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r') {
-                let gt_opt: Option<u64> = try { html.find_from(">", lt + 3)? }
-                let .Some(gt) = gt_opt else { break }
+                let .Some(gt) = find_html_tag_end(html, lt + 3) else { break }
                 let depth = d - '0'
-                let close_tag = "</h${depth}>"
-                let c_opt: Option<u64> = try { html.find_from(close_tag, gt + 1)? }
-                let .Some(cpos) = c_opt else {
+                let htag = "h${depth}"
+                let .Some(cpos) = find_html_close_tag_ci(html, htag, gt + 1) else {
                     i = gt + 1
                     continue
                 }
-                let attrs = html[lt + 3..gt].clone()
+                let close_gt = find_html_tag_end(html, cpos + 4) ?? (cpos + 4)
+                let attrs: view str = html[lt + 3..gt]
                 let existing_id = extract_html_attr(attrs, "id")
                 let inner_html = html[gt + 1..cpos].clone()
                 let plain_text = html_decode_basic(strip_html_tags(inner_html)).trim()
@@ -249,8 +402,18 @@ priv fn scan_html_headings(html: str) -> Vec<FoundHeading> {
                     text: move plain_text,
                     existing_id: move existing_id,
                 })
-                i = cpos + close_tag.len()
+                i = close_gt + 1
                 continue
+            }
+        }
+        // Advance past opening tag safely so `<a title="<h2>">` inside another tag is not mistaken for a heading
+        if lt + 1 < n {
+            let c1 = html.byte(lt + 1)
+            if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') || c1 == '/' {
+                if find_html_tag_end(html, lt + 2) is .Some(t_end) {
+                    i = t_end + 1
+                    continue
+                }
             }
         }
         i = lt + 1
@@ -258,38 +421,125 @@ priv fn scan_html_headings(html: str) -> Vec<FoundHeading> {
     out
 }
 
-pub fn extract_html_attr(attrs: str, attr_name: str) -> str {
-    let needle_dq = "$attr_name=\""
-    let found_dq: Option<u64> = try { attrs.find(needle_dq)? }
-    if found_dq is .Some(pos) {
-        let vs = pos + needle_dq.len()
-        let ve: Option<u64> = try { attrs.find_from("\"", vs)? }
-        if ve is .Some(end) {
-            return html_decode_basic(attrs[vs..end].clone())
+pub fn eq_ascii_ci_slice(s: str, start: u64, end: u64, lower_target: str) -> bool {
+    if end - start != lower_target.len() {
+        return false
+    }
+    for k in 0..lower_target.len() {
+        let b = s.byte(start + k)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != lower_target.byte(k) {
+            return false
         }
     }
-    let needle_sq = "$attr_name='"
-    let found_sq: Option<u64> = try { attrs.find(needle_sq)? }
-    if found_sq is .Some(pos) {
-        let vs = pos + needle_sq.len()
-        let ve: Option<u64> = try { attrs.find_from("'", vs)? }
-        if ve is .Some(end) {
-            return html_decode_basic(attrs[vs..end].clone())
+    true
+}
+
+/// Extract an HTML attribute value by exact case-insensitive attribute name (never matches suffix like `data-id` for `id`).
+pub fn extract_html_attr(attrs: str, attr_name: str) -> str {
+    let target = to_ascii_lower(attr_name)
+    let n = attrs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = attrs.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' {
+            i = i + 1
+            continue
+        }
+        let name_start = i
+        while i < n {
+            let c = attrs.byte(i)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=' || c == '/' || c == '>' {
+                break
+            }
+            i = i + 1
+        }
+        let name_end = i
+        while i < n && (attrs.byte(i) == ' ' || attrs.byte(i) == '\t' || attrs.byte(i) == '\n' || attrs.byte(i) == '\r') {
+            i = i + 1
+        }
+        if i >= n || attrs.byte(i) != '=' {
+            continue
+        }
+        i = i + 1
+        while i < n && (attrs.byte(i) == ' ' || attrs.byte(i) == '\t' || attrs.byte(i) == '\n' || attrs.byte(i) == '\r') {
+            i = i + 1
+        }
+        if i >= n { break }
+        let val_start: u64 = 0
+        let val_end: u64 = 0
+        let q = attrs.byte(i)
+        if q == '"' || q == '\'' {
+            val_start = i + 1
+            i = i + 1
+            while i < n && attrs.byte(i) != q {
+                i = i + 1
+            }
+            val_end = i
+            if i < n { i = i + 1 }
+        } else {
+            val_start = i
+            while i < n {
+                let c = attrs.byte(i)
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' {
+                    break
+                }
+                i = i + 1
+            }
+            val_end = i
+        }
+        if name_end > name_start && eq_ascii_ci_slice(attrs, name_start, name_end, target) {
+            return html_decode_basic(attrs[val_start..val_end].clone())
         }
     }
     ""
 }
 
+/// Single-pass HTML entity decoder for common named/numeric entities.
 pub fn html_decode_basic(s: str) -> str {
     if !s.contains("&") {
         return s.clone()
     }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&amp;", "&")
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '&' {
+            let rem = n - i
+            let decoded: u8 = 0u8
+            let step: u64 = 0u64
+            if rem >= 4 && raw[i + 1] == 'l' && raw[i + 2] == 't' && raw[i + 3] == ';' {
+                decoded = '<'; step = 4u64
+            } else if rem >= 4 && raw[i + 1] == 'g' && raw[i + 2] == 't' && raw[i + 3] == ';' {
+                decoded = '>'; step = 4u64
+            } else if rem >= 5 && raw[i + 1] == 'a' && raw[i + 2] == 'm' && raw[i + 3] == 'p' && raw[i + 4] == ';' {
+                decoded = '&'; step = 5u64
+            } else if rem >= 6 && raw[i + 1] == 'q' && raw[i + 2] == 'u' && raw[i + 3] == 'o' && raw[i + 4] == 't' && raw[i + 5] == ';' {
+                decoded = '"'; step = 6u64
+            } else if rem >= 5 && raw[i + 1] == '#' && raw[i + 2] == '3' && raw[i + 3] == '9' && raw[i + 4] == ';' {
+                decoded = '\''; step = 5u64
+            } else if rem >= 6 && raw[i + 1] == '#' && (raw[i + 2] == 'x' || raw[i + 2] == 'X') && raw[i + 3] == '2' && raw[i + 4] == '7' && raw[i + 5] == ';' {
+                decoded = '\''; step = 6u64
+            }
+            if step > 0u64 {
+                if i > seg { out.push_bytes(raw[seg..i]) }
+                out.push_byte(decoded)
+                i = i + step
+                seg = i
+                continue
+            }
+        }
+        i = i + 1
+    }
+    if seg == 0u64 {
+        return s.clone()
+    }
+    if seg < n {
+        out.push_bytes(raw[seg..n])
+    }
+    out.to_str() ?? s.clone()
 }
 
 priv fn build_toc_tree(headings: Vec<FoundHeading>, ids: Vec<str>, level_mask: u8) -> Node {

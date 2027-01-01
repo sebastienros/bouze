@@ -282,25 +282,116 @@ priv fn add_placeholder_indented(mut placeholders: Vec<str>, move html: str, ind
     }
 }
 
+priv fn parse_placeholder_idx(s: str, start: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if start >= n { return .None }
+    let i = start
+    let val: u64 = 0
+    let digits: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            val = val * 10u64 + (b - '0').to_u64()
+            digits = digits + 1
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { .None } else { .Some((val, i)) }
+}
+
+/// Compare ASCII literal `lit` at byte offset `start` in `s` without UTF-8 slicing.
+priv fn eq_bytes_at(s: str, start: u64, lit: str) -> bool {
+    let m = lit.len()
+    if start + m > s.len() {
+        return false
+    }
+    for k in 0..m {
+        if s.byte(start + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Single-pass O(N) placeholder restoration (replaces `<p><!--DZMD_BLK_i--></p>`, `<!--DZMD_BLK_i-->`,
+/// and `DZMD_INL_i_END` while skipping `DZMD_INL_` inside `<code>`/`<pre>` so literal text in code is preserved).
 priv fn restore_md_placeholders(html: str, placeholders: Vec<str>) -> str {
     if placeholders.is_empty() {
         return html.clone()
     }
-    let res = html.clone()
-    for i in 0..placeholders.len() {
-        let blk = "<!--DZMD_BLK_${i}-->"
-        let p_blk = "<p><!--DZMD_BLK_${i}--></p>"
-        if res.contains(p_blk) {
-            res = res.replace(p_blk, placeholders[i])
-        } else if res.contains(blk) {
-            res = res.replace(blk, placeholders[i])
-        }
-        let inl = "DZMD_INL_${i}_END"
-        if res.contains(inl) {
-            res = res.replace(inl, placeholders[i])
-        }
+    let n = html.len()
+    let extra: u64 = 0
+    for p in placeholders {
+        extra = extra + p.len()
     }
-    res
+    let out = std.bytes.Bytes.with_capacity(n + extra)
+    let code_depth: u64 = 0
+    let pre_depth: u64 = 0
+    let i: u64 = 0
+    let seg: u64 = 0
+
+    while i < n {
+        let b = html.byte(i)
+        if b == '<' {
+            // 1. `<p><!--DZMD_BLK_i--></p>`
+            if i + 25 <= n && eq_bytes_at(html, i, "<p><!--DZMD_BLK_") {
+                if parse_placeholder_idx(html, i + 16) is .Some((idx, after_d)) {
+                    if eq_bytes_at(html, after_d, "--></p>") && idx < placeholders.len() {
+                        if i > seg { out.push_str(html[seg..i]) }
+                        out.push_str(placeholders[idx])
+                        i = after_d + 7
+                        seg = i
+                        continue
+                    }
+                }
+            }
+            // 2. `<!--DZMD_BLK_i-->`
+            if i + 17 <= n && eq_bytes_at(html, i, "<!--DZMD_BLK_") {
+                if parse_placeholder_idx(html, i + 13) is .Some((idx, after_d)) {
+                    if eq_bytes_at(html, after_d, "-->") && idx < placeholders.len() {
+                        if i > seg { out.push_str(html[seg..i]) }
+                        out.push_str(placeholders[idx])
+                        i = after_d + 3
+                        seg = i
+                        continue
+                    }
+                }
+            }
+            // Track <code> and <pre> depth so inline placeholder sentinels inside code blocks are never corrupted
+            if match_html_open_tag_ci(html, i, "code") {
+                code_depth = code_depth + 1
+            } else if match_html_open_tag_ci(html, i, "pre") {
+                pre_depth = pre_depth + 1
+            } else if i + 7 <= n && html.byte(i + 1) == '/' && eq_ascii_ci_slice(html, i + 2, i + 6, "code") && code_depth > 0 {
+                code_depth = code_depth - 1
+            } else if i + 6 <= n && html.byte(i + 1) == '/' && eq_ascii_ci_slice(html, i + 2, i + 5, "pre") && pre_depth > 0 {
+                pre_depth = pre_depth - 1
+            }
+        } else if b == 'D' && code_depth == 0 && pre_depth == 0 {
+            // 3. `DZMD_INL_i_END`
+            if i + 14 <= n && eq_bytes_at(html, i, "DZMD_INL_") {
+                if parse_placeholder_idx(html, i + 9) is .Some((idx, after_d)) {
+                    if eq_bytes_at(html, after_d, "_END") && idx < placeholders.len() {
+                        if i > seg { out.push_str(html[seg..i]) }
+                        out.push_str(placeholders[idx])
+                        i = after_d + 4
+                        seg = i
+                        continue
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if seg == 0u64 {
+        return html.clone()
+    }
+    if seg < n {
+        out.push_str(html[seg..n])
+    }
+    out.to_str() ?? html.clone()
 }
 
 priv fn preprocess_md_blocks(
@@ -513,14 +604,48 @@ priv fn preprocess_md_blocks(
             }
         }
 
-        // --- E. Footnote definition `[^id]: text` ---
+        // --- E. Footnote definition `[^id]: text` (with optional indented continuation lines) ---
         if line.starts_with("[^") {
             let close_pos: Option<u64> = try { line.find("]:")? }
             if close_pos is .Some(cp) && cp > 2 {
                 let fid = line[2..cp].clone()
-                let ftext = line[cp + 2..line.len()].trim()
-                footnote_defs.push((move fid, move ftext))
+                let fbuf = std.bytes.Bytes.new()
+                let first_part = line[cp + 2..line.len()].trim()
+                if !first_part.is_empty() {
+                    fbuf.push_str(first_part)
+                }
                 i = i + 1
+                while i < lines.len() {
+                    let cur = lines[i]
+                    if cur.starts_with("    ") || cur.starts_with("\t") {
+                        let stripped = if cur.starts_with("\t") {
+                            cur[1..cur.len()]
+                        } else {
+                            cur[4..cur.len()]
+                        }
+                        if !fbuf.is_empty() {
+                            fbuf.push_byte('\n')
+                        }
+                        fbuf.push_str(stripped.trim_end())
+                        i = i + 1
+                    } else if cur.trim().is_empty() {
+                        // Look ahead past blank lines for an indented continuation paragraph
+                        let k = i + 1
+                        while k < lines.len() && lines[k].trim().is_empty() {
+                            k = k + 1
+                        }
+                        if k < lines.len() && (lines[k].starts_with("    ") || lines[k].starts_with("\t")) {
+                            fbuf.push_byte('\n')
+                            i = k
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                let ftext = fbuf.to_str() ?? ""
+                footnote_defs.push((move fid, move ftext))
                 continue
             }
         }
@@ -563,12 +688,32 @@ priv fn render_aside_container(
     mut has_tabs: bool,
     mut has_math: bool,
 ) -> str {
-    let title = if !title_raw.is_empty() {
-        title_raw.clone()
-    } else if opts.aside.titles.obj_get(kind) is .Some(.Str(t)) && !t.is_empty() {
+    let default_title = if opts.aside.titles.obj_get(kind) is .Some(.Str(t)) && !t.is_empty() {
         t
     } else {
         capitalize_ascii(kind)
+    }
+    let title_html = ""
+    let aria_label = ""
+    let has_title_link = false
+    if !title_raw.is_empty() {
+        let rendered_t = render_markdown_basic(title_raw).trim()
+        if rendered_t.starts_with("<p>") && rendered_t.ends_with("</p>") {
+            let inner = rendered_t[3..rendered_t.len() - 4]
+            if !inner.contains("<p>") {
+                title_html = inner.clone()
+            } else {
+                title_html = move rendered_t
+            }
+        } else {
+            title_html = move rendered_t
+        }
+        has_title_link = title_html.contains("<a ")
+        let plain = html_decode_basic(strip_html_tags(title_html)).trim()
+        aria_label = if plain.is_empty() { default_title } else { plain }
+    } else {
+        aria_label = default_title.clone()
+        title_html = html_encode(default_title)
     }
     let sub_placeholders: Vec<str> = []
     let sub_pre = preprocess_md_blocks(inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut sub_placeholders)
@@ -576,7 +721,8 @@ priv fn render_aside_container(
     let tag = opts.aside.tag
     let cls = opts.aside.css_class
     let id_part = if !id_attr.is_empty() { " id=\"${html_encode(id_attr)}\"" } else { "" }
-    "<$tag$id_part aria-label=\"${html_encode(title)}\" class=\"$cls $cls--$kind\"><p class=\"${cls}__title\" aria-hidden=\"true\">${html_encode(title)}</p>\n<div class=\"${cls}__content\">\n$sub_html</div>\n</$tag>"
+    let hidden_part = if has_title_link { "" } else { " aria-hidden=\"true\"" }
+    "<$tag$id_part aria-label=\"${html_encode(aria_label)}\" class=\"$cls $cls--$kind\"><p class=\"${cls}__title\"$hidden_part>$title_html</p>\n<div class=\"${cls}__content\">\n$sub_html</div>\n</$tag>"
 }
 
 priv fn render_tabs_container(
@@ -641,19 +787,54 @@ priv fn wrap_diagram_figure(fig_class: str, pre_class: str, svg: str, title: str
     "<figure class=\"$fig_class\"><div tabindex=\"0\" style=\"overflow-x:auto\">$svg</div>$cap<pre class=\"$pre_class\" hidden>${html_encode(raw_src)}</pre></figure>"
 }
 
+/// Find the end (exclusive) of a CommonMark backtick code span starting at `start` (where `s.byte(start) == '`'`).
+/// Returns `.Some(end_excl)` if a matching backtick run of the exact same length exists on this line, else `.None`.
+priv fn find_code_span_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let k = start
+    while k < n && s.byte(k) == '`' {
+        k = k + 1
+    }
+    let run = k - start
+    if run == 0 {
+        return .None
+    }
+    let j = k
+    while j < n {
+        if s.byte(j) == '`' {
+            let m = j
+            while m < n && s.byte(m) == '`' {
+                m = m + 1
+            }
+            if m - j == run {
+                return .Some(m)
+            }
+            j = m
+            continue
+        }
+        j = j + 1
+    }
+    .None
+}
+
 priv fn preprocess_inline_math(line: str, math_css_url: str, mut has_math: bool, mut placeholders: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(line.len())
     let i: u64 = 0
-    let in_code = false
     while i < line.len() {
         let b = line.byte(i)
         if b == '`' {
-            in_code = !in_code
-            out.push_byte(b)
-            i = i + 1
+            if find_code_span_end(line, i) is .Some(span_end) {
+                out.push_str(line[i..span_end])
+                i = span_end
+                continue
+            }
+            let k = i
+            while k < line.len() && line.byte(k) == '`' { k = k + 1 }
+            out.push_str(line[i..k])
+            i = k
             continue
         }
-        if !in_code && b == '$' && i + 1 < line.len() && line.byte(i + 1) != '$' && line.byte(i + 1) != ' ' && line.byte(i + 1) != '\t' {
+        if b == '$' && i + 1 < line.len() && line.byte(i + 1) != '$' && line.byte(i + 1) != ' ' && line.byte(i + 1) != '\t' {
             // Find closing `$` not preceded by space or backslash
             let j = i + 1
             let found: Option<u64> = .None
@@ -691,10 +872,21 @@ priv fn preprocess_inline_math(line: str, math_css_url: str, mut has_math: bool,
 priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(line.len())
     let i: u64 = 0
-    let in_code = false
     while i < line.len() {
-        if line.byte(i) == '`' { in_code = !in_code }
-        if !in_code && i + 2 < line.len() && line.byte(i) == '[' && line.byte(i + 1) == '^' {
+        let b = line.byte(i)
+        if b == '`' {
+            if find_code_span_end(line, i) is .Some(span_end) {
+                out.push_str(line[i..span_end])
+                i = span_end
+                continue
+            }
+            let k = i
+            while k < line.len() && line.byte(k) == '`' { k = k + 1 }
+            out.push_str(line[i..k])
+            i = k
+            continue
+        }
+        if i + 2 < line.len() && b == '[' && line.byte(i + 1) == '^' {
             let close: Option<u64> = try { line.find_from("]", i + 2)? }
             if close is .Some(cp) {
                 let fid = line[i + 2..cp].clone()
@@ -706,66 +898,93 @@ priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>) -> str {
                 }
             }
         }
-        out.push_byte(line.byte(i))
+        out.push_byte(b)
         i = i + 1
     }
     out.to_str() ?? line.clone()
 }
 
 /// Rewrite relative `href`, `src`, and `poster` links in rendered HTML using O(1) `collections:sources` map.
+/// Uses attribute-aware HTML tag scanning and avoids allocating a new HTML string when no links rewrite.
 priv fn rewrite_md_links_in_html(html: str, file_source_path: str, sources: Map<str, str>) -> str {
     let file_dir = vpath_get_dir(file_source_path)
-    let out = std.bytes.Bytes.with_capacity(html.len())
+    let out = std.bytes.Bytes.new()
+    let dirty = false
+    let copied: u64 = 0
     let i: u64 = 0
-    while i < html.len() {
+    let n = html.len()
+    while i < n {
         let lt_opt: Option<u64> = try { html.find_from("<", i)? }
-        let .Some(lt) = lt_opt else {
-            out.push_str(html[i..html.len()])
-            break
+        let .Some(lt) = lt_opt else { break }
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+            let cend: Option<u64> = try { html.find_from("-->", lt + 4)? }
+            i = if cend is .Some(ce) { ce + 3 } else { n }
+            continue
         }
-        out.push_str(html[i..lt])
-        let gt_opt: Option<u64> = try { html.find_from(">", lt + 1)? }
-        let .Some(gt) = gt_opt else {
-            out.push_str(html[lt..html.len()])
-            break
-        }
-        let tag = html[lt..gt + 1].clone()
-        // Only rewrite URL attributes inside actual opening HTML tags (not comments/closing tags)
-        if tag.len() > 2 && tag.byte(1) != '/' && tag.byte(1) != '!' {
-            let rewritten_tag = rewrite_tag_rel_attr(tag, "href", file_dir, sources)
-            rewritten_tag = rewrite_tag_rel_attr(rewritten_tag, "src", file_dir, sources)
-            rewritten_tag = rewrite_tag_rel_attr(rewritten_tag, "poster", file_dir, sources)
-            out.push_str(rewritten_tag)
-        } else {
-            out.push_str(tag)
+        let gt_opt = find_html_tag_end(html, lt)
+        let .Some(gt) = gt_opt else { break }
+        if gt > lt + 1 && html.byte(lt + 1) != '/' && html.byte(lt + 1) != '!' && html.byte(lt + 1) != '?' {
+            // Fast scan inside `[lt..gt+1]` for `href=`, `src=`, or `poster=`
+            let tag_v: view str = html[lt..gt + 1]
+            let needs_check = tag_v.contains("href=") || tag_v.contains("src=") || tag_v.contains("poster=")
+            if needs_check {
+                let tag_s = tag_v.to_owned()
+                let changed = false
+                let r1 = rewrite_tag_rel_attr(tag_s, "href", file_dir, sources, mut changed)
+                let r2 = rewrite_tag_rel_attr(r1, "src", file_dir, sources, mut changed)
+                let r3 = rewrite_tag_rel_attr(r2, "poster", file_dir, sources, mut changed)
+                if changed {
+                    if !dirty {
+                        out = std.bytes.Bytes.with_capacity(n + 64)
+                        dirty = true
+                    }
+                    if lt > copied {
+                        out.push_str(html[copied..lt])
+                    }
+                    out.push_str(r3)
+                    copied = gt + 1
+                }
+            }
         }
         i = gt + 1
+    }
+    if !dirty {
+        return html.clone()
+    }
+    if copied < n {
+        out.push_str(html[copied..n])
     }
     out.to_str() ?? html.clone()
 }
 
-priv fn rewrite_tag_rel_attr(tag: str, attr: str, file_dir: str, sources: Map<str, str>) -> str {
+priv fn rewrite_tag_rel_attr(tag: str, attr: str, file_dir: str, sources: Map<str, str>, mut changed: bool) -> str {
     let needle = "$attr=\""
-    let pos_opt: Option<u64> = try { tag.find(needle)? }
-    let .Some(pos) = pos_opt else { return tag.clone() }
-    // Ensure attr is preceded by whitespace
-    if pos > 0 {
-        let prev = tag.byte(pos - 1)
-        if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+    let search_from: u64 = 0
+    while search_from < tag.len() {
+        let pos_opt: Option<u64> = try { tag.find_from(needle, search_from)? }
+        let .Some(pos) = pos_opt else { return tag.clone() }
+        // Ensure attr is preceded by whitespace
+        if pos > 0 {
+            let prev = tag.byte(pos - 1)
+            if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+                search_from = pos + needle.len()
+                continue
+            }
+        }
+        let val_start = pos + needle.len()
+        let q_end: Option<u64> = try { tag.find_from("\"", val_start)? }
+        let .Some(val_end) = q_end else { return tag.clone() }
+        let val = tag[val_start..val_end].clone()
+        let rewritten = rewrite_one_md_href(val, file_dir, sources)
+        if rewritten == val {
             return tag.clone()
         }
+        changed = true
+        let before = tag[0..val_start]
+        let after = tag[val_end..tag.len()]
+        return "$before$rewritten$after"
     }
-    let val_start = pos + needle.len()
-    let q_end: Option<u64> = try { tag.find_from("\"", val_start)? }
-    let .Some(val_end) = q_end else { return tag.clone() }
-    let val = tag[val_start..val_end].clone()
-    let rewritten = rewrite_one_md_href(val, file_dir, sources)
-    if rewritten == val {
-        return tag.clone()
-    }
-    let before = tag[0..val_start]
-    let after = tag[val_end..tag.len()]
-    "$before$rewritten$after"
+    tag.clone()
 }
 
 priv fn rewrite_one_md_href(href: str, file_dir: str, sources: Map<str, str>) -> str {
@@ -796,7 +1015,7 @@ priv fn rewrite_one_md_href(href: str, file_dir: str, sources: Map<str, str>) ->
         return href.clone()
     }
     let target_src = vpath_join(file_dir, path_part)
-    if sources.lookup(target_src) is .Some(url) {
+    if sources.get_view(target_src) is .Some(url) {
         "$url$suffix"
     } else {
         href.clone()
@@ -877,7 +1096,7 @@ priv fn count_leading_char(s: str, ch: u8) -> u64 {
 }
 
 priv fn parse_container_header(rest: str) -> (str, str, str) {
-    // Handles: `note[Title]`, `note Title`, `tab[Windows] {#on-windows}`, `tabs[OS]`
+    // Handles: `note[Title]`, `note[See [Guide](/g/)]`, `note Title`, `tab[Windows] {#on-windows}`, `tabs[OS]`
     let id_attr = ""
     let main = rest.clone()
     let brace_pos: Option<u64> = try { rest.find("{#")? }
@@ -892,10 +1111,33 @@ priv fn parse_container_header(rest: str) -> (str, str, str) {
     }
     let br_open: Option<u64> = try { main.find("[")? }
     if br_open is .Some(bo) {
-        let kind = main[0..bo].trim()
-        let br_close: Option<u64> = try { main.find_from("]", bo)? }
-        let label = if br_close is .Some(bc) { main[bo + 1..bc].clone() } else { main[bo + 1..main.len()].clone() }
-        return (kind, label, id_attr)
+        let prefix = main[0..bo]
+        // Only treat `[...]` as bracketed container label when attached directly to the kind (no whitespace before `[`)
+        if !prefix.contains(" ") && !prefix.contains("\t") {
+            let kind = prefix.trim()
+            let depth: u64 = 1
+            let j = bo + 1
+            let bc_opt: Option<u64> = .None
+            while j < main.len() {
+                let b = main.byte(j)
+                if b == '\\' && j + 1 < main.len() {
+                    j = j + 2
+                    continue
+                }
+                if b == '[' {
+                    depth = depth + 1
+                } else if b == ']' {
+                    depth = depth - 1
+                    if depth == 0 {
+                        bc_opt = .Some(j)
+                        break
+                    }
+                }
+                j = j + 1
+            }
+            let label = if bc_opt is .Some(bc) { main[bo + 1..bc].clone() } else { main[bo + 1..main.len()].clone() }
+            return (kind, label, id_attr)
+        }
     }
     let sp: Option<u64> = try { main.find(" ")? }
     if sp is .Some(s) {

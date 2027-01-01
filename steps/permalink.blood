@@ -76,22 +76,44 @@ pub fn resolve_permalink(
     ctx: BuildContext,
     root_in: str,
 ) -> Option<str> fails { BouzeError } {
+    let shared_opts = make_douze_options_with_partials(64u64, ctx, .None)
+    let tmpl_idx: Map<str, u64> = Map.new()
+    let tmpls: Vec<liquid.Template> = []
+    let empty_sources: Map<str, str> = Map.new()
+    resolve_permalink_cached(file, meta, scopes, ctx, root_in, shared_opts, empty_sources, mut tmpl_idx, mut tmpls)?
+}
+
+/// Resolve permalink reusing pre-built `TemplateOptions` and cached parsed Liquid templates.
+pub fn resolve_permalink_cached(
+    file: VirtualFile,
+    meta: Metadata,
+    scopes: ScopeSet,
+    ctx: BuildContext,
+    root_in: str,
+    shared_opts: liquid.TemplateOptions,
+    empty_sources: Map<str, str>,
+    mut tmpl_idx: Map<str, u64>,
+    mut tmpls: Vec<liquid.Template>,
+) -> Option<str> fails { BouzeError } {
     let root = root_in.clone()
     let is_resolved = false
-    if meta.get_own("permalink:base") is .Some(.Str(saved_root)) {
-        root = saved_root
-        is_resolved = true
+    if meta.has_own("permalink:base") {
+        if meta.get_own("permalink:base") is .Some(.Str(saved_root)) {
+            root = saved_root
+            is_resolved = true
+        }
     }
 
-    let perm_node = scopes.resolve(meta, "permalink", .None)
     let perm_text = ""
-    if perm_node is .Some(n) {
-        match n {
-            .Bool(false) => return .None
-            .Str(s) => perm_text = s.clone()
-            .Int(v) => perm_text = "$v"
-            .Float(f) => perm_text = "$f"
-            _ => {}
+    if scopes.has_non_null(meta, "permalink") {
+        if scopes.resolve(meta, "permalink", .None) is .Some(n) {
+            match n {
+                .Bool(false) => return .None
+                .Str(s) => perm_text = s.clone()
+                .Int(v) => perm_text = "$v"
+                .Float(f) => perm_text = "$f"
+                _ => {}
+            }
         }
     }
 
@@ -101,7 +123,27 @@ pub fn resolve_permalink(
     }
 
     let rendered = if has_liquid_syntax(perm_text) {
-        let r = render_liquid(perm_text, scopes, meta, .None, ctx, .None, false, [])?
+        let tidx = if tmpl_idx.lookup(perm_text) is .Some(idx) {
+            idx
+        } else {
+            let parsed = parse_douze_liquid_with_ctx(perm_text, ctx)?
+            let idx = tmpls.len()
+            tmpls.push(move parsed)
+            tmpl_idx.insert(perm_text.clone(), idx)
+            idx
+        }
+        let r = render_parsed_liquid_page_opts(
+            tmpls[tidx],
+            shared_opts,
+            scopes,
+            meta,
+            .None,
+            ctx,
+            [],
+            "",
+            "",
+            empty_sources,
+        )?
         r.output
     } else {
         perm_text
@@ -134,13 +176,20 @@ pub fn run_permalink_step(
     }
     let has_match = !def.match_globs.is_empty()
     let match_set = GlobSet.parse(def.match_globs)
+    let shared_opts = make_douze_options_with_partials(64u64, ctx, .None)
+    let empty_sources: Map<str, str> = Map.new()
 
     let any_dropped = std.sync.Atomic.new(false)
     let workers = effective_workers(ctx.parallelism, files.len(), 64u64)
     if workers <= 1u64 {
         let local_drop = false
+        let tmpl_idx: Map<str, u64> = Map.new()
+        let tmpls: Vec<liquid.Template> = []
         for i in 0..files.len() {
-            process_permalink_file(mut files[i], has_match, match_set, root, scopes, ctx, mut local_drop)?
+            process_permalink_file(
+                mut files[i], has_match, match_set, root, scopes, ctx,
+                shared_opts, empty_sources, mut tmpl_idx, mut tmpls, mut local_drop,
+            )?
         }
         if local_drop { any_dropped.store(true, .Relaxed) }
     } else {
@@ -150,11 +199,18 @@ pub fn run_permalink_step(
         std.tasks.par_for_chunks_mut(mut files, cl, |chunk_idx, mut chunk| {
             let base = chunk_idx * cl
             let local_drop = false
+            let tmpl_idx: Map<str, u64> = Map.new()
+            let tmpls: Vec<liquid.Template> = []
             for j in 0..chunk.len() {
                 if failed.load(.Relaxed) {
                     return
                 }
-                let r = try { process_permalink_file(mut chunk[j], has_match, match_set, root, scopes, ctx, mut local_drop)? }
+                let r = try {
+                    process_permalink_file(
+                        mut chunk[j], has_match, match_set, root, scopes, ctx,
+                        shared_opts, empty_sources, mut tmpl_idx, mut tmpls, mut local_drop,
+                    )?
+                }
                 if r is .Err(e) {
                     failed.store(true, .Relaxed)
                     let global_i = base + j
@@ -192,6 +248,10 @@ priv fn process_permalink_file(
     root: str,
     scopes: ScopeSet,
     ctx: BuildContext,
+    shared_opts: liquid.TemplateOptions,
+    empty_sources: Map<str, str>,
+    mut tmpl_idx: Map<str, u64>,
+    mut tmpls: Vec<liquid.Template>,
     mut dropped: bool,
 ) fails { BouzeError } {
     if has_match && !match_set.is_match(f.path) {
@@ -208,7 +268,9 @@ priv fn process_permalink_file(
         return
     }
 
-    let resolved = resolve_permalink(f, f.metadata, scopes, ctx, root)?
+    let resolved = resolve_permalink_cached(
+        f, f.metadata, scopes, ctx, root, shared_opts, empty_sources, mut tmpl_idx, mut tmpls,
+    )?
     let .Some(new_path) = resolved else {
         // permalink: false drops the file
         f.path = ""
@@ -222,6 +284,9 @@ priv fn process_permalink_file(
 }
 
 pub fn is_paginated_file(meta: Metadata, scopes: ScopeSet) -> bool {
+    if !scopes.has_non_null(meta, "pagination") {
+        return false
+    }
     let .Some(p) = scopes.resolve(meta, "pagination", .None) else { return false }
     if p is .Obj(_) {
         let has_data = p.obj_get("data") is .Some(.Str(s)) && !s.is_empty()

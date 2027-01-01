@@ -43,18 +43,20 @@ priv fn process_links_file(mut f: VirtualFile, match_set: GlobSet, base_path: st
     if f.is_binary || !match_set.is_match(f.path) {
         return
     }
-    let (links, anchors, rewritten) = scan_html_links_and_anchors(f.text, base_path)
-    let link_nodes: Vec<Node> = []
+    let (links, anchors, rewritten_opt) = scan_html_links_and_anchors(f.text, base_path)
+    let link_nodes: Vec<Node> = Vec.with_capacity(links.len())
     for l in links {
         link_nodes.push(Node.Obj([NodeEntry { key: "url", value: .Str(l.clone()) }]))
     }
-    let anchor_nodes: Vec<Node> = []
+    let anchor_nodes: Vec<Node> = Vec.with_capacity(anchors.len())
     for a in anchors {
         anchor_nodes.push(.Str(a.clone()))
     }
     f.metadata.set("links", .List(move link_nodes))
     f.metadata.set("anchors", .List(move anchor_nodes))
-    f.text = move rewritten
+    if rewritten_opt is .Some(rewritten) {
+        f.text = move rewritten
+    }
     f.links = move links
     f.anchors = move anchors
 }
@@ -65,24 +67,79 @@ pub fn run_check_links_step(
     files: Vec<VirtualFile>,
     ctx: BuildContext,
 ) -> StepResult fails { BouzeError } {
-    // Build set of all known output paths (both exact and normalized directory forms) and anchors per path
+    let _ = check_links_validate_groups(def, [files.clone()], [0u64], ctx)?
+    StepResult.files_only([])
+}
+
+/// Zero-clone multi-dependency variant of `uses: check-links` that also emits warnings when `with.errors: warn`.
+pub fn run_check_links_step_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    ctx: BuildContext,
+) -> StepResult needs { std.sys.Stdio } fails { BouzeError } {
+    let warnings = check_links_validate_groups(def, step_files, dep_indices, ctx)?
+    if !ctx.quiet {
+        for w in warnings {
+            std.sys.Stdio.eprintln("warn: $w")
+        }
+    }
+    StepResult.files_only([])
+}
+
+pub fn check_links_validate_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    ctx: BuildContext,
+) -> Vec<str> fails { BouzeError } {
+    let warn_only = def.with_opts.obj_get("errors") == .Some(.Str("warn"))
+    let ignore_pats: Vec<str> = []
+    if def.with_opts.obj_get("ignore") is .Some(ig) {
+        match ig {
+            .Str(s) => ignore_pats.push(s.clone())
+            .List(xs) => {
+                for x in xs {
+                    if x is .Str(s) { ignore_pats.push(s.clone()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    let has_ignore = !ignore_pats.is_empty()
+    let ignore_set = GlobSet.parse(ignore_pats)
+
+    // Build set of all known output paths, HTML page paths (even with 0 anchors), and anchors per path.
     let known_paths: Set<str> = Set.new()
+    let known_html_paths: Set<str> = Set.new()
     let anchors_by_path: Map<str, Set<str>> = Map.new()
 
-    for f in files {
-        known_paths.insert(f.path.clone())
-        let norm = normalize_url(f.path)
-        known_paths.insert(norm.clone())
-        if norm.ends_with("/") && norm.len() > 1 {
-            known_paths.insert(norm[0..norm.len() - 1].clone())
-        }
-        if !f.anchors.is_empty() {
-            let aset: Set<str> = Set.new()
-            for a in f.anchors {
-                aset.insert(a.clone())
+    for dep_i in dep_indices {
+        for f in step_files[dep_i] {
+            known_paths.insert(f.path.clone())
+            let norm = normalize_url(f.path)
+            known_paths.insert(norm.clone())
+            if norm.ends_with("/") && norm.len() > 1 {
+                known_paths.insert(norm[0..norm.len() - 1].clone())
             }
-            anchors_by_path.insert(norm.clone(), aset.clone())
-            anchors_by_path.insert(f.path.clone(), move aset)
+            if f.path.ends_with(".html") || f.path.ends_with(".htm") {
+                known_html_paths.insert(f.path.clone())
+                known_html_paths.insert(norm.clone())
+                if norm.ends_with("/") && norm.len() > 1 {
+                    known_html_paths.insert(norm[0..norm.len() - 1].clone())
+                }
+            }
+            if !f.anchors.is_empty() {
+                let aset: Set<str> = Set.new()
+                for a in f.anchors {
+                    aset.insert(a.clone())
+                }
+                if norm.ends_with("/") && norm.len() > 1 {
+                    anchors_by_path.insert(norm[0..norm.len() - 1].clone(), aset.clone())
+                }
+                anchors_by_path.insert(norm.clone(), aset.clone())
+                anchors_by_path.insert(f.path.clone(), move aset)
+            }
         }
     }
 
@@ -91,36 +148,50 @@ pub fn run_check_links_step(
     }
 
     let errors: Vec<str> = []
-    for f in files {
-        if f.links.is_empty() { continue }
-        let page_dir = vpath_get_dir(f.path)
-        for raw_url in f.links {
-            if is_external_or_special(raw_url) { continue }
-            let (path_part, frag) = split_url_fragment(raw_url)
-            let target = if path_part.is_empty() {
-                normalize_url(f.path)
-            } else if path_part.starts_with("/") {
-                normalize_url(vpath_normalize(path_part, path_part.ends_with("/")))
-            } else {
-                normalize_url(vpath_join(page_dir, path_part))
-            }
-            // Strip query string if any
-            let qpos: Option<u64> = try { target.find("?")? }
-            if qpos is .Some(qp) {
-                target = target[0..qp].clone()
-            }
-            let exists = known_paths.contains(target) || matches_redirect_prefix(target, ctx.redirect_prefixes)
-            if !exists {
-                errors.push("${f.path}: broken link '$raw_url' (resolved to '$target')")
-            } else if !frag.is_empty() && anchors_by_path.lookup(target) is .Some(aset) {
-                if !aset.contains(frag) {
-                    errors.push("${f.path}: broken anchor '#$frag' on '$target'")
+    for dep_i in dep_indices {
+        for f in step_files[dep_i] {
+            if f.links.is_empty() { continue }
+            if has_ignore && ignore_set.is_match(f.path) { continue }
+            let page_dir = vpath_get_dir(f.path)
+            for raw_url in f.links {
+                if is_external_or_special(raw_url) { continue }
+                if has_ignore && is_ignored_link(raw_url, ignore_pats, ignore_set) { continue }
+                let (path_part, frag) = split_url_fragment(raw_url)
+                let target = if path_part.is_empty() {
+                    normalize_url(f.path)
+                } else if path_part.starts_with("/") {
+                    normalize_url(vpath_normalize(path_part, path_part.ends_with("/")))
+                } else {
+                    normalize_url(vpath_join(page_dir, path_part))
+                }
+                // Strip query string if any
+                let qpos: Option<u64> = try { target.find("?")? }
+                if qpos is .Some(qp) {
+                    target = target[0..qp].clone()
+                }
+                if has_ignore && is_ignored_link(target, ignore_pats, ignore_set) { continue }
+                let exists = known_paths.contains(target) || matches_redirect_prefix(target, ctx.redirect_prefixes)
+                if !exists {
+                    errors.push("${f.path}: broken link '$raw_url' (resolved to '$target')")
+                } else if !frag.is_empty() {
+                    // Check anchor using borrowed `get_view` (zero Set<str> cloning!);
+                    // if target is an HTML page with 0 anchors, the fragment is still broken!
+                    if anchors_by_path.get_view(target) is .Some(aset) {
+                        if !aset.contains(frag) {
+                            errors.push("${f.path}: broken anchor '#$frag' on '$target'")
+                        }
+                    } else if known_html_paths.contains(target) {
+                        errors.push("${f.path}: broken anchor '#$frag' on '$target'")
+                    }
                 }
             }
         }
     }
 
     if !errors.is_empty() {
+        if warn_only {
+            return errors
+        }
         let preview = if errors.len() > 10 {
             let first10: Vec<str> = []
             for i in 0..10 { first10.push(errors[i].clone()) }
@@ -131,8 +202,19 @@ pub fn run_check_links_step(
         fail err("check-links: ${errors.len()} broken link(s):\n$preview")
     }
 
-    let _ = def
-    StepResult.files_only([])
+    []
+}
+
+priv fn is_ignored_link(url: str, pats: Vec<str>, gs: GlobSet) -> bool {
+    if gs.is_match(url) {
+        return true
+    }
+    for p in pats {
+        if !p.is_empty() && (url == p || url.starts_with(p)) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn matches_redirect_prefix(target: str, prefixes: Vec<str>) -> bool {
@@ -162,7 +244,7 @@ priv fn split_url_fragment(u: str) -> (str, str) {
     }
 }
 
-priv fn extract_url_path_prefix(site_url: str) -> str {
+pub fn extract_url_path_prefix(site_url: str) -> str {
     let scheme: Option<u64> = try { site_url.find("://")? }
     let .Some(sp) = scheme else { return "" }
     let slash: Option<u64> = try { site_url.find_from("/", sp + 3)? }
@@ -174,87 +256,336 @@ priv fn extract_url_path_prefix(site_url: str) -> str {
     path
 }
 
-priv fn scan_html_links_and_anchors(html: str, base_path: str) -> (Vec<str>, Vec<str>, str) {
+priv fn is_link_void_elem(html: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    match len {
+        2u64 => eq_ascii_ci_slice(html, start, end, "br") || eq_ascii_ci_slice(html, start, end, "hr")
+        3u64 => eq_ascii_ci_slice(html, start, end, "col") || eq_ascii_ci_slice(html, start, end, "img") || eq_ascii_ci_slice(html, start, end, "wbr")
+        4u64 => eq_ascii_ci_slice(html, start, end, "area") || eq_ascii_ci_slice(html, start, end, "base") || eq_ascii_ci_slice(html, start, end, "link") || eq_ascii_ci_slice(html, start, end, "meta")
+        5u64 => eq_ascii_ci_slice(html, start, end, "embed") || eq_ascii_ci_slice(html, start, end, "input") || eq_ascii_ci_slice(html, start, end, "param") || eq_ascii_ci_slice(html, start, end, "track")
+        6u64 => eq_ascii_ci_slice(html, start, end, "source")
+        _ => false
+    }
+}
+
+priv fn should_prefix_root_url(html: str, val_start: u64, val_end: u64, base_path: str) -> bool {
+    if base_path.is_empty() || val_start >= val_end {
+        return false
+    }
+    // Must start with `/` but NOT `//` (protocol-relative)
+    if html.byte(val_start) != '/' {
+        return false
+    }
+    if val_start + 1 < val_end && html.byte(val_start + 1) == '/' {
+        return false
+    }
+    // Avoid double-prefixing URLs that already start with `$base_path/` or equal `$base_path`
+    let ulen = val_end - val_start
+    let blen = base_path.len()
+    if ulen >= blen {
+        let same = true
+        for k in 0..blen {
+            if html.byte(val_start + k) != base_path.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same && (ulen == blen || html.byte(val_start + blen) == '/' || html.byte(val_start + blen) == '?' || html.byte(val_start + blen) == '#') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_srcset_urls(
+    html: str,
+    val_start: u64,
+    val_end: u64,
+    base_path: str,
+    can_rewrite: bool,
+    mut link_seen: Set<str>,
+    mut links: Vec<str>,
+    mut insert_positions: Vec<u64>,
+) {
+    let i = val_start
+    while i < val_end {
+        while i < val_end {
+            let b = html.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' { i = i + 1 } else { break }
+        }
+        let ustart = i
+        while i < val_end {
+            let b = html.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+            i = i + 1
+        }
+        let uend = i
+        while uend > ustart && html.byte(uend - 1) == ',' {
+            uend = uend - 1
+        }
+        if uend > ustart {
+            let u = html_decode_basic(html[ustart..uend].clone())
+            if !u.is_empty() && !link_seen.contains(u) {
+                link_seen.insert(u.clone())
+                links.push(move u)
+            }
+            if can_rewrite && should_prefix_root_url(html, ustart, uend, base_path) {
+                insert_positions.push(ustart)
+            }
+        }
+        if uend == i {
+            while i < val_end && html.byte(i) != ',' {
+                i = i + 1
+            }
+        }
+    }
+}
+
+priv fn skip_ignored_element_end(html: str, tag_lower: str, start: u64) -> u64 {
+    let n = html.len()
+    let depth: u64 = 1
+    let i = start
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<", i)? }
+        let .Some(lt) = lt_opt else { return n }
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+            let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
+            i = if ce is .Some(p) { p + 3 } else { n }
+            continue
+        }
+        if lt + 2 + tag_lower.len() < n && html.byte(lt + 1) == '/' {
+            let ok = eq_ascii_ci_slice(html, lt + 2, lt + 2 + tag_lower.len(), tag_lower)
+            if ok {
+                let after = html.byte(lt + 2 + tag_lower.len())
+                if after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r' {
+                    let gt = find_html_tag_end(html, lt + 2 + tag_lower.len()) ?? n
+                    depth = depth - 1
+                    if depth == 0 {
+                        return if gt < n { gt + 1 } else { n }
+                    }
+                    i = if gt < n { gt + 1 } else { n }
+                    continue
+                }
+            }
+        } else if match_html_open_tag_ci(html, lt, tag_lower) {
+            let gt = find_html_tag_end(html, lt + 1 + tag_lower.len()) ?? n
+            let self_close = gt > lt && html.byte(gt - 1) == '/'
+            if !self_close {
+                depth = depth + 1
+            }
+            i = if gt < n { gt + 1 } else { n }
+            continue
+        }
+        i = lt + 1
+    }
+    n
+}
+
+priv fn scan_html_links_and_anchors(html: str, base_path: str) -> (Vec<str>, Vec<str>, Option<str>) {
     let links: Vec<str> = []
     let anchors: Vec<str> = []
     let link_seen: Set<str> = Set.new()
     let anchor_seen: Set<str> = Set.new()
-    let out = std.bytes.Bytes.with_capacity(html.len())
+    let insert_positions: Vec<u64> = []
+    let want_rewrite = !base_path.is_empty()
+    let n = html.len()
     let i: u64 = 0
 
-    while i < html.len() {
+    while i < n {
         let lt_opt: Option<u64> = try { html.find_from("<", i)? }
-        let .Some(lt) = lt_opt else {
-            out.push_str(html[i..html.len()])
-            break
-        }
-        out.push_str(html[i..lt])
-        if html[lt..html.len()].starts_with("<!--") {
+        let .Some(lt) = lt_opt else { break }
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
             let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
-            let next = if ce is .Some(p) { p + 3 } else { html.len() }
-            out.push_str(html[lt..next])
-            i = next
+            i = if ce is .Some(p) { p + 3 } else { n }
             continue
         }
-        let gt_opt: Option<u64> = try { html.find_from(">", lt + 1)? }
-        let .Some(gt) = gt_opt else {
-            out.push_str(html[lt..html.len()])
-            break
-        }
-        let tag_str = html[lt..gt + 1].clone()
-        // Skip closing tags and script/style/code content
-        if tag_str.starts_with("</") {
-            out.push_str(tag_str)
-            i = gt + 1
-            continue
-        }
-        if tag_str.starts_with("<script") {
-            let se: Option<u64> = try { html.find_from("</script>", gt + 1)? }
-            let src = extract_html_attr(tag_str, "src")
-            if !src.is_empty() && !link_seen.contains(src) {
-                link_seen.insert(src.clone())
-                links.push(move src)
+        let name_start = lt + 1
+        if name_start >= n { break }
+        let c0 = html.byte(name_start)
+        if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+            if c0 == '/' {
+                let gt = find_html_tag_end(html, name_start + 1) ?? n
+                i = if gt < n { gt + 1 } else { n }
+            } else {
+                i = lt + 1
             }
-            let next = if se is .Some(p) { p + 9 } else { gt + 1 }
-            out.push_str(html[lt..next])
-            i = next
             continue
         }
-        if tag_str.starts_with("<style") {
-            let se: Option<u64> = try { html.find_from("</style>", gt + 1)? }
-            let next = if se is .Some(p) { p + 8 } else { gt + 1 }
-            out.push_str(html[lt..next])
-            i = next
+        let name_end = name_start + 1
+        while name_end < n {
+            let c = html.byte(name_end)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+                name_end = name_end + 1
+            } else {
+                break
+            }
+        }
+        let is_anchor_tag = (name_end - name_start == 1u64) && (c0 == 'a' || c0 == 'A')
+        let is_link_tag = eq_ascii_ci_slice(html, name_start, name_end, "link")
+        let is_script_tag = eq_ascii_ci_slice(html, name_start, name_end, "script")
+        let is_style_tag = eq_ascii_ci_slice(html, name_start, name_end, "style")
+        let is_textarea_tag = eq_ascii_ci_slice(html, name_start, name_end, "textarea")
+
+        // Scan attributes of this opening tag directly in `html` without cloning tag_str
+        let tag_links: Vec<(u64, u64, u8)> = [] // (val_start, val_end, kind: 0=url, 1=srcset, 2=data-base)
+        let tag_anchors: Vec<(u64, u64)> = []
+        let is_canonical = false
+        let is_ignored = false
+        let self_closing = false
+        let p = name_end
+        while p < n {
+            let b = html.byte(p)
+            if b == '>' {
+                p = p + 1
+                break
+            }
+            if b == '/' {
+                if p + 1 < n && html.byte(p + 1) == '>' {
+                    self_closing = true
+                }
+                p = p + 1
+                continue
+            }
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                p = p + 1
+                continue
+            }
+            let astart = p
+            while p < n {
+                let c = html.byte(p)
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=' || c == '/' || c == '>' {
+                    break
+                }
+                p = p + 1
+            }
+            let aend = p
+            if eq_ascii_ci_slice(html, astart, aend, "data-links-ignore") {
+                is_ignored = true
+            }
+            while p < n && (html.byte(p) == ' ' || html.byte(p) == '\t' || html.byte(p) == '\n' || html.byte(p) == '\r') {
+                p = p + 1
+            }
+            if p >= n || html.byte(p) != '=' {
+                continue
+            }
+            p = p + 1
+            while p < n && (html.byte(p) == ' ' || html.byte(p) == '\t' || html.byte(p) == '\n' || html.byte(p) == '\r') {
+                p = p + 1
+            }
+            if p >= n { break }
+            let vstart: u64 = 0
+            let vend: u64 = 0
+            let q = html.byte(p)
+            if q == '"' || q == '\'' {
+                vstart = p + 1
+                p = p + 1
+                while p < n && html.byte(p) != q {
+                    p = p + 1
+                }
+                vend = p
+                if p < n { p = p + 1 }
+            } else {
+                vstart = p
+                while p < n {
+                    let c = html.byte(p)
+                    if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' {
+                        break
+                    }
+                    p = p + 1
+                }
+                vend = p
+            }
+
+            let alen = aend - astart
+            if alen == 2u64 && eq_ascii_ci_slice(html, astart, aend, "id") {
+                if vend > vstart { tag_anchors.push((vstart, vend)) }
+            } else if is_anchor_tag && alen == 4u64 && eq_ascii_ci_slice(html, astart, aend, "name") {
+                if vend > vstart { tag_anchors.push((vstart, vend)) }
+            } else if is_link_tag && alen == 3u64 && eq_ascii_ci_slice(html, astart, aend, "rel") {
+                if eq_ascii_ci_slice(html, vstart, vend, "canonical") {
+                    is_canonical = true
+                }
+            } else if alen == 4u64 && eq_ascii_ci_slice(html, astart, aend, "href") {
+                if vend > vstart { tag_links.push((vstart, vend, 0u8)) }
+            } else if alen == 3u64 && eq_ascii_ci_slice(html, astart, aend, "src") {
+                if vend > vstart { tag_links.push((vstart, vend, 0u8)) }
+            } else if alen == 6u64 && eq_ascii_ci_slice(html, astart, aend, "poster") {
+                if vend > vstart { tag_links.push((vstart, vend, 0u8)) }
+            } else if alen == 8u64 && eq_ascii_ci_slice(html, astart, aend, "data-src") {
+                if vend > vstart { tag_links.push((vstart, vend, 0u8)) }
+            } else if alen == 6u64 && eq_ascii_ci_slice(html, astart, aend, "srcset") {
+                if vend > vstart { tag_links.push((vstart, vend, 1u8)) }
+            } else if alen == 9u64 && eq_ascii_ci_slice(html, astart, aend, "data-base") {
+                if vend > vstart { tag_links.push((vstart, vend, 2u8)) }
+            }
+        }
+
+        if is_ignored {
+            if self_closing || is_link_void_elem(html, name_start, name_end) {
+                i = p
+            } else {
+                let tlower = to_ascii_lower(html[name_start..name_end].clone())
+                i = skip_ignored_element_end(html, tlower, p)
+            }
             continue
         }
 
-        // Extract `id` attribute
-        let id_val = extract_html_attr(tag_str, "id")
-        if !id_val.is_empty() && !anchor_seen.contains(id_val) {
-            anchor_seen.insert(id_val.clone())
-            anchors.push(move id_val)
+        for a in tag_anchors {
+            let aid = html_decode_basic(html[a.0..a.1].clone())
+            if !aid.is_empty() && !anchor_seen.contains(aid) {
+                anchor_seen.insert(aid.clone())
+                anchors.push(move aid)
+            }
         }
 
-        // Extract `href`, `src`, `poster`, `data-src` (skip <link rel="canonical"> or <meta>)
-        let is_canonical = tag_str.starts_with("<link") && tag_str.contains("rel=\"canonical\"")
         if !is_canonical {
-            let href = extract_html_attr(tag_str, "href")
-            if !href.is_empty() && !link_seen.contains(href) {
-                link_seen.insert(href.clone())
-                links.push(move href)
-            }
-            let src = extract_html_attr(tag_str, "src")
-            if !src.is_empty() && !link_seen.contains(src) {
-                link_seen.insert(src.clone())
-                links.push(move src)
+            for tl in tag_links {
+                if tl.2 == 1u8 {
+                    collect_srcset_urls(html, tl.0, tl.1, base_path, want_rewrite, mut link_seen, mut links, mut insert_positions)
+                } else if tl.2 == 2u8 {
+                    if want_rewrite && should_prefix_root_url(html, tl.0, tl.1, base_path) {
+                        insert_positions.push(tl.0)
+                    }
+                } else {
+                    let u = html_decode_basic(html[tl.0..tl.1].clone())
+                    if !u.is_empty() && !link_seen.contains(u) {
+                        link_seen.insert(u.clone())
+                        links.push(move u)
+                    }
+                    if want_rewrite && should_prefix_root_url(html, tl.0, tl.1, base_path) {
+                        insert_positions.push(tl.0)
+                    }
+                }
             }
         }
 
-        if !base_path.is_empty() && !is_canonical {
-            tag_str = tag_str.replace("href=\"/", "href=\"$base_path/").replace("src=\"/", "src=\"$base_path/")
+        if is_script_tag {
+            i = skip_html_raw_element_end(html, "script", p)
+        } else if is_style_tag {
+            i = skip_html_raw_element_end(html, "style", p)
+        } else if is_textarea_tag {
+            i = skip_html_raw_element_end(html, "textarea", p)
+        } else {
+            i = p
         }
-        out.push_str(tag_str)
-        i = gt + 1
     }
-    (links, anchors, out.to_str() ?? html.clone())
+
+    if insert_positions.is_empty() {
+        return (links, anchors, .None)
+    }
+
+    // Splice `base_path` at each recorded insertion offset in a single pass
+    let out = std.bytes.Bytes.with_capacity(n + insert_positions.len() * base_path.len())
+    let copied: u64 = 0
+    for pos in insert_positions {
+        if pos > copied {
+            out.push_str(html[copied..pos])
+        }
+        out.push_str(base_path)
+        copied = pos
+    }
+    if copied < n {
+        out.push_str(html[copied..n])
+    }
+    (links, anchors, .Some(out.to_str() ?? html.clone()))
 }

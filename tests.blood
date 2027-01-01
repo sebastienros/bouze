@@ -23,6 +23,11 @@ priv fn test_ctx() -> BuildContext {
         collection_url_titles: Map.new(),
         related_index: RelatedIndex.empty(),
         excerpt_cache: Map.new(),
+        word_count_cache: Map.new(),
+        pagination_sets: [],
+        checked_excerpts: false,
+        checked_include_md: false,
+        checked_word_counts: false,
         redirect_froms: [],
         redirect_prefixes: [],
     }
@@ -619,5 +624,440 @@ test "related index, terms filter, excerpt cache, nav url_titles, and borrowed c
     assert nav.to_json().contains("\"label\":\"Post One\"")
     assert nav.to_json().contains("\"active\":true")
 }
+
+test "ScopeSet deduplicates diamond DAG sources and indexes large SiteScopes" {
+    let big = Node.empty_obj()
+    for i in 0u64..40u64 {
+        big.obj_set("k$i", .Str("v$i"))
+    }
+    let root_obj = Node.empty_obj()
+    root_obj.obj_set("big", move big)
+    root_obj.obj_set("flag_true", .Bool(true))
+    root_obj.obj_set("flag_false", .Bool(false))
+    root_obj.obj_set("empty_val", .Null)
+
+    let a = ScopeSet.empty()
+    a.add_site("site-data", move root_obj)
+    let b = a.clone()
+    let c = a.clone()
+    // Merge both diamond branches into d: identical source "site-data" must not duplicate!
+    let d = ScopeSet.empty()
+    d.merge_over(b)
+    d.merge_over(c)
+    assert d.site.len() == 1u64
+
+    let meta = Metadata.new("/")
+    assert d.resolve_props_borrowed(meta, "big", ["k39"], .None) == .Some(.Str("v39"))
+    assert d.resolve_bool(meta, "flag_true") == .Some(true)
+    assert d.resolve_bool(meta, "flag_false") == .Some(false)
+    assert d.has_non_null(meta, "flag_true")
+    assert !d.has_non_null(meta, "empty_val")
+    assert !d.has_non_null(meta, "missing_key")
+    assert content_type_from_path("/assets/demo.wasm") == "application/wasm"
+}
+
+test "unimplemented built-in and run steps fail explicitly instead of silent pass-through" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-unimpl")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content")?
+        std.sys.write_text("$root/_content/index.md", "---\ntitle: Hi\n---\nHello\n")?
+
+        std.sys.write_text("$root/bouze.yml", "steps:\n  pages:\n    inputs: '_content/**'\n    uses: frontmatter\n  custom:\n    needs: pages\n    uses: wasm\n")?
+        let opts1 = BuildOptions.default()
+        opts1.source_dir = root.clone()
+        opts1.quiet = true
+        let r1 = try { run_build(opts1)? }
+        assert r1 is .Err(_)
+
+        std.sys.write_text("$root/bouze.yml", "steps:\n  pages:\n    inputs: '_content/**'\n    uses: frontmatter\n  ext:\n    needs: pages\n    run: 'echo hi'\n")?
+        let opts2 = BuildOptions.default()
+        opts2.source_dir = root.clone()
+        opts2.quiet = true
+        let r2 = try { run_build(opts2)? }
+        assert r2 is .Err(_)
+    }
+}
+
+test "headings scanner skips raw elements, ignores data-id, handles > in attrs, and slugs Unicode" {
+    provide { std.tasks.PoolTasks } {
+        let html = "<script><h2>Not A Heading</h2></script><style><h2>Also Ignored</h2></style><svg><text><h2>SVG</h2></text></svg><template><h2>Tpl</h2></template><pre><h2>Pre</h2></pre><h2 data-id=\"wrong\" title=\"a > b\">Über — Café!🚀</h2><h3 id=\"custom-id\">Custom</h3>"
+        let def = test_step("headings", "headings", parse_yaml("anchors: true\nlevels: [2, 3]")?)
+        let f = VirtualFile.from_text("/page/index.html", "", html, Metadata.new("/page/"), .None)
+        let res = run_headings_step(def, [move f])?
+        let out = res.files[0].text
+        let toc = res.files[0].metadata.get_own("toc") ?? Node.empty_obj()
+        let toc_json = toc.to_json()
+        // Only the two real headings appear in TOC; GitHub/Douze slugger maps each space to '-' and strips Unicode punctuation/emoji
+        assert !toc_json.contains("Not A Heading")
+        assert !toc_json.contains("Also Ignored")
+        assert !toc_json.contains("SVG")
+        assert !toc_json.contains("Tpl")
+        assert !toc_json.contains("Pre")
+        assert !toc_json.contains("wrong")
+        assert toc_json.contains("\"id\":\"über--café\"")
+        assert toc_json.contains("\"id\":\"custom-id\"")
+        assert out.contains("id=\"über--café\"")
+    }
+}
+
+test "links base-path rewriting and check-links anchorless fragments, ignore, and warn" {
+    provide { std.tasks.PoolTasks } {
+        let ctx = test_ctx()
+        ctx.site.url = "https://example.com/docs"
+        let def_links = test_step("links", "links", parse_yaml("base-path: true")?)
+        let html = "<a title=\"x > y\" href=\"/guide/\">G</a><a href='/api/'>A</a><a href=\"//cdn.example.com/lib.js\">C</a><a href=\"/docs/already/\">D</a><div data-href=\"/keep-raw\" data-base=\"/search\"></div><img src=\"/img.png\" srcset=\"/a.png 1x, /b.png 2x\" data-src=\"/lazy.png\"><video poster=\"/vid.jpg\"></video><a name=\"legacy\"></a><a data-links-ignore href=\"/ignored-broken/\">Ign</a>"
+        let f = VirtualFile.from_text("/index.html", "", html, Metadata.new("/"), .None)
+        let res = run_links_step(def_links, [move f], ctx)?
+        let out = res.files[0].text
+        assert out.contains("href=\"/docs/guide/\"")
+        assert out.contains("href='/docs/api/'")
+        assert out.contains("href=\"//cdn.example.com/lib.js\"")
+        assert out.contains("href=\"/docs/already/\"")
+        assert !out.contains("/docs/docs/")
+        assert out.contains("data-href=\"/keep-raw\"")
+        assert out.contains("data-base=\"/docs/search\"")
+        assert out.contains("src=\"/docs/img.png\"")
+        assert out.contains("srcset=\"/docs/a.png 1x, /docs/b.png 2x\"")
+        assert out.contains("data-src=\"/docs/lazy.png\"")
+        assert out.contains("poster=\"/docs/vid.jpg\"")
+        let anchors = res.files[0].metadata.get_own("anchors") ?? .List([])
+        assert anchors.to_json().contains("\"legacy\"")
+        let links_m = res.files[0].metadata.get_own("links") ?? .List([])
+        assert !links_m.to_json().contains("/ignored-broken/")
+
+        // check-links: broken #frag on an anchorless HTML page MUST fail!
+        let page_a = VirtualFile.from_text("/a/index.html", "", "<a href=\"/b/#missing\">bad</a>", Metadata.new("/a/"), .None)
+        let page_b = VirtualFile.from_text("/b/index.html", "", "<p>no headings or ids here</p>", Metadata.new("/b/"), .None)
+        let def_l2 = test_step("links", "links", Node.empty_obj())
+        let ctx2 = test_ctx()
+        let linked = run_links_step(def_l2, [move page_a, move page_b], ctx2)?
+
+        let def_cl = test_step("check-links", "check-links", Node.empty_obj())
+        let cl_fail = try { run_check_links_step(def_cl, linked.files.clone(), ctx2)? }
+        assert cl_fail is .Err(_)
+
+        // check-links honors with.ignore and with.errors: warn
+        let def_cl_ign = test_step("check-links", "check-links", parse_yaml("ignore: ['/b/#*']")?)
+        let _ = run_check_links_step(def_cl_ign, linked.files.clone(), ctx2)?
+
+        let def_cl_warn = test_step("check-links", "check-links", parse_yaml("errors: warn")?)
+        let warns = check_links_validate_groups(def_cl_warn, [linked.files], [0u64], ctx2)?
+        assert warns.len() == 1u64
+    }
+}
+
+test "minisearch skips script/style/pre headings and handles > in heading attrs" {
+    provide { std.tasks.PoolTasks } {
+        let html = "<html><body><main><script><h2>ScriptFake</h2></script><pre><h2>PreFake</h2></pre><h2 id=\"real\" title=\"1 > 0\">Real Heading</h2><p>Searchable body.</p></main></body></html>"
+        let f = VirtualFile.from_text("/doc/index.html", "", html, Metadata.new("/doc/"), .None)
+        f.metadata.set("title", .Str("Doc"))
+        let def = test_step("search", "minisearch", parse_yaml("output: search")?)
+        let res = run_minisearch_step(def, [move f], ScopeSet.empty(), 1u64)?
+        let idx_json = ""
+        for out_f in res.files {
+            if out_f.path.ends_with("index.json") {
+                idx_json = out_f.text.clone()
+            }
+        }
+        assert idx_json.contains("\"heading\":\"Real Heading\"")
+        assert idx_json.contains("Searchable body.")
+        assert !idx_json.contains("ScriptFake")
+        // `<pre><h2>PreFake</h2></pre>` must NOT split a heading section
+        assert !idx_json.contains("\"heading\":\"PreFake\"")
+    }
+}
+
+test "check-markdown handles comments/indented code and check-code validates xml, liquid, workflow, and token skip" {
+    provide { std.tasks.PoolTasks } {
+        // check-markdown: fenced marker inside HTML comment and 4-space indented code block must NOT trigger unclosed fence
+        let md_ok = "<!--\n```yaml\n-->\n\n    ```json\n    indented\n\n> ```txt\n> quoted\n> ```\n"
+        let fm = VirtualFile.from_text("/ok.md", "", md_ok, Metadata.new("/"), .None)
+        let def_cm = test_step("check-markdown", "check-markdown", Node.empty_obj())
+        let _ = run_check_markdown_step(def_cm, [move fm], 1u64)?
+
+        let def_cc = test_step("check-code", "check-code", Node.empty_obj())
+        // <pre class="box"><code ...> with title="nocheck-guide" (must NOT match token `nocheck`!)
+        let f_sub = VirtualFile.from_text("/sub.html", "", "<pre class=\"box\"><code class=\"language-json\" data-meta='title=\"nocheck-guide\"'>{bad</code></pre>", Metadata.new("/"), .None)
+        assert (try { check_code_validate_files(def_cc.clone(), [move f_sub])? }) is .Err(_)
+
+        // Token `nocheck` skips properly
+        let f_skip = VirtualFile.from_text("/skip.html", "", "<pre class=\"box\"><code class=\"language-json\" data-meta='title=\"x\" nocheck'>{bad</code></pre>", Metadata.new("/"), .None)
+        let _ = check_code_validate_files(def_cc.clone(), [move f_skip])?
+
+        // XML validation: valid fragment passes, mismatched tags fail
+        let f_xml_ok = VirtualFile.from_text("/x1.html", "", "<pre><code class=\"language-xml\">&lt;a&gt;1&lt;/a&gt;&lt;b/&gt;</code></pre>", Metadata.new("/"), .None)
+        let _ = check_code_validate_files(def_cc.clone(), [move f_xml_ok])?
+        let f_xml_bad = VirtualFile.from_text("/x2.html", "", "<pre><code class=\"language-xml\">&lt;a&gt;&lt;/b&gt;</code></pre>", Metadata.new("/"), .None)
+        assert (try { check_code_validate_files(def_cc.clone(), [move f_xml_bad])? }) is .Err(_)
+
+        // Liquid validation: valid passes, unclosed tag fails
+        let f_liq_ok = VirtualFile.from_text("/l1.html", "", "<pre><code class=\"language-liquid\">{% if x %}{{ x }}{% endif %}</code></pre>", Metadata.new("/"), .None)
+        let _ = check_code_validate_files(def_cc.clone(), [move f_liq_ok])?
+        let f_liq_bad = VirtualFile.from_text("/l2.html", "", "<pre><code class=\"language-liquid\">{% if x %}oops</code></pre>", Metadata.new("/"), .None)
+        assert (try { check_code_validate_files(def_cc.clone(), [move f_liq_bad])? }) is .Err(_)
+
+        // Workflow snippet validation: bare steps excerpt passes, unknown top-level key fails
+        let f_wf_ok = VirtualFile.from_text("/w1.html", "", "<pre><code class=\"language-yaml\" data-meta='title=\"bouze.yml\"'>headings:\n  needs: markdown\n  uses: headings\n</code></pre>", Metadata.new("/"), .None)
+        let _ = check_code_validate_files(def_cc.clone(), [move f_wf_ok])?
+        let f_wf_bad = VirtualFile.from_text("/w2.html", "", "<pre><code class=\"language-yaml\" data-meta='title=\"bouze.yml\"'>bogus_key: 123\n</code></pre>", Metadata.new("/"), .None)
+        assert (try { check_code_validate_files(def_cc, [move f_wf_bad])? }) is .Err(_)
+    }
+}
+
+test "markdown multi-backtick code spans, multi-line footnotes, aside inline markdown, and utf8 placeholder restore" {
+    let md_src = std.text.join([
+        "Code ``a ` b`` then $$x+1$$ and note[^1].",
+        "",
+        "Literal `DZMD_INL_0_END` and unicode — café — before block:",
+        "",
+        ":::note[Use `code` & *em*]",
+        "Body text.",
+        ":::",
+        "",
+        ":::tip[See [Guide](/guide/)]",
+        "Linked title.",
+        ":::",
+        "",
+        "[^1]: First line",
+        "    second line",
+        "",
+        "    second paragraph",
+    ], "\n")
+    let md_opts = MarkdownOptions.default()
+    md_opts.math.enabled = true
+    let out = render_bouze_markdown(md_src, "/test.md", ScopeSet.empty(), md_opts)
+    // Math rendered AFTER double-backtick code span containing single backtick
+    assert out.has_math
+    assert out.html.contains("<math")
+    assert out.html.contains("<code>a ` b</code>")
+    // Literal sentinel inside inline code preserved untouched
+    assert out.html.contains("<code>DZMD_INL_0_END</code>")
+    // Aside inline Markdown rendered, aria-label stripped to plain text
+    assert out.html.contains("aria-label=\"Use code &amp; em\"")
+    assert out.html.contains("<p class=\"aside__title\" aria-hidden=\"true\">Use <code>code</code> &amp; <em>em</em></p>")
+    // Aside title with link omits aria-hidden="true"
+    assert out.html.contains("aria-label=\"See Guide\"")
+    assert out.html.contains("<p class=\"aside__title\">See <a href=\"/guide/\">Guide</a></p>")
+    // Multi-line footnote captured continuation lines and second paragraph
+    assert out.html.contains("First line")
+    assert out.html.contains("second line")
+    assert out.html.contains("second paragraph")
+}
+
+test "paginate evaluates liquid tags in title/description and shares hrefs/pages via PaginationSet" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<Node> = []
+        for i in 0u64..5u64 {
+            let it = Node.empty_obj()
+            it.obj_set("url", .Str("/p$i/"))
+            let d = Node.empty_obj(); d.obj_set("title", .Str("P$i"))
+            it.obj_set("data", move d)
+            items.push(move it)
+        }
+        let colls = Node.empty_obj()
+        colls.obj_set("post", .List(move items))
+        let site_vals = Node.empty_obj()
+        site_vals.obj_set("collections", move colls)
+        let scopes = ScopeSet.empty()
+        scopes.add_site("collect", move site_vals)
+
+        let fm = parse_yaml("title: '{% if pagination.pageNumber > 0 %}Page {{ pagination.pageNumber }}{% else %}Home{% endif %}'\ndescription: '{% if pagination.pageNumber == 0 %}First{% else %}More{% endif %}'\npagination:\n  data: collections.post\n  size: 2\npermalink: '/blog/{% if pagination.pageNumber > 0 %}p{{ pagination.pageNumber }}/{% endif %}index.html'\n")?
+        let meta = Metadata.new("/")
+        if fm is .Obj(es) {
+            for e in es { meta.set(e.key, e.value.clone()) }
+        }
+        let f = VirtualFile.from_text("/blog.html", "/_content/blog.html", "href0={{ pagination.hrefs[0] }}|n={{ pagination.hrefs | size }}|p1={{ pagination.pages[1] | size }}", move meta, .None)
+        let ctx = test_ctx()
+        let def = test_step("paginate", "paginate", Node.empty_obj())
+        let res = run_paginate_step(def, [move f], scopes, mut ctx)?
+        assert res.files.len() == 3u64
+        assert res.files[0].metadata.get_own("title") == .Some(.Str("Home"))
+        assert res.files[1].metadata.get_own("title") == .Some(.Str("Page 1"))
+        assert res.files[0].metadata.get_own("description") == .Some(.Str("First"))
+        assert res.files[2].metadata.get_own("description") == .Some(.Str("More"))
+        assert ctx.pagination_sets.len() == 1u64
+
+        // Render page 2 with Liquid to verify PaginationSet resolves hrefs & pages transparently
+        let lr = render_liquid(res.files[2].text, scopes, res.files[2].metadata, .None, ctx, .Html, false, [])?
+        assert lr.output == "href0=/blog/index.html|n=3|p1=2"
+    }
+}
+
+test "redirects escapes quotes in data-fragments and rejects duplicates, cycles, and page collisions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-redir")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_data")?
+
+        let ctx = test_ctx()
+        ctx.source_dir = root.clone()
+        ctx.site.url = "https://example.com"
+        let def = test_step("redirects", "redirects", parse_yaml("data: _data/redirects.yml")?)
+
+        // 1. Single quotes / HTML chars in fragment names are safely escaped inside single-quoted data-fragments
+        std.sys.write_text("$root/_data/redirects.yml", "- from: /old/\n  to: /new/\n  fragments:\n    \"it's<ok>\": \"target'1\"\n")?
+        let existing = VirtualFile.from_text("/new/index.html", "", "<p>new</p>", Metadata.new("/new/"), .None)
+        let ok_res = run_redirects_step(def.clone(), [existing.clone()], ScopeSet.empty(), mut ctx)?
+        assert ok_res.files.len() == 1u64
+        assert ok_res.files[0].text.contains("\\u0027")
+        assert ok_res.files[0].text.contains("\\u003c")
+
+        // 2. Duplicate from fails
+        std.sys.write_text("$root/_data/redirects.yml", "- from: /dup/\n  to: /a/\n- from: /dup/\n  to: /b/\n")?
+        assert (try { run_redirects_step(def.clone(), [existing.clone()], ScopeSet.empty(), mut ctx)? }) is .Err(_)
+
+        // 3. Cycle fails
+        std.sys.write_text("$root/_data/redirects.yml", "- from: /x/\n  to: /y/\n- from: /y/\n  to: /x/\n")?
+        assert (try { run_redirects_step(def.clone(), [existing.clone()], ScopeSet.empty(), mut ctx)? }) is .Err(_)
+
+        // 4. Collision with existing page fails
+        std.sys.write_text("$root/_data/redirects.yml", "- from: /new/\n  to: /other/\n")?
+        assert (try { run_redirects_step(def, [move existing], ScopeSet.empty(), mut ctx)? }) is .Err(_)
+    }
+}
+
+test "write step rejects conflicting duplicate output paths and accepts identical duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-write-dup")?
+        defer { let _ = try { tmp.close()? } }
+        let ctx = test_ctx()
+        ctx.output_dir = tmp.path()
+        let def = test_step("write", "write", Node.empty_obj())
+
+        // Identical duplicates succeed
+        let a1 = VirtualFile.from_text("/dup.html", "", "<p>same</p>", Metadata.new("/"), .None)
+        let a2 = VirtualFile.from_text("/dup.html", "", "<p>same</p>", Metadata.new("/"), .None)
+        let _ = run_write_step(def.clone(), [move a1, move a2], ctx)?
+
+        // Conflicting duplicates fail
+        let b1 = VirtualFile.from_text("/conflict.html", "", "<p>one</p>", Metadata.new("/"), .None)
+        let b2 = VirtualFile.from_text("/conflict.html", "", "<p>two</p>", Metadata.new("/"), .None)
+        assert (try { run_write_step(def, [move b1, move b2], ctx)? }) is .Err(_)
+    }
+}
+
+priv fn test_git_exec(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: "git",
+        args: args.clone(),
+        cwd: repo.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    })?
+    out.stdout
+}
+
+test "git step handles non-ASCII filenames, pipes in author names, sha256 email-hash, and ignore-commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-git-fix")?
+        defer { let _ = try { tmp.close()? } }
+        let repo = tmp.path()
+        std.sys.Fs.make_dir_all("$repo/_content")?
+
+        let _ = test_git_exec(repo, ["init", "-q"])?
+        let _ = test_git_exec(repo, ["config", "user.name", "Alice | Dev"])?
+        let _ = test_git_exec(repo, ["config", "user.email", "Alice@Example.com"])?
+        std.sys.write_text("$repo/_content/café.md", "---\ntitle: Cafe\n---\nHello\n")?
+        let _ = test_git_exec(repo, ["add", "."])?
+        let _ = test_git_exec(repo, ["commit", "-q", "-m", "initial"])?
+
+        // 2nd commit by Bob that we will ignore via `ignore-commits`
+        let _ = test_git_exec(repo, ["config", "user.name", "Bob Reformatter"])?
+        let _ = test_git_exec(repo, ["config", "user.email", "bob@example.com"])?
+        std.sys.write_text("$repo/_content/café.md", "---\ntitle: Cafe\n---\nHello formatted\n")?
+        let _ = test_git_exec(repo, ["add", "."])?
+        let _ = test_git_exec(repo, ["commit", "-q", "-m", "reformat"])?
+        let bob_sha = test_git_exec(repo, ["rev-parse", "HEAD"])?.trim()
+
+        let f = VirtualFile.from_text("/_content/café.md", "/_content/café.md", "Hello", Metadata.new("/_content/"), .None)
+        let ctx = test_ctx()
+        ctx.source_dir = repo.clone()
+        let def = test_step("git", "git", parse_yaml("email-hash: true\nrequired: true\nignore-commits: [$bob_sha]")?)
+        let res = run_git_step(def, [move f], ctx)?
+        let page_node = res.files[0].metadata.get_own("page") ?? Node.empty_obj()
+        let pj = page_node.to_json()
+        assert pj.contains("\"name\":\"Alice | Dev\"")
+        assert !pj.contains("Bob Reformatter")
+        // SHA-256 of "alice@example.com" = ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976
+        assert pj.contains("\"email_hash\":\"ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976\"")
+    }
+}
+
+test "Liquid filters: relative_url base-path, cgi/uri_escape, reading_time strips frontmatter, group_by date pos arg, feed full+authors, collection_sig" {
+    let ctx = test_ctx()
+    ctx.site.url = "https://example.com/docs"
+    // Create a post with a huge 400-word frontmatter description/notes and a 5-word body
+    let fm_pad = std.bytes.Bytes.new()
+    fm_pad.push_str("---\ntitle: Short Post\nnotes: \"")
+    for i in 0u64..420u64 { fm_pad.push_str("word ") }
+    fm_pad.push_str("\"\n---\nJust five words in body.\n")
+    ctx.source_texts.insert("/_content/p1.md", fm_pad.to_str() ?? "")
+
+    let p1 = Node.empty_obj()
+    p1.obj_set("url", .Str("/p1/"))
+    p1.obj_set("inputPath", .Str("/_content/p1.md"))
+    p1.obj_set("date", .Date(DateTimeOffset.from_unix(1741996800i64, 0i32))) // 2025-03-15
+    let d1 = Node.empty_obj()
+    d1.obj_set("title", .Str("Short Post"))
+    d1.obj_set("author", .Str("alice"))
+    p1.obj_set("data", move d1)
+
+    let p2 = Node.empty_obj()
+    p2.obj_set("url", .Str("/p2/"))
+    p2.obj_set("date", .Date(DateTimeOffset.from_unix(1741996800i64, 0i32)))
+    let d2 = Node.empty_obj(); d2.obj_set("title", .Str("P2"))
+    p2.obj_set("data", move d2)
+
+    let p3 = Node.empty_obj()
+    p3.obj_set("url", .Str("/p3/"))
+    let p4 = Node.empty_obj()
+    p4.obj_set("url", .Str("/p4/"))
+
+    // collection_sig must distinguish same-length lists sharing first & last URL
+    let sig_a = collection_sig([p1.clone(), p2.clone(), p4.clone()])
+    let sig_b = collection_sig([p1.clone(), p3.clone(), p4.clone()])
+    assert sig_a != sig_b
+
+    let tax_authors = Node.empty_obj()
+    let alice_meta = Node.empty_obj()
+    alice_meta.obj_set("label", .Str("Alice Smith"))
+    alice_meta.obj_set("url", .Str("https://alice.example.com"))
+    tax_authors.obj_set("alice", move alice_meta)
+    let taxonomies = Node.empty_obj()
+    taxonomies.obj_set("authors", move tax_authors)
+
+    let colls = Node.empty_obj()
+    colls.obj_set("post", .List([p1.clone(), p2.clone()]))
+    let site_vals = Node.empty_obj()
+    site_vals.obj_set("collections", move colls)
+    site_vals.obj_set("taxonomies", move taxonomies)
+    let scopes = ScopeSet.empty()
+    scopes.add_site("test", move site_vals)
+
+    let meta = Metadata.new("/")
+    meta.set("url", .Str("/feed.xml"))
+
+    let tpl = std.text.join([
+        "rel={{ '/guide/' | relative_url }}",
+        "|proto={{ '//cdn.x/a.js' | relative_url }}",
+        "|cgi={{ 'hello world/a+b' | cgi_escape }}",
+        "|uri={{ 'hello world/a+b' | uri_escape }}",
+        "|rt={{ collections.post[0] | reading_time }}",
+        "|gb={% assign gs = collections.post | group_by: 'date', '%Y-%m' %}{% for g in gs %}{{ g.name }}:{{ g.size }}{% endfor %}",
+    ], "")
+    let res = render_liquid(tpl, scopes, meta, .None, ctx, .Html, false, [])?
+    assert res.output == "rel=/docs/guide/|proto=//cdn.x/a.js|cgi=hello+world%2Fa%2Bb|uri=hello%20world/a+b|rt=1|gb=2025-03:2"
+
+    // feed with content: "full" and per-entry author
+    let feed_res = render_liquid("{{ collections.post | feed: 'atom', content: 'full', title: 'Blog' }}", scopes, meta, .None, ctx, .Xml, false, [])?
+    assert feed_res.output.contains("Alice Smith")
+    assert feed_res.output.contains("https://alice.example.com")
+    assert feed_res.output.contains("Just five words in body.")
+}
+
 
 

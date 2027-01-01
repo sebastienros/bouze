@@ -30,8 +30,11 @@ pub fn apply_douze_filter(
         "xml_escape" => {
             .Some(.RawStr(xml_encode(input.to_liquid_str())))
         }
-        "cgi_escape" | "uri_escape" => {
-            .Some(.Str(url_encode_str(input.to_liquid_str())))
+        "cgi_escape" => {
+            .Some(.Str(cgi_encode_str(input.to_liquid_str())))
+        }
+        "uri_escape" => {
+            .Some(.Str(uri_encode_str(input.to_liquid_str())))
         }
 
         // Douze Date filters
@@ -62,11 +65,17 @@ pub fn apply_douze_filter(
         // Douze URL filters
         "relative_url" => {
             let raw = input.to_liquid_str()
-            if raw.contains("://") {
+            if raw.contains("://") || raw.starts_with("//") {
                 .Some(.Str(raw))
             } else {
-                let u = if raw.starts_with("/") { raw } else { "/$raw" }
-                .Some(.Str(u))
+                let root = resolve_site_url(scopes, meta, fallback, ctx)
+                let base_path = extract_url_path_prefix(root)
+                let rooted = if raw.starts_with("/") { raw } else { "/$raw" }
+                if base_path.is_empty() {
+                    .Some(.Str(move rooted))
+                } else {
+                    .Some(.Str("$base_path$rooted"))
+                }
             }
         }
         "absolute_url" => {
@@ -132,7 +141,7 @@ pub fn apply_douze_filter(
             .Some(.RawStr(out.to_str() ?? ""))
         }
 
-        // Douze Taxonomy filters: group_by, term
+        // Douze Taxonomy filters: group_by, term, terms
         "group_by" => {
             let key = farg_str(args, 0, "")
             if key.is_empty() {
@@ -141,10 +150,12 @@ pub fn apply_douze_filter(
             let .List(items) = liquid_to_node(input) else {
                 return .Some(.Array([]))
             }
-            let format = fnamed_str(args, "format", "")
+            // Douze passes date format as 2nd positional arg (`group_by: "date", "%Y-%m"`); also accept named `format:`.
+            let pos_fmt = farg_str(args, 1, "")
+            let format = if !pos_fmt.is_empty() { pos_fmt } else { fnamed_str(args, "format", "") }
             let is_terms = format.is_empty() && key != "date"
             let date_fmt = if !format.is_empty() { format } else if key == "date" { "%Y" } else { "" }
-            let names_per_item: Vec<Vec<str>> = []
+            let names_per_item: Vec<Vec<str>> = Vec.with_capacity(items.len())
             for it in items {
                 let val_opt = resolve_collection_item_key(it, key, scopes)
                 if !date_fmt.is_empty() {
@@ -161,10 +172,13 @@ pub fn apply_douze_filter(
                     }
                 }
             }
-            let tax_root = scopes.resolve(meta, "taxonomies", fallback)
-            let tax_map: Option<Node> = if tax_root is .Some(tr) { tr.obj_get(key) } else { .None }
+            let tax_map: Option<Node> = if is_terms {
+                scopes.resolve_props_borrowed(meta, "taxonomies", [key.clone()], fallback)
+            } else {
+                .None
+            }
             let groups = taxonomy_group(key, items, names_per_item, is_terms, tax_map)?
-            let out: Vec<Node> = []
+            let out: Vec<Node> = Vec.with_capacity(groups.len())
             for g in move groups {
                 let t = g.term
                 t.obj_set("items", .List(move g.items))
@@ -178,8 +192,8 @@ pub fn apply_douze_filter(
             }
             let term_name = input.to_liquid_str()
             let key = farg_str(args, 0, "tags")
-            let tax_map = scopes.resolve_props_borrowed(meta, "taxonomies", [key], fallback)
-            let entry: Option<Node> = if tax_map is .Some(tm) { tm.obj_get(term_name) } else { .None }
+            // Borrow down to the single term entry without cloning the entire `taxonomies.<key>` map!
+            let entry = scopes.resolve_props_borrowed(meta, "taxonomies", [key, term_name.clone()], fallback)
             .Some(node_to_liquid(taxonomy_create_term(term_name, entry)))
         }
         "terms" => {
@@ -188,10 +202,9 @@ pub fn apply_douze_filter(
                 fail err("terms needs the key of the names: terms: \"tags\"")
             }
             let names = taxonomy_names_from_liquid(input)
-            let tax_map = scopes.resolve_props_borrowed(meta, "taxonomies", [key], fallback)
             let out: Vec<liquid.Value> = Vec.with_capacity(names.len())
             for tname in names {
-                let entry: Option<Node> = if tax_map is .Some(tm) { tm.obj_get(tname) } else { .None }
+                let entry = scopes.resolve_props_borrowed(meta, "taxonomies", [key.clone(), tname.clone()], fallback)
                 out.push(node_to_liquid(taxonomy_create_term(tname, entry)))
             }
             .Some(.Array(move out))
@@ -236,7 +249,7 @@ pub fn apply_douze_filter(
             .Some(.RawStr(move html))
         }
         "reading_time" => {
-            let words = compute_item_words(liquid_to_node(input), ctx)
+            let words = compute_item_words_liquid(input, ctx)
             let mins = (words + 199u64) / 200u64
             .Some(.Int(std.num.max(mins, 1u64).to_i64()))
         }
@@ -325,19 +338,45 @@ pub fn strip_html_tags(s: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn url_encode_str(s: str) -> str {
+priv fn push_pct_hex(mut out: std.bytes.Bytes, b: u8) {
     let hex = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(hex.byte((b / 16u8).to_u64()))
+    out.push_byte(hex.byte((b % 16u8).to_u64()))
+}
+
+/// Form/query-component encoding (`cgi_escape`): spaces -> `+`, keeps RFC 3986 unreserved `A-Za-z0-9._-`.
+priv fn cgi_encode_str(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)
-        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '~'
-        if unreserved {
+        if b == ' ' {
+            out.push_byte('+')
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        {
             out.push_byte(b)
         } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte((b / 16u8).to_u64()))
-            out.push_byte(hex.byte((b % 16u8).to_u64()))
+            push_pct_hex(mut out, b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// URI escaping (`uri_escape`): preserves RFC 3986 unreserved and reserved URI characters, percent-encoding unsafe bytes (space -> `%20`).
+priv fn uri_encode_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+            || b == ':' || b == '/' || b == '?' || b == '#' || b == '[' || b == ']' || b == '@'
+            || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*'
+            || b == '+' || b == ',' || b == ';' || b == '='
+        if safe {
+            out.push_byte(b)
+        } else {
+            push_pct_hex(mut out, b)
         }
     }
     out.to_str() ?? ""
@@ -564,30 +603,96 @@ priv fn compute_item_excerpt(item: Node, _scopes: ScopeSet, ctx: BuildContext) -
     compute_excerpt_from_source(raw_src)
 }
 
-priv fn compute_item_words(item: Node, ctx: BuildContext) -> u64 {
-    let text = match item {
-        .Str(s) => s.clone()
-        _ => {
-            if item.obj_get("inputPath") is .Some(.Str(inp)) {
-                ctx.source_texts.lookup(inp) ?? ""
+/// Count words in a text string while ignoring HTML tags in a single zero-allocation pass.
+priv fn count_words_in_text(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    let in_tag = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '<' {
+            in_tag = true
+            in_word = false
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8
+            if is_alnum {
+                if !in_word { count = count + 1; in_word = true }
             } else {
-                ""
+                in_word = false
             }
         }
     }
-    let plain = strip_html_tags(text)
-    let count: u64 = 0
-    let in_word = false
-    for i in 0..plain.len() {
-        let b = plain.byte(i)
-        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8
-        if is_alnum {
-            if !in_word { count = count + 1; in_word = true }
-        } else {
-            in_word = false
+    count
+}
+
+/// Count words in a raw source file after stripping any YAML/TOML frontmatter.
+pub fn count_source_body_words(raw_src: str) -> u64 {
+    let fm_res = try { split_frontmatter(raw_src)? }
+    let body = match move fm_res {
+        .Ok(r) => r.body
+        .Err(_) => raw_src.clone()
+    }
+    count_words_in_text(body)
+}
+
+/// Zero-conversion, cached `reading_time` word count directly on a borrowed `liquid.Value`.
+priv fn compute_item_words_liquid(input: liquid.Value, ctx: BuildContext) -> u64 {
+    match input {
+        .Str(s) | .RawStr(s) => count_words_in_text(s)
+        .Object(entries) => {
+            for e in entries {
+                if e.key == "inputPath" {
+                    let inp = match e.value {
+                        .Str(p) | .RawStr(p) => p
+                        _ => ""
+                    }
+                    if !inp.is_empty() {
+                        if ctx.word_count_cache.lookup(inp) is .Some(w) {
+                            return w
+                        }
+                        if ctx.source_texts.get_view(inp) is .Some(raw_src) {
+                            return count_source_body_words(raw_src.clone())
+                        }
+                    }
+                    break
+                }
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn resolve_feed_author(name: str, tax_authors: Option<Node>) -> FeedAuthor {
+    let entry_data: Option<Node> = if tax_authors is .Some(am) { am.obj_get(name) } else { .None }
+    let term = taxonomy_create_term(name, entry_data)
+    let label = taxonomy_term_label(term)
+    let url = if term.obj_get("url") is .Some(.Str(u)) && (u.starts_with("http://") || u.starts_with("https://")) {
+        u
+    } else {
+        ""
+    }
+    FeedAuthor { name: label, url }
+}
+
+priv fn compute_item_full_html(item: Node, ctx: BuildContext) -> str {
+    if item.obj_get("inputPath") is .Some(.Str(inp)) {
+        if ctx.source_texts.get_view(inp) is .Some(raw_src) {
+            let owned_src = raw_src.to_owned()
+            let fm_res = try { split_frontmatter(owned_src)? }
+            let body = match move fm_res {
+                .Ok(r) => r.body
+                .Err(_) => owned_src
+            }
+            return render_markdown_basic(body).trim()
         }
     }
-    count
+    if item.obj_get("content") is .Some(.Str(c)) {
+        return c
+    }
+    ""
 }
 
 priv fn render_feed_filter(
@@ -603,6 +708,9 @@ priv fn render_feed_filter(
         fail err("feed needs a format, 'rss', 'atom' or 'json', not '$format'")
     }
     let content_mode = fnamed_str(args, "content", "excerpt")
+    if content_mode != "excerpt" && content_mode != "full" && content_mode != "none" {
+        fail err("the 'content' of a feed must be 'excerpt', 'full' or 'none', not '$content_mode'")
+    }
     let limit = fnamed_i64(args, "limit", 20i64)
     let root = resolve_site_url(scopes, meta, fallback, ctx)
     if root.is_empty() {
@@ -625,18 +733,25 @@ priv fn render_feed_filter(
         .List(xs) => xs.clone()
         _ => []
     }
-    items.sort_by { a, b =>
-        let da = if a.obj_get("date") is .Some(v) { v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32) } else { DateTimeOffset.from_unix(0i64, 0i32) }
-        let db = if b.obj_get("date") is .Some(v) { v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32) } else { DateTimeOffset.from_unix(0i64, 0i32) }
-        DateTimeOffset.cmp_instant(db, da)
+    // Pre-extract dates once before sorting to avoid repeated map lookups in O(N log N) comparator
+    let order: Vec<(u64, DateTimeOffset)> = Vec.with_capacity(items.len())
+    for idx in 0..items.len() {
+        let dt = if items[idx].obj_get("date") is .Some(v) {
+            v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32)
+        } else {
+            DateTimeOffset.from_unix(0i64, 0i32)
+        }
+        order.push((idx, dt))
     }
+    order.sort_by { a, b => DateTimeOffset.cmp_instant(b.1, a.1) }
 
-    let tax_tags: Option<Node> = scopes.resolve_dotted(meta, "taxonomies.tags", fallback)
+    let tax_tags: Option<Node> = scopes.resolve_props_borrowed(meta, "taxonomies", ["tags"], fallback)
+    let tax_authors: Option<Node> = scopes.resolve_props_borrowed(meta, "taxonomies", ["authors"], fallback)
     let entries: Vec<FeedEntry> = []
-    let max_n = std.num.min(items.len(), std.num.max(limit, 0i64).to_u64())
-    for i in 0..max_n {
-        let it = items[i]
-        let dt = if it.obj_get("date") is .Some(v) { v.as_date() ?? DateTimeOffset.from_unix(0i64, 0i32) } else { DateTimeOffset.from_unix(0i64, 0i32) }
+    let max_n = std.num.min(order.len(), std.num.max(limit, 0i64).to_u64())
+    for k in 0..max_n {
+        let it = items[order[k].0]
+        let dt = order[k].1
         let item_url_raw = if it.obj_get("url") is .Some(.Str(u)) { u } else { "/" }
         let item_url = make_absolute_url(root, item_url_raw)
         let data = it.obj_get("data") ?? Node.empty_obj()
@@ -652,11 +767,33 @@ priv fn render_feed_filter(
                 cats.push(taxonomy_term_label(term))
             }
         }
-        let summary = if content_mode != "none" {
-            compute_item_excerpt(it, scopes, ctx)
-        } else {
-            ""
+
+        let item_authors: Vec<FeedAuthor> = []
+        let authors_node: Option<Node> = match data.obj_get("authors") {
+            .Some(.Null) | .None => data.obj_get("author")
+            other => other
         }
+        if authors_node is .Some(av) {
+            for aname in taxonomy_names(av) {
+                item_authors.push(resolve_feed_author(aname, tax_authors))
+            }
+        }
+
+        let item_desc = if data.obj_get("description") is .Some(.Str(d)) { d } else { "" }
+        let summary = ""
+        let full_html = ""
+        if content_mode == "full" {
+            full_html = compute_item_full_html(it, ctx)
+            // A full feed includes a summary only when the post has a description (matches Douze FeedFilters.cs).
+            if !item_desc.trim().is_empty() {
+                summary = "<p>${html_encode(item_desc)}</p>"
+            }
+        } else if content_mode == "excerpt" {
+            summary = compute_item_excerpt(it, scopes, ctx)
+        } else if !item_desc.trim().is_empty() {
+            summary = html_encode(item_desc)
+        }
+
         entries.push(FeedEntry {
             id: item_id,
             url: item_url,
@@ -664,8 +801,8 @@ priv fn render_feed_filter(
             date: dt,
             updated,
             summary,
-            content: "",
-            authors: [],
+            content: full_html,
+            authors: move item_authors,
             categories: move cats,
         })
     }
@@ -676,7 +813,7 @@ priv fn render_feed_filter(
         url: make_absolute_url(root, url_arg),
         feed_url: make_absolute_url(root, page_url),
         language: lang,
-        authors: [FeedAuthor { name: author_name, url: "" }],
+        authors: [resolve_feed_author(author_name, tax_authors)],
         entries: move entries,
     }
     match format {
@@ -698,12 +835,28 @@ pub fn collection_item_url(item: Node) -> str {
     ""
 }
 
+@overflow(wrap)
+priv fn fnv1a_feed_str(mut h: u64, s: str) {
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        h = (h ^ raw[i].to_u64()) * 1099511628211u64
+    }
+    h = (h ^ 0xFFu64) * 1099511628211u64
+}
+
 pub fn collection_sig(items: Vec<Node>) -> str {
     let n = items.len()
     if n == 0 { return "0" }
-    let first = collection_item_url(items[0])
-    let last = collection_item_url(items[n - 1])
-    "$n\x01$first\x01$last"
+    let h: u64 = 14695981039346656037u64
+    let first = ""
+    let last = ""
+    for i in 0..n {
+        let u = collection_item_url(items[i])
+        fnv1a_feed_str(mut h, u)
+        if i == 0 { first = u.clone() }
+        if i + 1 == n { last = move u }
+    }
+    "$n\x01$h\x01$first\x01$last"
 }
 
 priv fn collection_neighbor(

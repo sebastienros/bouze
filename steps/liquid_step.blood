@@ -15,7 +15,24 @@ pub fn run_liquid_step(
     let protect_fences = def.with_opts.obj_get("protect") != .Some(.Str("none"))
 
     let shared_opts = make_douze_options_with_partials(0u64, ctx, .None)
-    let sources_map = build_sources_map(scopes)
+    let needs_sources = !ctx.shortcodes.is_empty()
+    if !needs_sources {
+        for inc in ctx.parsed_includes {
+            if inc.has_liquid && (inc.body.contains("include_markdown") || inc.body.contains("markdown")) {
+                needs_sources = true
+                break
+            }
+        }
+    }
+    if !needs_sources {
+        for f in files {
+            if !f.is_binary && has_liquid_syntax(f.text) && (f.text.contains("include_markdown") || f.text.contains("markdown")) {
+                needs_sources = true
+                break
+            }
+        }
+    }
+    let sources_map: Map<str, str> = if needs_sources { build_sources_map(scopes) } else { Map.new() }
     let warnings: Vec<str> = []
 
     let workers = effective_workers(ctx.parallelism, files.len(), 32u64)
@@ -87,8 +104,8 @@ priv fn process_liquid_file(
     if f.is_binary || !has_liquid_syntax(f.text) || !match_set.is_match(f.path) {
         return
     }
-    // Check `liquid: false` opt-out
-    if scopes.resolve(f.metadata, "liquid", .None) == .Some(.Bool(false)) {
+    // Check `liquid: false` opt-out without cloning
+    if scopes.resolve_bool(f.metadata, "liquid") == .Some(false) {
         return
     }
 

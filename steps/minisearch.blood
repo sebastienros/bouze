@@ -18,6 +18,17 @@ pub fn run_minisearch_step(
     scopes: ScopeSet,
     parallelism: u64,
 ) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
+    run_minisearch_step_groups(def, [files.clone()], [0u64], scopes, parallelism)?
+}
+
+/// Zero-clone multi-dependency variant of `uses: minisearch`.
+pub fn run_minisearch_step_groups(
+    def: StepDefinition,
+    step_files: Vec<Vec<VirtualFile>>,
+    dep_indices: Vec<u64>,
+    scopes: ScopeSet,
+    parallelism: u64,
+) -> StepResult needs { std.tasks.Tasks } fails { BouzeError } {
     let default_match = GlobSet.parse(["**/*.html"])
     let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
     let out_dir_raw = if def.with_opts.obj_get("output") is .Some(.Str(s)) && !s.is_empty() { s } else { "search" }
@@ -38,14 +49,17 @@ pub fn run_minisearch_step(
     let has_skip = !skip_pats.is_empty()
     let skip_set = GlobSet.parse(skip_pats)
 
-    // Sort matching page indices deterministically by virtual file path (zero VirtualFile cloning!)
-    let page_indices: Vec<(str, u64)> = []
-    for i in 0..files.len() {
-        let f = files[i]
-        if f.is_binary || !match_set.is_match(f.path) { continue }
-        if has_skip && skip_set.is_match(f.path) { continue }
-        if scopes.resolve(f.metadata, "search", .None) == .Some(.Bool(false)) { continue }
-        page_indices.push((f.path.clone(), i))
+    // Sort matching page (path, dep_i, file_i) deterministically by virtual file path (zero VirtualFile cloning!)
+    let page_indices: Vec<(str, u64, u64)> = []
+    for dep_i in dep_indices {
+        let group = step_files[dep_i]
+        for i in 0..group.len() {
+            let f = group[i]
+            if f.is_binary || !match_set.is_match(f.path) { continue }
+            if has_skip && skip_set.is_match(f.path) { continue }
+            if scopes.resolve_bool(f.metadata, "search") == .Some(false) { continue }
+            page_indices.push((f.path.clone(), dep_i, i))
+        }
     }
     page_indices.sort_by { a, b => cmp_str(a.0, b.0) }
 
@@ -53,8 +67,8 @@ pub fn run_minisearch_step(
     let next_id: u64 = 0
     let workers = effective_workers(parallelism, page_indices.len(), 16u64)
     if workers <= 1u64 {
-        for pair in page_indices {
-            let f = files[pair.1]
+        for entry in page_indices {
+            let f = step_files[entry.1][entry.2]
             extract_one_search_file(f, scopes, mut next_id, mut docs)
         }
     } else {
@@ -63,7 +77,8 @@ pub fn run_minisearch_step(
             let local_docs: Vec<SearchDoc> = []
             let local_id: u64 = 0
             for k in s..e {
-                let f = files[page_indices[k].1]
+                let entry = page_indices[k]
+                let f = step_files[entry.1][entry.2]
                 extract_one_search_file(f, scopes, mut local_id, mut local_docs)
             }
             move local_docs
@@ -146,6 +161,7 @@ priv fn resolve_search_keywords(meta: Metadata, scopes: ScopeSet) -> str {
 }
 
 priv fn append_search_kw_field(meta: Metadata, scopes: ScopeSet, key: str, mut parts: Vec<str>) {
+    if !scopes.has_non_null(meta, key) { return }
     let .Some(node) = scopes.resolve(meta, key, .None) else { return }
     match node {
         .Str(s) => {
@@ -164,48 +180,204 @@ priv fn append_search_kw_field(meta: Metadata, scopes: ScopeSet, key: str, mut p
     }
 }
 
+/// Tag-aware extraction of the inner HTML of `[data-search-body]`, `<main>`, or `<body>`, skipping comments/scripts/styles/pre.
 priv fn extract_search_body(html: str) -> str {
-    let marker: Option<u64> = try { html.find("data-search-body")? }
-    if marker is .Some(mp) {
-        let gt: Option<u64> = try { html.find_from(">", mp)? }
-        if gt is .Some(start) {
-            let end_art: Option<u64> = try { html.find_from("</article>", start)? }
-            if end_art is .Some(ea) {
-                return html[start + 1..ea].clone()
+    let n = html.len()
+    let data_body_start: Option<u64> = .None
+    let data_body_tag: str = ""
+    let main_start: Option<u64> = .None
+    let body_start: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<", i)? }
+        let .Some(lt) = lt_opt else { break }
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+            let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
+            i = if ce is .Some(p) { p + 3 } else { n }
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "script") {
+            let gt = find_html_tag_end(html, lt + 7) ?? n
+            i = skip_html_raw_element_end(html, "script", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "style") {
+            let gt = find_html_tag_end(html, lt + 6) ?? n
+            i = skip_html_raw_element_end(html, "style", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "pre") {
+            let gt = find_html_tag_end(html, lt + 4) ?? n
+            i = skip_html_raw_element_end(html, "pre", gt + 1)
+            continue
+        }
+        let name_start = lt + 1
+        if name_start >= n { break }
+        let c0 = html.byte(name_start)
+        if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+            let gt = find_html_tag_end(html, name_start) ?? n
+            i = if gt < n { gt + 1 } else { n }
+            continue
+        }
+        let name_end = name_start + 1
+        while name_end < n {
+            let c = html.byte(name_end)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+                name_end = name_end + 1
+            } else {
+                break
             }
-            let end_main: Option<u64> = try { html.find_from("</main>", start)? }
-            if end_main is .Some(em) {
-                return html[start + 1..em].clone()
+        }
+        let .Some(gt) = find_html_tag_end(html, name_end) else { break }
+        if data_body_start is .None && gt > name_end {
+            let attrs: view str = html[name_end..gt]
+            if has_html_attr_name(attrs, "data-search-body") {
+                data_body_start = .Some(gt + 1)
+                data_body_tag = to_ascii_lower(html[name_start..name_end].clone())
+                break
             }
         }
-    }
-    let main_opt: Option<u64> = try { html.find("<main")? }
-    if main_opt is .Some(mp) {
-        let gt: Option<u64> = try { html.find_from(">", mp)? }
-        let em: Option<u64> = try { html.find_from("</main>", mp)? }
-        if gt is .Some(s) && em is .Some(e) && e > s {
-            return html[s + 1..e].clone()
+        if main_start is .None && eq_ascii_ci_slice(html, name_start, name_end, "main") {
+            main_start = .Some(gt + 1)
+        } else if body_start is .None && eq_ascii_ci_slice(html, name_start, name_end, "body") {
+            body_start = .Some(gt + 1)
         }
+        i = gt + 1
     }
-    let body_opt: Option<u64> = try { html.find("<body")? }
-    if body_opt is .Some(bp) {
-        let gt: Option<u64> = try { html.find_from(">", bp)? }
-        let eb: Option<u64> = try { html.find_from("</body>", bp)? }
-        if gt is .Some(s) && eb is .Some(e) && e > s {
-            return html[s + 1..e].clone()
-        }
+
+    if data_body_start is .Some(s) {
+        let e = find_matching_close_tag(html, data_body_tag, s)
+        return html[s..e].clone()
+    }
+    if main_start is .Some(s) {
+        let e = find_matching_close_tag(html, "main", s)
+        return html[s..e].clone()
+    }
+    if body_start is .Some(s) {
+        let e = find_matching_close_tag(html, "body", s)
+        return html[s..e].clone()
     }
     // Strip <title>...</title> when scanning full fragment without <body>
-    let title_pos: Option<u64> = try { html.find("<title")? }
-    if title_pos is .Some(tp) {
-        let te: Option<u64> = try { html.find_from("</title>", tp)? }
-        if te is .Some(end_t) {
-            let pre = html[0..tp]
-            let post = html[end_t + 8..html.len()]
+    if find_html_open_tag_pos_ci(html, "title") is .Some(tp) {
+        if find_html_close_tag_ci(html, "title", tp + 6) is .Some(te) {
+            let close_gt = find_html_tag_end(html, te + 7) ?? (te + 7)
+            let pre: view str = html[0..tp]
+            let post: view str = if close_gt + 1 < n { html[close_gt + 1..n] } else { "" }
             return "$pre$post"
         }
     }
     html.clone()
+}
+
+priv fn find_html_open_tag_pos_ci(html: str, tag_lower: str) -> Option<u64> {
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<", i)? }
+        let .Some(lt) = lt_opt else { return .None }
+        if match_html_open_tag_ci(html, lt, tag_lower) {
+            return .Some(lt)
+        }
+        i = lt + 1
+    }
+    .None
+}
+
+priv fn find_matching_close_tag(html: str, tag_lower: str, start: u64) -> u64 {
+    let n = html.len()
+    let depth: u64 = 1
+    let i = start
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<", i)? }
+        let .Some(lt) = lt_opt else { return n }
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+            let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
+            i = if ce is .Some(p) { p + 3 } else { n }
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "script") {
+            let gt = find_html_tag_end(html, lt + 7) ?? n
+            i = skip_html_raw_element_end(html, "script", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "style") {
+            let gt = find_html_tag_end(html, lt + 6) ?? n
+            i = skip_html_raw_element_end(html, "style", gt + 1)
+            continue
+        }
+        if lt + 2 + tag_lower.len() < n && html.byte(lt + 1) == '/' && eq_ascii_ci_slice(html, lt + 2, lt + 2 + tag_lower.len(), tag_lower) {
+            let after = html.byte(lt + 2 + tag_lower.len())
+            if after == '>' || after == ' ' || after == '\t' || after == '\n' || after == '\r' {
+                depth = depth - 1
+                if depth == 0 {
+                    return lt
+                }
+                let gt = find_html_tag_end(html, lt + 2 + tag_lower.len()) ?? n
+                i = if gt < n { gt + 1 } else { n }
+                continue
+            }
+        } else if match_html_open_tag_ci(html, lt, tag_lower) {
+            let gt = find_html_tag_end(html, lt + 1 + tag_lower.len()) ?? n
+            let self_close = gt > lt && html.byte(gt - 1) == '/'
+            if !self_close {
+                depth = depth + 1
+            }
+            i = if gt < n { gt + 1 } else { n }
+            continue
+        }
+        let gt = find_html_tag_end(html, lt + 1) ?? n
+        i = if gt < n { gt + 1 } else { n }
+    }
+    n
+}
+
+/// Check if an attribute list contains an exact attribute name (boolean or valued), respecting quotes.
+priv fn has_html_attr_name(attrs: str, attr_lower: str) -> bool {
+    let n = attrs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = attrs.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' {
+            i = i + 1
+            continue
+        }
+        let name_start = i
+        while i < n {
+            let c = attrs.byte(i)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '=' || c == '/' || c == '>' {
+                break
+            }
+            i = i + 1
+        }
+        let name_end = i
+        if name_end > name_start && eq_ascii_ci_slice(attrs, name_start, name_end, attr_lower) {
+            return true
+        }
+        while i < n && (attrs.byte(i) == ' ' || attrs.byte(i) == '\t' || attrs.byte(i) == '\n' || attrs.byte(i) == '\r') {
+            i = i + 1
+        }
+        if i < n && attrs.byte(i) == '=' {
+            i = i + 1
+            while i < n && (attrs.byte(i) == ' ' || attrs.byte(i) == '\t' || attrs.byte(i) == '\n' || attrs.byte(i) == '\r') {
+                i = i + 1
+            }
+            if i < n {
+                let q = attrs.byte(i)
+                if q == '"' || q == '\'' {
+                    i = i + 1
+                    while i < n && attrs.byte(i) != q { i = i + 1 }
+                    if i < n { i = i + 1 }
+                } else {
+                    while i < n {
+                        let c = attrs.byte(i)
+                        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' { break }
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn extract_page_sections(
@@ -216,37 +388,78 @@ priv fn extract_page_sections(
     mut next_id: u64,
     mut docs: Vec<SearchDoc>,
 ) {
-    // Split body on `<h2`, `<h3`, `<h4` headings with hierarchy breadcrumb `"Parent › Child"`
+    // Split body on `<h2`, `<h3`, `<h4` headings with hierarchy breadcrumb `"Parent › Child"`,
+    // skipping HTML comments and raw/non-section containers (<script>, <style>, <noscript>, <template>, <svg>, <pre>).
     let cur_url = base_url.clone()
     let cur_heading = ""
     let cur_kw = keywords.clone()
     let heading_stack: Vec<(u8, str)> = []
     let seg_start: u64 = 0
+    let n = html.len()
     let i: u64 = 0
 
-    while i < html.len() {
-        let h_opt: Option<u64> = try { html.find_from("<h", i)? }
-        let .Some(hp) = h_opt else { break }
-        if hp + 3 < html.len() && (html.byte(hp + 2) == '2' || html.byte(hp + 2) == '3' || html.byte(hp + 2) == '4') {
-            let ch3 = html.byte(hp + 3)
-            if ch3 == ' ' || ch3 == '>' {
-                let chunk = html[seg_start..hp].clone()
-                push_search_section(cur_url, title, cur_heading, cur_kw, chunk, mut next_id, mut docs)
+    while i < n {
+        let lt_opt: Option<u64> = try { html.find_from("<", i)? }
+        let .Some(lt) = lt_opt else { break }
+        // Skip HTML comments
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+            let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
+            i = if ce is .Some(p) { p + 3 } else { n }
+            continue
+        }
+        // Skip containers whose inner text/tags must never split page sections
+        if match_html_open_tag_ci(html, lt, "script") {
+            let gt = find_html_tag_end(html, lt + 7) ?? n
+            i = skip_html_raw_element_end(html, "script", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "style") {
+            let gt = find_html_tag_end(html, lt + 6) ?? n
+            i = skip_html_raw_element_end(html, "style", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "noscript") {
+            let gt = find_html_tag_end(html, lt + 9) ?? n
+            i = skip_html_raw_element_end(html, "noscript", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "template") {
+            let gt = find_html_tag_end(html, lt + 9) ?? n
+            i = skip_html_raw_element_end(html, "template", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "svg") {
+            let gt = find_html_tag_end(html, lt + 4) ?? n
+            i = skip_html_raw_element_end(html, "svg", gt + 1)
+            continue
+        }
+        if match_html_open_tag_ci(html, lt, "pre") {
+            let gt = find_html_tag_end(html, lt + 4) ?? n
+            i = skip_html_raw_element_end(html, "pre", gt + 1)
+            continue
+        }
 
-                let gt: Option<u64> = try { html.find_from(">", hp + 3)? }
-                let .Some(tag_end) = gt else { break }
-                let level = html.byte(hp + 2) - '0'
-                let close_tag = "</h$level>"
-                let ce: Option<u64> = try { html.find_from(close_tag, tag_end + 1)? }
-                let .Some(close_pos) = ce else {
+        if lt + 3 < n && (html.byte(lt + 1) == 'h' || html.byte(lt + 1) == 'H') {
+            let d = html.byte(lt + 2)
+            let ch3 = html.byte(lt + 3)
+            if (d == '2' || d == '3' || d == '4') && (ch3 == ' ' || ch3 == '>' || ch3 == '\t' || ch3 == '\n' || ch3 == '\r') {
+                let .Some(tag_end) = find_html_tag_end(html, lt + 3) else { break }
+                let level = d - '0'
+                let htag = "h$level"
+                let .Some(close_pos) = find_html_close_tag_ci(html, htag, tag_end + 1) else {
                     i = tag_end + 1
                     continue
                 }
-                let attrs = html[hp + 3..tag_end].clone()
+                let close_gt = find_html_tag_end(html, close_pos + 4) ?? (close_pos + 4)
+
+                let chunk: view str = html[seg_start..lt]
+                push_search_section(cur_url, title, cur_heading, cur_kw, chunk, mut next_id, mut docs)
+
+                let attrs: view str = html[lt + 3..tag_end]
                 let hid = extract_html_attr(attrs, "id")
-                let h_inner = html[tag_end + 1..close_pos].clone()
+                let h_inner: view str = html[tag_end + 1..close_pos]
                 let anc_pos: Option<u64> = try { h_inner.find("<a class=\"heading-anchor\"")? }
-                let clean_h = if anc_pos is .Some(ap) { h_inner[0..ap].clone() } else { h_inner }
+                let clean_h = if anc_pos is .Some(ap) { h_inner[0..ap].clone() } else { h_inner.to_owned() }
                 let h_text = collapse_ws(html_decode_basic(strip_html_tags(clean_h)))
 
                 while !heading_stack.is_empty() && heading_stack[heading_stack.len() - 1].0 >= level {
@@ -261,15 +474,25 @@ priv fn extract_page_sections(
                 cur_heading = bread.to_str() ?? ""
                 cur_url = if hid.is_empty() { base_url.clone() } else { "$base_url#$hid" }
                 cur_kw = ""
-                seg_start = close_pos + close_tag.len()
+                seg_start = close_gt + 1
                 i = seg_start
                 continue
             }
         }
-        i = hp + 2
+        // Advance past opening tag safely so quoted `<h2>` inside an attribute never splits sections
+        if lt + 1 < n {
+            let c1 = html.byte(lt + 1)
+            if (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') || c1 == '/' {
+                if find_html_tag_end(html, lt + 2) is .Some(t_end) {
+                    i = t_end + 1
+                    continue
+                }
+            }
+        }
+        i = lt + 1
     }
 
-    let tail = html[seg_start..html.len()].clone()
+    let tail: view str = html[seg_start..n]
     push_search_section(cur_url, title, cur_heading, cur_kw, tail, mut next_id, mut docs)
 }
 
@@ -319,19 +542,20 @@ priv fn is_search_void_tag(name: str) -> bool {
 }
 
 priv fn split_prose_and_code(html: str) -> (str, str) {
-    let prose = std.bytes.Bytes.with_capacity(html.len())
+    let n = html.len()
+    let prose = std.bytes.Bytes.with_capacity(n)
     let code = std.bytes.Bytes.new()
     let ignore_depth: u64 = 0
     let pre_depth: u64 = 0
     let tag_stack: Vec<(str, bool, bool)> = [] // (tag_name, opened_ignore, opened_pre)
     let i: u64 = 0
 
-    while i < html.len() {
+    while i < n {
         let lt_opt: Option<u64> = try { html.find_from("<", i)? }
         let .Some(lt) = lt_opt else {
             if ignore_depth == 0 {
-                if pre_depth > 0 { code.push_str(html[i..html.len()]) }
-                else { prose.push_str(html[i..html.len()]) }
+                if pre_depth > 0 { code.push_str(html[i..n]) }
+                else { prose.push_str(html[i..n]) }
             }
             break
         }
@@ -340,17 +564,29 @@ priv fn split_prose_and_code(html: str) -> (str, str) {
             else { prose.push_str(html[i..lt]) }
         }
         // HTML comment
-        if lt + 3 < html.len() && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
+        if lt + 3 < n && html.byte(lt + 1) == '!' && html.byte(lt + 2) == '-' && html.byte(lt + 3) == '-' {
             let ce: Option<u64> = try { html.find_from("-->", lt + 4)? }
-            i = if ce is .Some(p) { p + 3 } else { html.len() }
+            i = if ce is .Some(p) { p + 3 } else { n }
             continue
         }
-        let gt_opt: Option<u64> = try { html.find_from(">", lt + 1)? }
-        let .Some(gt) = gt_opt else { break }
+        // Quoted-attribute-aware tag end scan so `>` inside attributes like `title="x > y"` never leaks into prose
+        let .Some(gt) = find_html_tag_end(html, lt + 1) else { break }
 
-        if lt + 1 < html.len() && html.byte(lt + 1) == '/' {
-            // Closing tag
-            let tname = to_ascii_lower(html[lt + 2..gt].trim())
+        if lt + 1 < n && html.byte(lt + 1) == '/' {
+            // Fast path for closing `</span>` inside syntax-highlighted `<pre>` blocks (never block, never ignore, never pre)
+            let cname_start = lt + 2
+            while cname_start < gt && (html.byte(cname_start) == ' ' || html.byte(cname_start) == '\t') {
+                cname_start = cname_start + 1
+            }
+            let cname_end = gt
+            while cname_end > cname_start && (html.byte(cname_end - 1) == ' ' || html.byte(cname_end - 1) == '\t' || html.byte(cname_end - 1) == '\n' || html.byte(cname_end - 1) == '\r') {
+                cname_end = cname_end - 1
+            }
+            if pre_depth > 0 && ignore_depth == 0 && eq_ascii_ci_slice(html, cname_start, cname_end, "span") {
+                i = gt + 1
+                continue
+            }
+            let tname = to_ascii_lower(html[cname_start..cname_end].clone())
             if is_search_block_tag(tname) && ignore_depth == 0 {
                 if pre_depth > 0 { code.push_byte(' ') }
                 else { prose.push_byte(' ') }
@@ -378,23 +614,48 @@ priv fn split_prose_and_code(html: str) -> (str, str) {
             continue
         }
 
-        if lt + 1 < html.len() && (html.byte(lt + 1) == '!' || html.byte(lt + 1) == '?') {
+        if lt + 1 < n && (html.byte(lt + 1) == '!' || html.byte(lt + 1) == '?') {
             i = gt + 1
             continue
         }
 
-        // Opening tag
-        let raw_inner = html[lt + 1..gt].trim()
-        let self_closing = raw_inner.ends_with("/")
+        // Opening tag: slice tag name and attrs without allocating until needed
+        let tstart = lt + 1
+        while tstart < gt && (html.byte(tstart) == ' ' || html.byte(tstart) == '\t' || html.byte(tstart) == '\n' || html.byte(tstart) == '\r') {
+            tstart = tstart + 1
+        }
+        let tend = tstart
+        while tend < gt {
+            let b = html.byte(tend)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' { break }
+            tend = tend + 1
+        }
+        let aend = gt
+        while aend > tend && (html.byte(aend - 1) == ' ' || html.byte(aend - 1) == '\t' || html.byte(aend - 1) == '\n' || html.byte(aend - 1) == '\r') {
+            aend = aend - 1
+        }
+        let self_closing = aend > tend && html.byte(aend - 1) == '/'
         if self_closing {
-            raw_inner = raw_inner[0..raw_inner.len() - 1].trim()
+            aend = aend - 1
         }
-        let sp: u64 = 0
-        while sp < raw_inner.len() && raw_inner.byte(sp) != ' ' && raw_inner.byte(sp) != '\t' && raw_inner.byte(sp) != '\n' && raw_inner.byte(sp) != '\r' {
-            sp = sp + 1
+
+        // Ultra-fast path for syntax-highlighted `<span style="...">` inside `<pre>`
+        if pre_depth > 0 && ignore_depth == 0 && eq_ascii_ci_slice(html, tstart, tend, "span") {
+            let attrs_view: view str = html[tend..aend]
+            if !attrs_view.contains("aria-hidden") && !attrs_view.contains("sr-only") && !attrs_view.contains("data-search-ignore") && !attrs_view.contains("hidden") {
+                i = gt + 1
+                continue
+            }
         }
-        let tname = to_ascii_lower(raw_inner[0..sp].clone())
-        let attrs = if sp < raw_inner.len() { raw_inner[sp..raw_inner.len()].clone() } else { "" }
+
+        let tname = to_ascii_lower(html[tstart..tend].clone())
+        let attrs: view str = if tend < aend { html[tend..aend] } else { "" }
+
+        // Skip raw-text ignored elements immediately (`<script>`, `<style>`, `<noscript>`, `<template>`)
+        if tname == "script" || tname == "style" || tname == "noscript" || tname == "template" {
+            i = skip_html_raw_element_end(html, tname, gt + 1)
+            continue
+        }
 
         if is_search_block_tag(tname) && ignore_depth == 0 {
             if pre_depth > 0 { code.push_byte(' ') }
@@ -403,28 +664,25 @@ priv fn split_prose_and_code(html: str) -> (str, str) {
 
         let is_void = self_closing || is_search_void_tag(tname)
         if !is_void {
-            let cls = extract_html_attr(attrs, "class")
-            let is_hidden_diagram_pre = tname == "pre" && attrs.contains("hidden")
-            let should_ignore = tname == "script"
-                || tname == "style"
-                || tname == "noscript"
-                || tname == "template"
-                || tname == "svg"
+            let cls = if attrs.contains("class") { extract_html_attr(attrs, "class") } else { "" }
+            let has_hidden = has_html_attr_name(attrs, "hidden")
+            let is_hidden_diagram_pre = tname == "pre" && has_hidden
+            let should_ignore = tname == "svg"
                 || tname == "canvas"
                 || tname == "iframe"
                 || tname == "button"
                 || tname == "select"
                 || tname == "textarea"
                 || tname == "h1"
-                || attrs.contains("data-search-ignore")
-                || attrs.contains("aria-hidden=\"true\"")
-                || (!is_hidden_diagram_pre && (attrs.contains(" hidden") || attrs.ends_with("hidden")))
+                || has_html_attr_name(attrs, "data-search-ignore")
+                || (attrs.contains("aria-hidden") && extract_html_attr(attrs, "aria-hidden") == "true")
+                || (!is_hidden_diagram_pre && has_hidden)
                 || cls.contains("sr-only")
                 || cls.contains("heading-anchor")
             let is_pre = tname == "pre"
             if should_ignore { ignore_depth = ignore_depth + 1 }
             if is_pre { pre_depth = pre_depth + 1 }
-            tag_stack.push((tname, should_ignore, is_pre))
+            tag_stack.push((move tname, should_ignore, is_pre))
         }
 
         i = gt + 1

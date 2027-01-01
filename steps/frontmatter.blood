@@ -100,9 +100,9 @@ priv fn process_frontmatter_file(
         node_merge_into(mut f.metadata.own, fm.data)
     }
 
-    // Check draft & future date
-    let is_draft = scopes.resolve(f.metadata, "draft", .None) == .Some(.Bool(true))
-    let is_future_allowed = scopes.resolve(f.metadata, "future", .None) == .Some(.Bool(true))
+    // Check draft & future date without cloning metadata nodes
+    let is_draft = scopes.resolve_bool(f.metadata, "draft") == .Some(true)
+    let is_future_allowed = scopes.resolve_bool(f.metadata, "future") == .Some(true)
     let is_future = false
     if f.metadata.get_own("date") is .Some(dv) {
         if dv.as_date() is .Some(dt) && dt.unix_sec > ctx.build_date.unix_sec {
@@ -116,15 +116,9 @@ priv fn process_frontmatter_file(
         return
     }
 
-    // Enforce `with.require`
+    // Enforce `with.require` without cloning required values
     for rk in required_keys {
-        let found = scopes.resolve(f.metadata, rk, .None)
-        let missing = match found {
-            .None => true
-            .Some(.Null) => true
-            _ => false
-        }
-        if missing {
+        if !scopes.has_non_null(f.metadata, rk) {
             fail err("frontmatter: ${f.path}: required key '$rk' is missing")
         }
     }

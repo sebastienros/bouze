@@ -237,6 +237,7 @@ pub fn content_type_from_path(path: str) -> str {
         ".webp" => "image/webp"
         ".gif" => "image/gif"
         ".woff2" => "font/woff2"
+        ".wasm" => "application/wasm"
         _ => "application/octet-stream"
     }
 }
