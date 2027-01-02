@@ -62,16 +62,16 @@ priv fn process_links_file(mut f: VirtualFile, match_set: GlobSet, base_path: st
 }
 
 /// `uses: check-links`: verifies all internal links and fragment anchors across the site (and redirects).
+/// With `with.errors: warn`, prints the broken links as warnings.
 pub fn run_check_links_step(
     def: StepDefinition,
-    files: Vec<VirtualFile>,
+    move files: Vec<VirtualFile>,
     ctx: BuildContext,
-) -> StepResult fails { BouzeError } {
-    let _ = check_links_validate_groups(def, [files.clone()], [0u64], ctx)?
-    StepResult.files_only([])
+) -> StepResult needs { std.sys.Stdio } fails { BouzeError } {
+    run_check_links_step_groups(def, [move files], [0u64], ctx)?
 }
 
-/// Zero-clone multi-dependency variant of `uses: check-links` that also emits warnings when `with.errors: warn`.
+/// Zero-clone multi-dependency variant of `uses: check-links`.
 pub fn run_check_links_step_groups(
     def: StepDefinition,
     step_files: Vec<Vec<VirtualFile>>,

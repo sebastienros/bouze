@@ -465,7 +465,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
                     file_count = res.files.len()
                 }
                 "check-links" => {
-                    res = run_check_links_step(def, incoming, ctx)?
+                    res = run_check_links_step(def, move incoming, ctx)?
                 }
                 "minisearch" => {
                     res = run_minisearch_step(def, incoming, scopes, ctx.parallelism)?

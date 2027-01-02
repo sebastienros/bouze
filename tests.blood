@@ -204,7 +204,7 @@ test "check-code accepts multi-doc yaml and rejects broken json" {
 }
 
 test "links and check-links validate internal links and fragments" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let f1_meta = Metadata.new("/a/")
         f1_meta.own.obj_set("url", .Str("/a/"))
         let f1 = VirtualFile.from_text("/a/index.html", "", "<a href=\"/b/#sec\">B</a>", move f1_meta, .None)
@@ -217,14 +217,14 @@ test "links and check-links validate internal links and fragments" {
         let ctx = test_ctx()
         let links_res = run_links_step(links_def, [move f1, move f2], ctx)?
         let check_def = test_step("check-links", "check-links", Node.empty_obj())
-        let _ = run_check_links_step(check_def.clone(), links_res.files, ctx)?
+        let _ = run_check_links_step(check_def.clone(), move links_res.files, ctx)?
 
         // Broken link must fail
         let f3_meta = Metadata.new("/c/")
         f3_meta.own.obj_set("url", .Str("/c/"))
         let f3 = VirtualFile.from_text("/c/index.html", "", "<a href=\"/missing/\">Oops</a>", move f3_meta, .None)
         let bad_links = run_links_step(test_step("links", "links", Node.empty_obj()), [move f3], ctx)?
-        let bad_res: Option<StepResult> = try { run_check_links_step(check_def, bad_links.files, ctx)? }
+        let bad_res: Option<StepResult> = try { run_check_links_step(check_def, move bad_links.files, ctx)? }
         assert bad_res is .None
     }
 }
@@ -933,6 +933,33 @@ test "a build without a write step gives a warning" {
     }
 }
 
+test "check-links with `errors: warn` prints the broken links, also for a step with `inputs`" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-check-links")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content")?
+        std.sys.write_text("$root/_content/index.html", "<a href=\"/gone/\">Gone</a> <a href=\"/file.txt\">File</a>\n")?
+        std.sys.write_text("$root/file.txt", "text\n")?
+        let gone = "warn: /_content/index.html: broken link '/gone/' (resolved to '/gone/')\n"
+        let file = "warn: /_content/index.html: broken link '/file.txt' (resolved to '/file.txt')\n"
+        for (inputs, quiet, text) in [
+            ("", false, "$gone$file"),
+            ("inputs: 'file.txt', ", false, gone),
+            ("inputs: 'file.txt', ", true, ""),
+        ] {
+            std.sys.write_text("$root/bouze.yml", "steps:\n  pages: { inputs: '_content/**', uses: frontmatter }\n  links: { needs: pages, uses: links }\n  check: { needs: links, ${inputs}uses: check-links, with: { errors: warn } }\n  write: { needs: links, uses: write }\n")?
+            provide { std.sys.Stdio.Capture } {
+                let opts = BuildOptions.default()
+                opts.source_dir = root.clone()
+                opts.quiet = quiet
+                let _ = run_build(opts)?
+                assert std.sys.Stdio.Capture.stderr_text()? == text
+            }
+        }
+    }
+}
+
 test "headings scanner skips raw elements, ignores data-id, handles > in attrs, and slugs Unicode" {
     provide { std.tasks.PoolTasks } {
         let html = "<script><h2>Not A Heading</h2></script><style><h2>Also Ignored</h2></style><svg><text><h2>SVG</h2></text></svg><template><h2>Tpl</h2></template><pre><h2>Pre</h2></pre><h2 data-id=\"wrong\" title=\"a > b\">Über — Café!🚀</h2><h3 id=\"custom-id\">Custom</h3>"
@@ -956,7 +983,7 @@ test "headings scanner skips raw elements, ignores data-id, handles > in attrs, 
 }
 
 test "links base-path rewriting and check-links anchorless fragments, ignore, and warn" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let ctx = test_ctx()
         ctx.site.url = "https://example.com/docs"
         let def_links = test_step("links", "links", parse_yaml("base-path: true")?)
