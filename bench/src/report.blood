@@ -7,12 +7,12 @@ pub struct Result {
     /// Empty if there is no base, or if the base cannot build the site.
     pub base: Builds
     pub head: Builds
-    /// The number of files in the output of the head.
+    /// The number of files in the output of the head, and of the files that only the base writes.
     pub files: u64 = 0
     pub changed: Vec<str> = []
 }
 
-/// The results of one function of `blood bench`. The values of the base are 0 if only the head has the function.
+/// The results of one function of `blood bench`. The times and allocations of a version without the function are 0.
 @derive(Eq, Show)
 pub struct Function {
     pub name: str
@@ -71,15 +71,18 @@ priv fn count_cell(base: u64, head: u64, unit: u64, name: str) -> str {
     if head == 0 { "-" } else { cell("${grouped((head + unit / 2) / unit)}$name", base.to_f64(), head.to_f64()) }
 }
 
+/// The message of a program as code on one line, with 300 bytes or less.
+pub fn quote(message: str) -> str {
+    let line = std.text.trim(message.replace("\r", " ").replace("\n", " ").replace("`", "'"))
+    if line.is_empty() { "no message" } else { "`${line[0..std.text.floor_char_boundary(line, 300)]}`" }
+}
+
 priv fn row(r: Result) -> str {
-    if !r.head.error.is_empty() {
-        let message = r.head.error.replace("\n", " ").replace("|", "\\|")
-        return "| `${r.name}` | Error: ${message[0..std.text.floor_char_boundary(message, 300)]} | | | | |\n"
-    }
+    if !r.head.error.is_empty() { return "| `${r.name}` | Error | | | | |\n" }
     let instructions = count_cell(r.base.instructions, r.head.instructions, 1000000, " M")
     let allocations = count_cell(r.base.allocations, r.head.allocations, 1000, " k")
     let wall = median_cell(r.base.wall_ns, r.head.wall_ns, "ms")
-    let memory = median_cell(r.base.memory, r.head.memory, "MB")
+    let memory = if median(r.head.memory) > r.head.memory_floor { median_cell(r.base.memory, r.head.memory, "MB") } else { "at most ${median_cell([], r.head.memory, "MB")}" }
     let changed = if r.base.wall_ns.is_empty() { "-" } else { "${grouped(r.changed.len())} of ${grouped(r.files)}" }
     "| `${r.name}` | $instructions | $allocations | $wall | $memory | $changed |\n"
 }
@@ -95,7 +98,7 @@ priv fn changes(results: [Result], sign: f64) -> str {
 }
 
 /// The report as Markdown.
-pub fn report(results: [Result], functions: [Function], versions: Versions, pairs: u64) -> str {
+pub fn report(results: [Result], functions: [Function], errors: [str], versions: Versions, pairs: u64) -> str {
     let out: str = "## Benchmarks\n\n"
     if versions.base.is_empty() {
         out.push("Program: ${versions.head}. Machine: ${versions.machine}.\n\n")
@@ -111,10 +114,18 @@ pub fn report(results: [Result], functions: [Function], versions: Versions, pair
     }
     out.push("| Site | Instructions | Allocations | Time | Memory | Changed files |\n| --- | ---: | ---: | ---: | ---: | ---: |\n")
     for r in results { out.push(row(r)) }
+    if errors.len > 0 {
+        out.push("\nErrors:\n\n")
+        for e in errors { out.push("- $e\n") }
+    }
     out.push("\nSize of the program: ${cell("${grouped(versions.head_size / 1000)} kB", versions.base_size.to_f64(), versions.head_size.to_f64())}.\n")
     if !functions.is_empty() {
         out.push("\n<details>\n<summary>Functions of the Liquid package</summary>\n\n| Function | Time | Allocations |\n| --- | ---: | ---: |\n")
         for f in functions {
+            if f.head_ns == 0.0 {
+                out.push("| `${f.name}` | removed | |\n")
+                continue
+            }
             let ns = cell("${grouped(f.head_ns.to_u64())} ns", f.base_ns, f.head_ns)
             let allocations = cell(grouped(f.head_allocations.to_u64()), f.base_allocations, f.head_allocations)
             out.push("| `${f.name}` | $ns | $allocations |\n")
@@ -134,7 +145,7 @@ pub fn report(results: [Result], functions: [Function], versions: Versions, pair
     out.push("- Instructions and allocations: one build with one thread. ${if std.os.target() is .MacOs { "On macOS, the instructions include the work of the system for the files, and change by some percent each time." } else { "These numbers are the same each time, so a small change is real." }}\n")
     out.push("- Time and memory: the median of $pairs builds with all threads. A bold change is in almost all pairs of builds. Other changes can come from the machine.\n")
     out.push("- Changed files: the files of the output that are not the same as in the build of the base.\n")
-    out.push("- Functions of the Liquid package: the shortest time of `blood bench`.\n\n")
+    out.push("- Functions of the Liquid package: the shortest time of `blood bench`. The time can change by 10% without a change of the code.\n\n")
     for r in results { out.push("- `${r.name}`: ${r.about}\n") }
     out.push("\n</details>\n")
     out

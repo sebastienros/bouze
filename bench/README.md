@@ -13,9 +13,13 @@ blood build -o bouze
 blood run --release bench.main -- --base ../base --head .
 ```
 
-`--only pages,blog` builds only these sites. Without `--base`, the report has only the numbers of one version. `--help` shows all options.
+`--only pages,blog` builds only these sites. Without `--base`, the report has only the numbers of one version. `--help` shows all options. `git worktree remove ../base` deletes the folder of the base.
+
+The program runs on Linux and macOS.
 
 On Linux, install `valgrind` to count the instructions. Without it, `blood profile` reads the hardware counters of the processor. On macOS, the instructions include the work of the system for the files, and the number can change by 10% from one run to the next.
+
+If a tool cannot measure a version, or if the head cannot build a site, the report shows the error and the program ends with the exit code 1.
 
 ## Add a site
 

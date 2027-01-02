@@ -59,7 +59,7 @@ priv fn digits(n: u64, width: u64) -> str {
     text
 }
 
-/// The date of item `i`: one day after the date of the item before it.
+/// The date of item `i`, in months of 28 days.
 priv fn date(i: u64) -> str {
     "${2016 + i / 336}-${digits(i / 28 % 12 + 1, 2)}-${digits(i % 28 + 1, 2)}"
 }
@@ -218,6 +218,7 @@ layout: base.html
 
 priv fn markdown_site() -> Vec<File> {
     let files: Vec<File> = [
+        file("bouze.yml", "markdown: { tabs: { output: assets/tabs } }\n"),
         file("_data/layout.yml", "base.html\n"),
         file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }}</title></head><body>{{ content }}</body></html>\n"),
     ]
@@ -289,7 +290,7 @@ priv fn code_site() -> Vec<File> {
 
 priv fn markup_site() -> Vec<File> {
     let files: Vec<File> = [
-        file("bouze.yml", "markdown: { math: true, mermaid: true, graphviz: true, charts: true }\n"),
+        file("bouze.yml", "markdown: { math: { output: assets/math }, mermaid: true, graphviz: true, charts: true }\n"),
         file("_data/layout.yml", "base.html\n"),
         file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }}</title></head><body>{{ content }}</body></html>\n"),
     ]
