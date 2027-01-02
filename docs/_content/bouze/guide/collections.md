@@ -89,7 +89,7 @@ Group posts by year or month:
 
 ## Customizing labels and slugs (`_data/taxonomies.yml`)
 
-Define `_data/taxonomies.yml` to assign human-friendly labels, resolve slug collisions (such as `C#` vs. `C++`), or attach extra metadata to terms:
+Define `_data/taxonomies.yml` to assign human-friendly labels, resolve slug collisions (such as `C#` vs. `C++`, or `Łódź` vs. `Łodz`), or attach extra metadata to terms:
 
 ```yaml title="_data/taxonomies.yml"
 tags:

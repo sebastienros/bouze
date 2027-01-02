@@ -405,59 +405,98 @@ pub fn cmp_str(a: str, b: str) -> std.Ordering {
     std.bytes.cmp(a, b)
 }
 
-/// Douze's SlugFilter.Slug: lowercase alphanumeric runs joined by `-`, folding common Latin diacritics.
+/// The text in lowercase, with one `-` for each run of characters that are not letters, numbers, `_`, or `~` (Douze's SlugFilter.Slug).
+/// Latin letters lose their accents. Apostrophes leave no `-`.
 pub fn slugify(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let prev_dash = true
-    for ch in s.chars() {
-        if ch < 128u32 {
-            let b = ch.to_u8()
-            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-                out.push_byte(b)
-                prev_dash = false
-            } else if b >= 'A' && b <= 'Z' {
-                out.push_byte(b + 32u8)
-                prev_dash = false
-            } else if b == '\'' || b == '`' {
-                // apostrophes are dropped without a dash
-            } else {
-                if !prev_dash && !out.is_empty() {
-                    out.push_byte('-')
-                    prev_dash = true
-                }
+    let out = std.text.Builder.with_capacity(s.len())
+    let dash = false
+    let latin = false
+    for ch in compose_marks(s).chars() {
+        if ch >= 128u32 && std.text.mark_kind(ch) is .Some(_) {
+            // After a Latin letter, a mark is an accent. In other scripts, it can be a vowel.
+            if !latin && !dash && !out.is_empty() {
+                out.push_char(ch)
             }
-        } else {
-            // Basic Latin-1 diacritic folding
-            let folded: u8 = match ch {
-                0xC0u32 | 0xC1u32 | 0xC2u32 | 0xC3u32 | 0xC4u32 | 0xC5u32 | 0xE0u32 | 0xE1u32 | 0xE2u32 | 0xE3u32 | 0xE4u32 | 0xE5u32 => 'a'
-                0xC7u32 | 0xE7u32 => 'c'
-                0xC8u32 | 0xC9u32 | 0xCAu32 | 0xCBu32 | 0xE8u32 | 0xE9u32 | 0xEAu32 | 0xEBu32 => 'e'
-                0xCCu32 | 0xCDu32 | 0xCEu32 | 0xCFu32 | 0xECu32 | 0xEDu32 | 0xEEu32 | 0xEFu32 => 'i'
-                0xD1u32 | 0xF1u32 => 'n'
-                0xD2u32 | 0xD3u32 | 0xD4u32 | 0xD5u32 | 0xD6u32 | 0xD8u32 | 0xF2u32 | 0xF3u32 | 0xF4u32 | 0xF5u32 | 0xF6u32 | 0xF8u32 => 'o'
-                0xD9u32 | 0xDAu32 | 0xDBu32 | 0xDCu32 | 0xF9u32 | 0xFAu32 | 0xFBu32 | 0xFCu32 => 'u'
-                0xDDu32 | 0xFDu32 | 0xFFu32 => 'y'
-                0x2019u32 => 0u8 // right single quote dropped
-                _ => 1u8 // separator
+            continue
+        }
+        let c = without_accent(std.text.lower_char(ch))
+        if std.text.is_alphanumeric(c) || c == '_' || c == '~' {
+            if dash {
+                out.push_byte('-')
             }
-            if folded >= 'a' && folded <= 'z' {
-                out.push_byte(folded)
-                prev_dash = false
-            } else if folded == 1u8 {
-                if !prev_dash && !out.is_empty() {
-                    out.push_byte('-')
-                    prev_dash = true
-                }
-            }
+            out.push_char(c)
+            dash = false
+            latin = is_latin(c)
+        } else if c != '\'' && c != '`' && c != 0x2019u32 {
+            dash = !out.is_empty()
         }
     }
-    // Trim trailing dash
-    let res = out.to_str() ?? ""
-    if res.ends_with("-") {
-        res[0..res.len() - 1].clone()
-    } else {
-        move res
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == '-' || out.byte(end - 1) == '_') { end = end - 1 }
+    let start: u64 = 0
+    while start < end && (out.byte(start) == '-' || out.byte(start) == '_') { start = start + 1 }
+    let slug = out.finish()
+    if start == 0 && end == slug.len() { move slug } else { slug[start..end].clone() }
+}
+
+/// The text with one character for a letter and its marks, if Unicode has this character.
+/// The same word then has one slug, also if an editor writes the accents as separate characters.
+priv fn compose_marks(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return s.clone()
     }
+    let parts: Vec<std.text.Char> = []
+    for c in s.chars() {
+        push_decomposed(c, mut parts)
+    }
+    let out = std.text.Builder.with_capacity(s.len())
+    let last: Option<std.text.Char> = .None
+    for c in parts {
+        if last is .Some(l) {
+            if std.text.compose(l, c) is .Some(both) {
+                last = .Some(both)
+                continue
+            }
+            out.push_char(l)
+        }
+        last = .Some(c)
+    }
+    if last is .Some(l) {
+        out.push_char(l)
+    }
+    out.finish()
+}
+
+/// Add `c` to `out` as a letter and its marks. Unicode has some letters that have no composed form, such as U+0958.
+priv fn push_decomposed(c: std.text.Char, mut out: Vec<std.text.Char>) {
+    match std.text.decompose(c) {
+        .Some(.Single(x)) => push_decomposed(x, mut out)
+        .Some(.Pair(x, mark)) => {
+            push_decomposed(x, mut out)
+            push_decomposed(mark, mut out)
+        }
+        .None => out.push(c)
+    }
+}
+
+/// `c` without its accent if it is a Latin letter.
+priv fn without_accent(c: std.text.Char) -> std.text.Char {
+    if c < 128u32 {
+        return c
+    }
+    let base = c
+    while std.text.decompose(base) is .Some(parts) {
+        base = match parts {
+            .Single(x) => x
+            .Pair(x, _) => x
+        }
+    }
+    if is_latin(base) { base } else { c }
+}
+
+/// Before the Greek letters, Unicode has Latin letters, digits, and signs.
+priv fn is_latin(c: std.text.Char) -> bool {
+    c < 0x370u32
 }
 
 test "node json and slugify" {
@@ -466,4 +505,33 @@ test "node json and slugify" {
     assert slugify("My awesome title") == "my-awesome-title"
     assert slugify("Sébastien Ros") == "sebastien-ros"
     assert slugify(".NET 11!") == "net-11"
+}
+
+test "slugify keeps the letters of all scripts and removes the accents of Latin letters" {
+    for (text, slug) in [
+        ("Привет, мир!", "привет-мир"),
+        ("日本語", "日本語"),
+        ("データベース", "データベース"),
+        ("Ελλάδα", "ελλάδα"),
+        ("हिन्दी", "हिन्दी"),
+        // Accents as separate characters
+        ("Ελλα\u{301}δα", "ελλάδα"),
+        ("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}", "한글"),
+        ("α\u{344}", "α\u{308}\u{301}"),
+        ("\u{958}", "\u{915}\u{93C}"),
+        ("Łódź", "łodz"),
+        ("Ærø", "ærø"),
+        ("Şile Straße", "sile-straße"),
+        ("Tiếng Việt", "tieng-viet"),
+        ("Cafe\u{301} Noe\u{308}l", "cafe-noel"),
+        ("a_b ~c", "a_b-~c"),
+        ("E = mc²", "e-mc²"),
+        ("½ 二〇二六", "½-二〇二六"),
+        ("-_a - _b_-", "a-_b"),
+        ("Don't & don’t", "dont-dont"),
+        ("❤️ C++", "c"),
+        ("+ _ ❤️", ""),
+    ] {
+        assert slugify(text) == slug
+    }
 }
