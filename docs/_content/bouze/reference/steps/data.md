@@ -43,7 +43,7 @@ Every non-empty file must contain a mapping (empty/null files are ignored). Its 
 - **YAML (`.yml`, `.yaml`)** — supports plain scalar typing (booleans, integers, floats, ISO-8601 dates, null), aliases, and `<<` merge keys.
 - **JSON (`.json`)** — standard JSON values.
 - **TOML (`.toml`)** — tables, arrays, strings, numbers, booleans, and dates/datetimes.
-- **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names.
+- **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names. Bouze skips empty lines.
 - **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists.
 
 A data file can start with a UTF-8 byte order mark. Excel writes this mark in the format "CSV UTF-8".

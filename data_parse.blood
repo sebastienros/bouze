@@ -281,6 +281,7 @@ priv fn toml_val_to_node(v: toml.Value) -> Node {
 }
 
 /// Parse CSV/TSV into an array of row objects (first row = headers), matching Douze's CsvHelper.
+/// It skips lines without characters.
 pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
     let opts = csv.Options { delimiter, strict_quotes: true, ..csv.Options.rfc4180() }
     let cur = csv.Cursor.new(0, 1)
@@ -294,6 +295,7 @@ pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
             e => fail err("csv error: $e")
         }
         let .Some(_) = next else { break }
+        if rec.raw().is_empty() { continue }
         if first {
             first = false
             for i in 0..rec.len() {
@@ -570,4 +572,19 @@ test "a data file can start with a byte order mark" {
     }
     let page = split_frontmatter("\u{FEFF}---\ntitle: Hi\n---\nText\n")?
     assert page.data.to_json() == "{\"title\":\"Hi\"}" && page.body == "Text\n"
+}
+
+test "an empty line in a CSV file is not a row" {
+    for (text, json) in [
+        ("name,role\n\nAda,eng\n\n\nBob,ops\n\n", "[{\"name\":\"Ada\",\"role\":\"eng\"},{\"name\":\"Bob\",\"role\":\"ops\"}]"),
+        ("name,role\r\nAda,eng\r\n\r\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("\n\nname,role\nAda,eng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("name\n\nAda\n", "[{\"name\":\"Ada\"}]"),
+        ("name\n\"Ada\n\nBob\"\n", "[{\"name\":\"Ada\\n\\nBob\"}]"),
+        ("name\n\"\"\n \n,\n", "[{\"name\":\"\"},{\"name\":\" \"},{\"name\":\"\"}]"),
+        ("\n\n", "[]"),
+    ] {
+        assert parse_csv(text, ',')?.to_json() == json
+        assert parse_csv(text.replace(",", "\t"), '\t')?.to_json() == json
+    }
 }
