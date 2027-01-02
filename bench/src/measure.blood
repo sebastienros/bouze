@@ -102,8 +102,10 @@ pub fn changed_files(a: str, b: str) -> (u64, Vec<str>) needs { std.sys.Fs } fai
         if entry.is_dir { continue }
         let path = entry.path[a.len + 1..]
         seen.insert(path.clone())
-        let other = "$b/$path"
-        if !std.sys.Fs.exists(other)? || std.sys.Fs.read(entry.path)? != std.sys.Fs.read(other)? { changed.push(path.clone()) }
+        // The path can be a folder in `b`.
+        let other = (try { std.sys.Fs.read("$b/$path")? }).ok()
+        if other is .Some(bytes) && bytes == std.sys.Fs.read(entry.path)? { continue }
+        changed.push(path.clone())
     }
     for entry in std.fs_ops.walk_dir(b)? {
         let path = entry.path[b.len + 1..]

@@ -29,6 +29,7 @@ test "options" {
         ("--head b --pairs x", "option '--pairs' needs a number of 1 or more, not 'x'"),
         ("--head b --pairs 0", "option '--pairs' needs a number of 1 or more, not '0'"),
         ("--heads b", "unknown option '--heads'"),
+        ("--head b --only docs,page", "option '--only' has the unknown site 'page'"),
     ] {
         let found = try { read_options(args.split(" "))?; "" } catch { BenchError { msg } => msg }
         std.r#test.assert_eq_str(want, found, want)
@@ -135,6 +136,9 @@ test "changed files" {
         write_site([File { path: "a/same.html", text: "1" }, File { path: "a/edit.html", text: "2" }, File { path: "b/new.html", text: "1" }], "$root/b")?
         let (files, changed) = changed_files("$root/a", "$root/b")?
         assert files == 4 && changed == ["a/edit.html", "b/new.html", "old.html"]
+        write_site([File { path: "a/same.html/index.html", text: "1" }], "$root/c")?
+        let (all, moved) = changed_files("$root/a", "$root/c")?
+        assert all == 4 && moved == ["a/edit.html", "a/same.html", "a/same.html/index.html", "old.html"]
         let (same, none) = changed_files("$root/a", "$root/a")?
         assert same == 3 && none.is_empty()
     }
@@ -182,8 +186,10 @@ test "the report shows a head that fails, and the exit code is 1" {
         defer { let _ = try { dir.close()? } }
         let root = dir.path()
         write_programs([File { path: "bouze", text: "#!/bin/sh\necho no >&2\nexit 1\n" }], root)?
-        assert run(read_options(["--head", root.clone(), "--only", "liquid", "--report", "$root/report.md"])?)? == 1
+        assert run(read_options(["--base", root.clone(), "--head", root.clone(), "--only", "liquid", "--report", "$root/report.md"])?)? == 1
         let text = std.sys.Fs.read_text("$root/report.md")?
+        // The program does not run `blood bench` for the base if the head has no results.
+        assert !text.contains("the functions of the base")
         for want in ["| `liquid` | Error |", "- The head cannot build the site `liquid`: `no`\n", "- `blood bench` cannot measure the functions of the head: `{\"ok\":false,\"error\":\"no_project\""] {
             if !text.contains(want) { assert want == text }
         }

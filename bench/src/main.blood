@@ -40,7 +40,12 @@ pub fn read_options(args: [str]) -> Options fails { BenchError } {
             "--head-name" => { o.head_name = value }
             "--report" => { o.report = value }
             "--only" => {
-                for part in value.split(",") { o.only.push(part.clone()) }
+                for part in value.split(",") {
+                    if part != "docs" && (sites().view_of().find { site => site.name == part }) is .None {
+                        fail BenchError { msg: "option '--only' has the unknown site '$part'" }
+                    }
+                    o.only.push(part.clone())
+                }
             }
             "--pairs" => {
                 let n: Option<u64> = try { std.text.parse_u64(value)? }
@@ -222,6 +227,13 @@ pub fn join_functions(base: [Function], head: [Function]) -> Vec<Function> {
     out
 }
 
+/// The functions of both versions, or no functions if the head has no results.
+pub fn measure_functions(base: str, head: str, mut errors: Vec<str>) -> Vec<Function> needs { std.sys.Process } {
+    let .Some(head_functions) = bench_functions(head, "head", mut errors) else { return [] }
+    let base_functions: Option<Vec<Function>> = if base.is_empty() { .None } else { bench_functions(base, "base", mut errors) }
+    join_functions(base_functions ?? [], head_functions)
+}
+
 priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
     (try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.len }).ok() ?? 0
 }
@@ -255,11 +267,7 @@ priv fn run(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
     std.sys.Stdio.eprintln("instructions")
     count(work, sources, base, head, mut results, mut errors)?
     std.sys.Stdio.eprintln("functions")
-    let base_functions: Option<Vec<Function>> = if o.base.is_empty() { .None } else { bench_functions(o.base, "base", mut errors) }
-    let functions = match bench_functions(o.head, "head", mut errors) {
-        .Some(head_functions) => join_functions(base_functions ?? [], head_functions)
-        .None => []
-    }
+    let functions = measure_functions(o.base, o.head, mut errors)
     let status = if errors.is_empty() { 0u8 } else { 1u8 }
     // A new feature can have a site that the base cannot build.
     for r in results {
