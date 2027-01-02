@@ -777,6 +777,24 @@ test "related index, terms filter, excerpt cache, nav url_titles, and borrowed c
     assert nav.to_json().contains("\"active\":true")
 }
 
+test "term and terms find a tag named size" {
+    let site_vals = Node.empty_obj()
+    site_vals.obj_set("taxonomies", parse_yaml("tags: { web: The web }\ntopics: { size: Sizes }\n")?)
+    let scopes = ScopeSet.empty()
+    scopes.add_site("test", move site_vals)
+
+    // `tags` has no entry for `size`, so the label is the name
+    let tpl: Vec<str> = [
+        "{% assign t = 'size' | term: 'tags' %}{{ t.label }}",
+        " {% assign t = 'size' | term: 'topics' %}{{ t.label }}",
+        "{% assign names = 'size,web' | split: ',' %}",
+        "{% assign ts = names | terms: 'tags' %}{% for t in ts %} {{ t.label }}{% endfor %}",
+        "{% assign ts = names | terms: 'topics' %}{% for t in ts %} {{ t.label }}{% endfor %}",
+    ]
+    let res = render_liquid(std.text.join(tpl, ""), scopes, Metadata.new("/"), .None, test_ctx(), .None, false, [])?
+    assert res.output == "size Sizes size The web Sizes web"
+}
+
 test "ScopeSet deduplicates diamond DAG sources and indexes large SiteScopes" {
     let big = Node.empty_obj()
     for i in 0u64..40u64 {

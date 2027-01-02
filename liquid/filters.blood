@@ -175,8 +175,7 @@ pub fn apply_douze_filter(
             }
             let term_name = input.to_liquid_str()
             let key = farg_str(args, 0, "tags")
-            // Borrow down to the single term entry without cloning the entire `taxonomies.<key>` map!
-            let entry = scopes.resolve_props_borrowed(meta, "taxonomies", [key, term_name.clone()], fallback)
+            let entry = taxonomy_entry(scopes, meta, key, term_name, fallback)
             .Some(node_to_liquid(taxonomy_create_term(term_name, entry)))
         }
         "terms" => {
@@ -187,7 +186,7 @@ pub fn apply_douze_filter(
             let names = taxonomy_names_from_liquid(input)
             let out: Vec<liquid.Value> = Vec.with_capacity(names.len())
             for tname in names {
-                let entry = scopes.resolve_props_borrowed(meta, "taxonomies", [key.clone(), tname.clone()], fallback)
+                let entry = taxonomy_entry(scopes, meta, key, tname, fallback)
                 out.push(node_to_liquid(taxonomy_create_term(tname, entry)))
             }
             .Some(.Array(move out))
@@ -471,6 +470,17 @@ priv fn make_absolute_url(root: str, url: str) -> str {
     let trimmed_root = if root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }
     let norm_path = normalize_url(if url.starts_with("/") { url.clone() } else { "/$url" })
     "$trimmed_root$norm_path"
+}
+
+/// Entry `taxonomies.<key>.<name>`. This function copies only the entry, not the full `taxonomies.<key>` object.
+priv fn taxonomy_entry(scopes: ScopeSet, meta: Metadata, key: str, name: str, fallback: Option<Node>) -> Option<Node> {
+    if name == "size" {
+        // `resolve_props_borrowed` gives the number of entries if the object does not have this key
+        let .Some(taxonomies) = scopes.resolve_borrowed(meta, "taxonomies", fallback) else { return .None }
+        let .Some(entries) = taxonomies.obj_get_borrowed(key) else { return .None }
+        return entries.obj_get(name)
+    }
+    scopes.resolve_props_borrowed(meta, "taxonomies", [key.clone(), name.clone()], fallback)
 }
 
 /// Extract distinct non-blank string names directly from a borrowed `liquid.Value` (avoids `liquid_to_node`).
