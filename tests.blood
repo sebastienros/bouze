@@ -1167,6 +1167,42 @@ test "redirects escapes quotes in data-fragments and rejects duplicates, cycles,
     }
 }
 
+test "an address that ends with a slash is a folder, also when its name contains a dot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases = [
+            ("/docs/v1.2/", "/docs/v1.2/index.md", "/docs/v1.2/index.html"),
+            ("/docs/{{ version }}/", "/docs/3.0-beta/index.md", "/docs/3.0-beta/index.html"),
+            ("/docs/v1.2", "/docs/v1.2", "/docs/v1.2"),
+            ("/guide/start", "/guide/start/index.md", "/guide/start/index.html"),
+            ("/404.html", "/404.md", "/404.html"),
+            ("/feed.xml", "/feed.xml", "/feed.xml"),
+        ]
+        let files: Vec<VirtualFile> = []
+        for c in cases {
+            let meta = Metadata.new("/")
+            meta.set("permalink", .Str(c.0.clone()))
+            meta.set("version", .Str("3.0-beta"))
+            files.push(VirtualFile.from_text("/_content/page.md", "/_content/page.md", "Text", move meta, .None))
+        }
+        let res = run_permalink_step(test_step("permalink", "permalink", Node.empty_obj()), move files, ScopeSet.empty(), test_ctx())?
+        for i in 0..cases.len() {
+            assert res.files[i].path == cases[i].1
+            assert res.files[i].metadata.get_own("url") == .Some(.Str(cases[i].2.clone()))
+        }
+
+        // The `redirects` step uses the same rule for the old address
+        let tmp = std.r#test.TempDir.with_prefix("bouze-dot")?
+        defer { let _ = try { tmp.close()? } }
+        let ctx = test_ctx()
+        ctx.source_dir = tmp.path()
+        std.sys.write_text("${ctx.source_dir}/redirects.yml", "- from: /old.html\n  to: /new/\n- from: /v0.9/\n  to: /new/\n")?
+        let def = test_step("redirects", "redirects", parse_yaml("data: redirects.yml")?)
+        let stubs = run_redirects_step(def, [], ScopeSet.empty(), mut ctx)?
+        assert stubs.files[0].path == "/old.html"
+        assert stubs.files[1].path == "/v0.9/index.html"
+    }
+}
+
 test "write step rejects conflicting duplicate output paths and accepts identical duplicates" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bouze-write-dup")?

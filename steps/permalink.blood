@@ -150,13 +150,8 @@ pub fn resolve_permalink_cached(
     }
 
     let is_md = vpath_ext(file.path) == ".md"
-    let path = vpath_file(rendered)
-    let path_ext = vpath_ext(path)
-    if path_ext.is_empty() {
-        path = vpath_join(vpath_dir(path), "index.html")
-        path_ext = ".html"
-    }
-    if is_md && path_ext == ".html" {
+    let path = vpath_page_file(rendered)
+    if is_md && vpath_ext(path) == ".html" {
         path = vpath_change_ext(path, ".md")
     }
     .Some(vpath_strip_root(path, root))

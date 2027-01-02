@@ -48,6 +48,17 @@ pub fn vpath_dir(raw: str) -> str {
     vpath_normalize(raw, true)
 }
 
+/// File of the page at an address. An address that ends with `/` is a folder, also when its name contains a dot:
+/// `/guide/start` -> `/guide/start/index.html`, `/docs/v1.2/` -> `/docs/v1.2/index.html`, `/feed.xml` -> `/feed.xml`.
+pub fn vpath_page_file(url: str) -> str {
+    let path = vpath_file(url)
+    if url.ends_with("/") || vpath_ext(path).is_empty() {
+        vpath_join(vpath_dir(path), "index.html")
+    } else {
+        path
+    }
+}
+
 /// Parent directory of a file or directory virtual path, ending with `/`.
 /// `/a/b/c.md` -> `/a/b/`, `/a.md` -> `/`, `/a/b/` -> `/a/`, `/` -> `""` (empty means no parent).
 pub fn vpath_parent(path: str) -> str {

@@ -138,7 +138,7 @@ pub fn run_redirects_step_groups(
                 if norm.starts_with(e.to) {
                     let tail: view str = norm[e.to.len()..norm.len()]
                     let old_url = "${e.from}$tail"
-                    let stub_path = redirect_stub_path(old_url)
+                    let stub_path = vpath_page_file(old_url)
                     if existing_paths.contains(stub_path) {
                         continue
                     }
@@ -148,7 +148,7 @@ pub fn run_redirects_step_groups(
                 }
             }
         } else {
-            let stub_path = redirect_stub_path(e.from)
+            let stub_path = vpath_page_file(e.from)
             if existing_paths.contains(stub_path) {
                 fail err("redirects: '${e.from}' collides with existing site page '$stub_path'")
             }
@@ -182,15 +182,6 @@ pub fn run_redirects_step_groups(
     }
 
     StepResult.files_only(move outputs)
-}
-
-priv fn redirect_stub_path(from_url: str) -> str {
-    let norm = vpath_file(from_url)
-    if vpath_ext(norm).is_empty() {
-        vpath_join(vpath_dir(norm), "index.html")
-    } else {
-        norm
-    }
 }
 
 /// Escape characters that are unsafe inside single-quoted HTML attributes or `<script>` tags (`'`, `<`, `>`, `&`)

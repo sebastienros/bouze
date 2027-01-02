@@ -35,7 +35,7 @@ The step emits only its generated stub pages and manifest, so [write](write.md) 
 
 | Field | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `from` | yes | — | Old path from the root of the site. Paths without an extension write `<from>/index.html`; paths with an extension write that exact file. |
+| `from` | yes | — | Old path from the root of the site. A path that ends with `/` or has no extension is a folder, and the step writes `index.html` in it. Other paths write that exact file. |
 | `to` | yes | — | Destination path (from site root) or external URL (`https://...`). |
 | `status` | no | `301` | HTTP status code recorded in the JSON manifest. |
 | `fragments` | no | none | Map of heading `id` (without `#`) → destination URL (optionally including `#hash`). Allows splitting a single page into multiple pages while preserving deep anchor links. |

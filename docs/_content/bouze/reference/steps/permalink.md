@@ -39,7 +39,8 @@ When a file has no explicit `permalink`:
 | `permalink` value | Output path |
 | --- | --- |
 | `/404.html` | `/404.html` |
-| `/guide/start/` (no extension) | `/guide/start/index.html` (kept as `.md` until `markdown` runs) |
+| `/guide/start` (no extension) | `/guide/start/index.html` (kept as `.md` until `markdown` runs) |
+| `/docs/v1.2/` (ends with `/`) | `/docs/v1.2/index.html` (kept as `.md` until `markdown` runs) |
 | `/blog/{{ date \| date: '%Y' }}/{{ title \| slug }}/` | `/blog/2026/hello-world/index.html` |
 | `/feed.xml` | `/feed.xml` (a `.md` file with a non-HTML permalink keeps that extension and skips `markdown`) |
 | `false` | File is dropped and not written to output |

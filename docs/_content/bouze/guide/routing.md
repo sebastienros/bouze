@@ -41,7 +41,7 @@ permalink: "/blog/{{ date | date: '%Y/%m' }}/{{ title | slug }}/"
 
 That writes `_site/blog/2026/05/hello-world/index.html`.
 
-- Paths without an extension (like `/about` or `/about/`) become `<path>/index.html`.
+- Paths that end with `/` (like `/about/` or `/docs/v1.2/`) and paths without an extension (like `/about`) become `<path>/index.html`.
 - Paths with an explicit file extension (like `/404.html` or `/feed.xml`) are written to that exact filename.
 - Setting `permalink: false` drops the file from the build completely.
 
