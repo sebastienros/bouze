@@ -51,6 +51,7 @@ Give a template a double extension ending in `.liquid` — such as `feed.xml.liq
 
 - `_content/feed.xml.liquid` → `_site/feed.xml` (evaluated with XML output encoding by [`uses: liquid`](../reference/steps/liquid.md), skipped by `markdown` and `layout`).
 - `_content/feed.json.liquid` → `_site/feed.json` (evaluated with JSON string escaping).
+- `_content/assets/main.css.liquid` → `_site/assets/main.css` (evaluated without encoding). This works for all text files.
 
 ## Serving under a subpath (`base-path`)
 

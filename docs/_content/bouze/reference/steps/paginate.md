@@ -11,7 +11,7 @@ Run `paginate` after [permalink](permalink.md) and [collect](collect.md) so page
 | | |
 | --- | --- |
 | Shape | map |
-| Default `match` | `**/*.html`, `**/*.md`, `**/*.json`, `**/*.liquid`, `**/*.xml`, `**/*.txt` |
+| Default `match` | `**/*.html`, `**/*.md`, `**/*.json`, `**/*.liquid`, `**/*.xml`, `**/*.txt`, and [template files](liquid.md#template-files) such as `rows.csv.liquid` |
 | Default workflow | yes, as `paginate` (needs `[permalink, collections]`) |
 
 ## Front matter configuration

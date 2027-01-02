@@ -15,8 +15,8 @@ Each entry under `steps:` in `bouze.yml` names a built-in step with `uses: <name
 | [git](git.md) | map | `**/*.{md,html,liquid}` | — | Sets `page.updated`, `page.created`, `page.commit`, `page.uncommitted`, and `page.authors` from Git history. |
 | [permalink](permalink.md) | map (parallel) | every file | `permalink` | Computes clean output paths and sets `url` (or drops files with `permalink: false`). |
 | [collect](collect.md) | reduce (read-only) | `**/*.html`, `**/*.md` | `collections` | Builds `collections.all`, `collections.<name>`, `collections.urls`, and source URL mappings for relative links. |
-| [paginate](paginate.md) | map | `**/*.{html,md,json,liquid,xml,txt}` | `paginate` | Expands paginated pages (flat or grouped by `by`) into numbered or grouped output pages. |
-| [liquid](liquid.md) | map (parallel) | `**/*.{html,md,json,liquid,xml,txt}` | `render` | Evaluates Liquid templates with content-type output encoding and Markdown code fence protection. |
+| [paginate](paginate.md) | map | `**/*.{html,md,json,liquid,xml,txt}` and [template files](liquid.md#template-files) | `paginate` | Expands paginated pages (flat or grouped by `by`) into numbered or grouped output pages. |
+| [liquid](liquid.md) | map (parallel) | `**/*.{html,md,json,liquid,xml,txt}` and [template files](liquid.md#template-files) | `render` | Evaluates Liquid templates with content-type output encoding and Markdown code fence protection. |
 | [check-markdown](check-markdown.md) | map (parallel) | `**/*.md` | — | Scans Markdown files and fails the build on unclosed fenced code blocks. |
 | [markdown](markdown.md) | map (parallel) | `**/*.md` | `markdown` | Converts Markdown to HTML with GFM, alerts, asides, tabs, diagrams, charts, MathML, and relative link rewriting. |
 | [headings](headings.md) | map (parallel) | `**/*.html` | — | Assigns unique GitHub-style `id` attributes to headings, optionally appends anchors, and populates `headings`, `toc`, and `page.heading`. |
