@@ -400,21 +400,22 @@ priv fn attach_xml_child(mut stack_nodes: Vec<Node>, mut root: Option<Node>, nam
         return
     }
     let .Ok(parent) = try { stack_nodes.pop()? } else { return }
-    if parent.obj_get(name) is .Some(existing) {
-        match existing {
+    let .Obj(entries) = move parent else { return }
+    let at: u64 = 0
+    while at < entries.len() && entries[at].key != name { at = at + 1 }
+    if at < entries.len() {
+        // Move the value: with a copy for each child, a long list needs much time
+        entries[at].value = match move std.mem.replace(mut entries[at].value, .Null) {
             .List(items) => {
-                let next_items = items.clone()
-                next_items.push(move child)
-                parent.obj_set(name, .List(move next_items))
+                items.push(move child)
+                Node.List(move items)
             }
-            other => {
-                parent.obj_set(name, .List([other.clone(), move child]))
-            }
+            first => Node.List([move first, move child])
         }
     } else {
-        parent.obj_set(name, move child)
+        entries.push(NodeEntry { key: name.clone(), value: move child })
     }
-    stack_nodes.push(move parent)
+    stack_nodes.push(.Obj(move entries))
 }
 
 /// Parse a data file according to its virtual path extension.
@@ -545,6 +546,9 @@ test "parse yaml, json, toml, csv, frontmatter" {
 
     let c = parse_csv("name,role\nAda,eng\nBob,ops\n", ',')?
     assert c.list_len() == 2
+
+    let x = parse_xml("<a><b>1</b><c/><b>2</b><b id=\"3\"/></a>")?
+    assert x.to_json() == "{\"a\":{\"b\":[\"1\",\"2\",{\"@id\":\"3\"}],\"c\":{}}}"
 
     let fm = split_frontmatter("---\ntitle: Hi\nlayout:\n---\n# Body\n")?
     assert fm.has_frontmatter
