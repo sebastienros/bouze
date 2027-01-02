@@ -330,6 +330,7 @@ pub fn ScopeSet.resolve_dotted(sc: ScopeSet, meta: Metadata, dotted: str, fallba
 }
 
 /// Walk a read-borrowed `Node` down a list of property names, cloning ONLY the final value.
+/// `first` and `empty` of an object are always keys, because this function also looks up the names of tags and collections.
 pub fn walk_node_props(node: Node, props: [str], idx: u64) -> Option<Node> {
     if idx >= props.len() {
         return .Some(node.clone())
@@ -357,11 +358,14 @@ pub fn walk_node_props(node: Node, props: [str], idx: u64) -> Option<Node> {
             if prop == "last" && !items.is_empty() {
                 return walk_node_props(items[items.len() - 1], props, idx + 1)
             }
+            if prop == "empty" && idx + 1 == props.len() {
+                return .Some(.Bool(items.is_empty()))
+            }
             .None
         }
         .Str(s) => {
-            if prop == "size" && idx + 1 == props.len() {
-                return .Some(.Int(s.len().to_i64()))
+            if idx + 1 == props.len() && liquid.str_property(s, prop) is .Some(v) {
+                return .Some(liquid_to_node(v))
             }
             .None
         }

@@ -333,6 +333,16 @@ priv fn utf8_last_char(s: str) -> Value {
     .Str(s[i..raw.len()].clone())
 }
 
+/// Property `size`, `first` or `last` of a text, in characters. Other names give `.None`.
+pub fn str_property(s: str, name: str) -> Option<Value> {
+    match name {
+        "size" => .Some(.Int(utf8_codepoint_len(s).to_i64()))
+        "first" => .Some(utf8_first_char(s))
+        "last" => .Some(utf8_last_char(s))
+        _ => .None
+    }
+}
+
 /// Convert a finite integral `f64` (already truncated/floored/ceiled/rounded) to an exact `BigInt`.
 priv fn f64_int_to_bigint(f: f64) -> std.bigint.BigInt {
     if f == 0.0 || std.f64.is_nan(f) || std.f64.is_infinite(f) {

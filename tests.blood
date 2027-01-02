@@ -210,6 +210,39 @@ test "sidebar nav_active marks only first occurrence of duplicate link" {
     }
 }
 
+test "size, first, last and empty of a text or list in data are the same as in a variable" {
+    let values = "word: Zürich\nno_text: ''\nlist: [é, [x]]\nno_items: []\nkeys: { size: a, first: b, last: c, empty: d }\nnumber: 12\n"
+    let site_vals = Node.empty_obj()
+    site_vals.obj_set("data", parse_yaml(values)?)
+    let scopes = ScopeSet.empty()
+    scopes.add_site("test", move site_vals)
+    let meta = Metadata.new("/")
+    meta.own.obj_set("own", parse_yaml(values)?)
+    let ctx = test_ctx()
+
+    let print = "{{ V.size | json }} {{ V.first | json }} {{ V.last | json }} {{ V.empty | json }}"
+    let cases: Vec<(str, str)> = [
+        ("word", "6 \"Z\" \"h\" null"),
+        ("no_text", "0 null null null"),
+        ("list", "2 \"é\" [\"x\"] false"),
+        ("no_items", "0 null null true"),
+        ("keys", "\"a\" \"b\" \"c\" \"d\""),
+        ("number", "null null null null"),
+    ]
+    for (name, want) in cases {
+        let paths: Vec<str> = ["own.$name", "data.$name"]
+        for path in paths {
+            let direct = render_liquid(print.replace("V", path), scopes, meta, .None, ctx, .None, false, [])?
+            assert direct.output == want
+            let variable = render_liquid("{% assign v = $path %}${print.replace("V", "v")}", scopes, meta, .None, ctx, .None, false, [])?
+            assert variable.output == want
+        }
+    }
+
+    let items = render_liquid("{% for v in data.list %}{{ v.size }}{{ v.first }}{{ v.empty }} {% endfor %}[{{ data.word.first.size }}]", scopes, meta, .None, ctx, .None, false, [])?
+    assert items.output == "1é 1xfalse []"
+}
+
 test "a lookup with a variable key gives the same result as a lookup in a copy" {
     let table = parse_yaml("ann: { url: /ann/, tags: [x, y] }\n'3': three\nbob: null\nrows: [{ id: a }, [1, 2], text]\nword: héllo\nodd: { é: é }\n")?
     let site_vals = Node.empty_obj()
