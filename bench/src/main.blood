@@ -1,0 +1,302 @@
+namespace bench
+
+priv const USAGE: str = r#"Usage: blood run --release bench.main -- --head DIR [options]
+
+Builds the same sites with two versions of Bouze and writes a report in Markdown.
+A version is a folder with the source of Bouze and its program `bouze`.
+
+Options:
+  --head DIR          the version to measure
+  --base DIR          the version to compare it with
+  --head-name TEXT    the name of the head in the report
+  --base-name TEXT    the name of the base in the report
+  --only NAME,NAME    build only these sites
+  --pairs N           number of timed builds of each site with each version, 1 or more (default: 10)
+  --report FILE       write the report to this file (default: the terminal)
+"#
+
+@derive(Eq, Show)
+pub struct Options {
+    pub base: str = ""
+    pub head: str = ""
+    pub base_name: str = "base"
+    pub head_name: str = "head"
+    pub only: Vec<str> = []
+    pub pairs: u64 = 10
+    pub report: str = ""
+}
+
+pub fn read_options(args: [str]) -> Options fails { BenchError } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len {
+        let name = args[i]
+        if i + 1 == args.len { fail BenchError { msg: "option '$name' needs a value" } }
+        let value = args[i + 1].clone()
+        match name {
+            "--base" => { o.base = value }
+            "--head" => { o.head = value }
+            "--base-name" => { o.base_name = value }
+            "--head-name" => { o.head_name = value }
+            "--report" => { o.report = value }
+            "--only" => {
+                for part in value.split(",") {
+                    if part != "docs" && (sites().view_of().find { site => site.name == part }) is .None {
+                        fail BenchError { msg: "option '--only' has the unknown site '$part'" }
+                    }
+                    o.only.push(part.clone())
+                }
+            }
+            "--pairs" => {
+                let n: Option<u64> = try { std.text.parse_u64(value)? }
+                if (n ?? 0) == 0 { fail BenchError { msg: "option '--pairs' needs a number of 1 or more, not '$value'" } }
+                o.pairs = n ?? 0
+            }
+            _ => { fail BenchError { msg: "unknown option '$name'" } }
+        }
+        i = i + 2
+    }
+    if o.head.is_empty() { fail BenchError { msg: "option '--head' is necessary" } }
+    o
+}
+
+/// The name of the processor and the number of its threads.
+priv fn machine() -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    let info = (try { std.sys.Fs.read_text("/proc/cpuinfo")? }).ok() ?? ""
+    for line in std.text.lines(info) {
+        if line.starts_with("model name") { return "${std.text.trim(line[(line.find(":") ?? 0) + 1..])}, $threads threads" }
+    }
+    let command = std.sys.command("sysctl")
+    command.args = ["-n", "machdep.cpu.brand_string"]
+    let name = (try { std.text.trim(std.sys.Process.run(command)?.stdout).clone() }).ok() ?? "unknown"
+    "$name, $threads threads"
+}
+
+/// Write the files of `site` to the folder `root`.
+pub fn write_site(files: [File], root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Set<str> = Set.new()
+    for f in files {
+        let path = "$root/${f.path}"
+        let parent = path[0..std.text.rfind(path, "/") ?? 0].clone()
+        if !made.contains(parent) {
+            std.sys.Fs.make_dir_all(parent)?
+            made.insert(parent)
+        }
+        std.sys.Fs.write_atomic(path, f.text)?
+    }
+}
+
+/// Build the site in the folder `source` with both programs. The first build of each program has no time in the results.
+/// If the base cannot build the site, the result has only the builds of the head. If the head cannot build it, the
+/// result has no builds.
+pub fn measure(source: str, out: str, base: str, head: str, pairs: u64, mut result: Result) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    std.sys.Fs.make_dir_all(out)?
+    for i in 0..pairs + 1 {
+        for is_base in [i % 2 == 0, i % 2 == 1] {
+            if !result.head.error.is_empty() { break }
+            if !is_base {
+                build(head, source, "$out/head", mut result.head)?
+            } else if !base.is_empty() && result.base.error.is_empty() {
+                build(base, source, "$out/base", mut result.base)?
+            }
+        }
+        if !result.head.error.is_empty() { break }
+        if i == 0 {
+            result.head = Builds {}
+            result.base = Builds { error: result.base.error.clone() }
+            result.files = std.fs_ops.walk_dir("$out/head")?.filter { e => !e.is_dir }.len()
+            if !base.is_empty() && result.base.error.is_empty() {
+                let (files, changed) = changed_files("$out/base", "$out/head")?
+                result.files = files
+                result.changed = changed
+            }
+        }
+    }
+    if !result.head.error.is_empty() || !result.base.error.is_empty() {
+        result.base = Builds { error: result.base.error.clone() }
+        result.changed = []
+    }
+    if !result.head.error.is_empty() { result.head = Builds { error: result.head.error.clone() } }
+}
+
+/// Count the instructions and the allocations for all sites. Other programs on the machine do not change these numbers,
+/// so the commands run at the same time.
+priv fn count(work: str, sources: [str], base: str, head: str, mut results: [Result], mut errors: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let has_valgrind = std.sys.which("valgrind", .BinaryOnly) is .Some(_)
+    let commands: Vec<std.sys.Command> = []
+    let places: Vec<(u64, bool, bool)> = []
+    for i in 0..results.len {
+        for is_base in [true, false] {
+            let program = if is_base { base } else { head }
+            let builds = if is_base { results[i].base.wall_ns.len() } else { results[i].head.wall_ns.len() }
+            if builds == 0 { continue }
+            let out = "$work/${results[i].name}/count-${version_name(is_base)}"
+            commands.push(profile_command(program, sources[i], out))
+            places.push((i, is_base, false))
+            if has_valgrind {
+                commands.push(valgrind_command(program, sources[i], "$out-valgrind"))
+                places.push((i, is_base, true))
+            }
+        }
+    }
+    let outputs = std.sys.run_batch(commands, std.tasks.Tasks.width())?
+    for k in 0..outputs.len() {
+        let (i, is_base, is_valgrind) = places[k]
+        let counted = if is_base { add_count(mut results[i].base, outputs[k], is_valgrind) } else { add_count(mut results[i].head, outputs[k], is_valgrind) }
+        if !counted {
+            let tool = if is_valgrind { "valgrind" } else { "blood profile" }
+            errors.push("`$tool` cannot measure the site `${results[i].name}` of the ${version_name(is_base)}: ${quote("${outputs[k].stderr}${outputs[k].stdout}")}")
+        }
+    }
+}
+
+/// The names have the same length, so that the paths of both outputs have the same length.
+priv fn version_name(is_base: bool) -> str { if is_base { "base" } else { "head" } }
+
+/// Add the numbers in the output of `valgrind` or `blood profile`. The instructions of `valgrind` are exact, and replace
+/// those of `blood profile`. The result is `false` if the output has no numbers.
+pub fn add_count(mut builds: Builds, output: std.sys.Output, is_valgrind: bool) -> bool {
+    if output.status != (std.sys.Exit.Code { code: 0u8 }) { return false }
+    if is_valgrind {
+        let .Some(n) = read_valgrind(output.stderr) else { return false }
+        builds.instructions = n
+    } else {
+        let .Some(n) = read_profile(output.stdout, "heap_allocs") else { return false }
+        builds.allocations = n
+        if builds.instructions == 0 { builds.instructions = read_profile(output.stdout, "insns") ?? 0 }
+    }
+    true
+}
+
+/// The results of `blood bench` for the package `pkg/liquid` in the folder `source`. The first function needs a long
+/// warm-up: without it, its time changes by 30% from one run to the next. If the command fails, there is no result.
+priv fn bench_functions(source: str, version: str, mut errors: Vec<str>) -> Option<Vec<Function>> needs { std.sys.Process } {
+    let command = std.sys.command("blood")
+    command.args = ["bench", "pkg/liquid", "--warmup-ms", "200", "--json"]
+    command.cwd = source.clone()
+    let message = try {
+        let output = std.sys.Process.run_status(command)?
+        let functions = read_functions(output.stdout)
+        if output.status == (std.sys.Exit.Code { code: 0u8 }) && !functions.is_empty() { return .Some(functions) }
+        // With `--json`, the error is in the normal output
+        "${output.stderr}${output.stdout}"
+    } catch { std.sys.IoError { kind, .. } => std.text.show(kind) }
+    errors.push("`blood bench` cannot measure the functions of the $version: ${quote(message)}")
+    .None
+}
+
+/// The functions in the JSON output of `blood bench`.
+pub fn read_functions(json: str) -> Vec<Function> {
+    let found: Vec<Function> = []
+    let .Ok(doc) = (try { std.json.Doc.parse(json)? }) else { return found }
+    let .Some(list) = doc.root().get("benchmarks") else { return found }
+    for i in 0..list.len() {
+        let .Some(item) = list.at(i) else { continue }
+        let .Some(stats) = item.get("stats") else { continue }
+        let .Some(node) = item.get("name") else { continue }
+        let name = node.as_str() ?? ""
+        found.push(Function { name: name[(name.find("bench_") ?? 0)..].clone(), head_ns: number(stats, "min_ns_per_iter"), head_allocations: number(stats, "allocs_per_iter") })
+    }
+    found
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> f64 {
+    let .Some(value) = node.get(key) else { return 0.0 }
+    value.as_f64() ?? 0.0
+}
+
+/// The functions of the head with the results of the base, and then the functions that only the base has.
+pub fn join_functions(base: [Function], head: [Function]) -> Vec<Function> {
+    let out: Vec<Function> = []
+    for f in head {
+        let row = f.clone()
+        for b in base {
+            if b.name == f.name {
+                row.base_ns = b.head_ns
+                row.base_allocations = b.head_allocations
+            }
+        }
+        out.push(row)
+    }
+    for b in base {
+        if (head.find { f => f.name == b.name }) is .None {
+            out.push(Function { name: b.name.clone(), base_ns: b.head_ns, head_ns: 0.0, base_allocations: b.head_allocations, head_allocations: 0.0, removed: true })
+        }
+    }
+    out
+}
+
+/// The functions of both versions, or no functions if the head has no results.
+pub fn measure_functions(base: str, head: str, mut errors: Vec<str>) -> Vec<Function> needs { std.sys.Process } {
+    let .Some(head_functions) = bench_functions(head, "head", mut errors) else { return [] }
+    let base_functions: Option<Vec<Function>> = if base.is_empty() { .None } else { bench_functions(base, "base", mut errors) }
+    join_functions(base_functions ?? [], head_functions)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    (try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.len }).ok() ?? 0
+}
+
+priv fn run(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let work = "${std.sys.temp_dir()}/bouze-bench-${std.sys.Process.pid()}"
+    defer { let _ = try { std.sys.Fs.remove_tree(work)? } }
+    let head = "${std.sys.Fs.resolve(o.head)?}/bouze"
+    let base = if o.base.is_empty() { "" } else { "${std.sys.Fs.resolve(o.base)?}/bouze" }
+    let results: Vec<Result> = []
+    let sources: Vec<str> = []
+    for site in sites() {
+        if !o.only.is_empty() && !o.only.contains(site.name) { continue }
+        sources.push("$work/${site.name}/site")
+        results.push(Result { name: site.name.clone(), about: site.about.clone(), base: Builds {}, head: Builds {} })
+        write_site((site.files)(), sources[sources.len() - 1])?
+    }
+    if o.only.is_empty() || o.only.contains("docs") {
+        // Both programs build the documentation of the base.
+        sources.push("${std.sys.Fs.resolve(if o.base.is_empty() { o.head } else { o.base })?}/docs")
+        results.push(Result { name: "docs", about: "the documentation of Bouze, with dates and authors from Git", base: Builds {}, head: Builds {} })
+    }
+    for i in 0..results.len() {
+        std.sys.Stdio.eprintln("site ${i + 1} of ${results.len()}: ${results[i].name}")
+        measure(sources[i], "$work/${results[i].name}", base, head, o.pairs, mut results[i])?
+    }
+    let errors: Vec<str> = []
+    for r in results {
+        if !r.head.error.is_empty() { errors.push("The head cannot build the site `${r.name}`: ${quote(r.head.error)}") }
+    }
+    std.sys.Stdio.eprintln("instructions")
+    count(work, sources, base, head, mut results, mut errors)?
+    std.sys.Stdio.eprintln("functions")
+    let functions = measure_functions(o.base, o.head, mut errors)
+    let status = if errors.is_empty() { 0u8 } else { 1u8 }
+    // A new feature can have a site that the base cannot build.
+    for r in results {
+        if !r.base.error.is_empty() { errors.push("The base cannot build the site `${r.name}`, so the table shows only the head: ${quote(r.base.error)}") }
+    }
+    for e in errors { std.sys.Stdio.eprintln("error: $e") }
+    let versions = Versions { base: if o.base.is_empty() { "" } else { o.base_name.clone() }, head: o.head_name.clone(), base_size: file_size(base), head_size: file_size(head), machine: machine() }
+    let text = report(results, functions, errors, versions, o.pairs)
+    if o.report.is_empty() { std.sys.Stdio.write_out(text)? } else { std.sys.write_text(o.report, text)? }
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg) }
+        let message = try {
+            if args.is_empty() || args.contains("--help") {
+                std.sys.Stdio.write_out(USAGE)?
+                return 0u8
+            }
+            return run(read_options(args)?)?
+        } catch {
+            BenchError { msg } => msg
+            std.sys.IoError { kind, path } => "$path: ${std.text.show(kind)}"
+            std.os.Errno { code } => "the system reports error $code"
+            std.Malformed { .. } => "a file is not UTF-8"
+        }
+        std.sys.Stdio.eprintln("error: $message")
+        2u8
+    }
+}

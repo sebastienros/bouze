@@ -1,0 +1,123 @@
+name: Benchmarks
+
+# Builds the sites of bench/ with the program of the pull request and with the program of its base, on the same machine.
+# The result is one comment on the pull request and the summary of the run. It does not block the pull request.
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+    - 'docs/**'
+    - '**.md'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Branch, tag or commit to compare with
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      report: ${{ steps.report.outputs.report }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check out the base
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        # A pull request is a merge commit here, and its first parent is the base.
+        if [ -n "$BASE" ]; then
+          base=$(git rev-parse --verify --quiet "origin/$BASE" || git rev-parse --verify "$BASE")
+        else
+          base=$(git rev-parse --verify HEAD^1)
+        fi
+        git worktree add --detach ../base "$base"
+        echo "BASE_NAME=${base:0:7}" >> "$GITHUB_ENV"
+        echo "HEAD_NAME=${HEAD_SHA:0:7}" >> "$GITHUB_ENV"
+
+    - name: Install Blood
+      run: bash scripts/setup-blood.sh
+
+    # The machines of GitHub have no hardware counters, so valgrind counts the instructions.
+    - name: Install valgrind
+      run: |
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends valgrind
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.cache/blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Build both programs
+      run: |
+        for dir in ../base .; do
+          ( cd "$dir" && blood pkg fetch && blood build -o ./bouze )
+        done
+
+    - name: Measure
+      run: |
+        blood run --release bench.main -- --base ../base --head . \
+          --base-name "$BASE_NAME" --head-name "$HEAD_NAME" --report report.md
+
+    - name: Show the report
+      id: report
+      if: ${{ !cancelled() && hashFiles('report.md') != '' }}
+      run: |
+        cat report.md >> "$GITHUB_STEP_SUMMARY"
+        echo "report=true" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      if: ${{ !cancelled() && steps.report.outputs.report == 'true' }}
+      with:
+        name: benchmarks
+        path: report.md
+        retention-days: 30
+
+  # This job can write on the pull request, so it runs no code of the pull request. A pull request from a fork has no
+  # permission to write, and gets only the summary of the run.
+  comment:
+    needs: measure
+    if: >-
+      ${{ !cancelled() && needs.measure.outputs.report == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: benchmarks
+
+    - name: Write or update the comment
+      env:
+        GH_TOKEN: ${{ github.token }}
+        COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+      run: |
+        marker='<!-- bouze-benchmarks -->'
+        { echo "$marker"; cat report.md; } > comment.md
+        old=$(gh api --paginate "$COMMENTS" \
+          --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .url" | head -n 1)
+        if [ -n "$old" ]; then
+          gh api --silent --method PATCH "$old" --field body=@comment.md
+        else
+          gh api --silent "$COMMENTS" --field body=@comment.md
+        fi

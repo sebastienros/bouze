@@ -1,0 +1,211 @@
+namespace bench
+
+test "each site has pages and gives the same files each time" {
+    let names: Set<str> = Set.new()
+    for site in sites() {
+        assert !names.contains(site.name)
+        names.insert(site.name.clone())
+        let files = (site.files)()
+        let again = (site.files)()
+        assert files.len() == again.len()
+        let paths: Set<str> = Set.new()
+        let pages: u64 = 0
+        for i in 0..files.len() {
+            assert files[i].path == again[i].path && files[i].text == again[i].text
+            assert !paths.contains(files[i].path)
+            paths.insert(files[i].path.clone())
+            if files[i].path.starts_with("_content/") { pages = pages + 1 }
+        }
+        assert pages > 0
+    }
+}
+
+test "options" {
+    let o = read_options(["--base", "a", "--head", "b", "--only", "pages,blog", "--pairs", "4", "--report", "r.md"])?
+    assert o == (Options { base: "a", head: "b", only: ["pages", "blog"], pairs: 4, report: "r.md" })
+    for (args, want) in [
+        ("--head", "option '--head' needs a value"),
+        ("--base a", "option '--head' is necessary"),
+        ("--head b --pairs x", "option '--pairs' needs a number of 1 or more, not 'x'"),
+        ("--head b --pairs 0", "option '--pairs' needs a number of 1 or more, not '0'"),
+        ("--heads b", "unknown option '--heads'"),
+        ("--head b --only docs,page", "option '--only' has the unknown site 'page'"),
+    ] {
+        let found = try { read_options(args.split(" "))?; "" } catch { BenchError { msg } => msg }
+        std.r#test.assert_eq_str(want, found, want)
+    }
+}
+
+test "numbers in the output of the counting programs" {
+    assert read_valgrind("==7== Command: ./bouze\n==7== \n==7== I refs:        905,626,478\n") == .Some(905626478)
+    assert read_valgrind("==7== I refs:        12") == .Some(12)
+    assert read_valgrind("valgrind: ./bouze: No such file or directory") == .None
+    let json = "{ \"ok\": true, \"summary\": { \"insns\": null, \"heap_allocs\": 383902 } }"
+    assert read_profile(json, "heap_allocs") == .Some(383902)
+    assert read_profile(json, "insns") == .None
+    assert read_profile("error: no such file", "insns") == .None
+
+    let good = std.sys.Exit.Code { code: 0u8 }
+    let bad = std.sys.Exit.Code { code: 1u8 }
+    let both = "{ \"summary\": { \"insns\": 5, \"heap_allocs\": 7 } }"
+    let builds = Builds {}
+    assert add_count(mut builds, std.sys.Output { status: good, stdout: "", stderr: "I refs: 4" }, true)
+    assert add_count(mut builds, std.sys.Output { status: good, stdout: both.clone(), stderr: "" }, false)
+    assert builds == (Builds { instructions: 4, allocations: 7 })
+    assert !add_count(mut builds, std.sys.Output { status: bad, stdout: "", stderr: "I refs: 4" }, true)
+    assert !add_count(mut builds, std.sys.Output { status: good, stdout: "", stderr: "I refs: none" }, true)
+    assert !add_count(mut builds, std.sys.Output { status: bad, stdout: both, stderr: "" }, false)
+    assert !add_count(mut builds, std.sys.Output { status: good, stdout: "{}", stderr: "" }, false)
+}
+
+test "functions of blood bench" {
+    let head = read_functions("{ \"ok\": true, \"benchmarks\": [{ \"name\": \"liquid.bench_parse\", \"stats\": { \"min_ns_per_iter\": 1577.5, \"allocs_per_iter\": 26.0 } }, { \"name\": \"liquid.bench_new\", \"stats\": { \"min_ns_per_iter\": 10.0, \"allocs_per_iter\": 0.0 } }] }")
+    assert head == [Function { name: "bench_parse", head_ns: 1577.5, head_allocations: 26.0 }, Function { name: "bench_new", head_ns: 10.0, head_allocations: 0.0 }]
+    let old = Function { name: "bench_old", head_ns: 5.0, head_allocations: 2.0 }
+    let both = join_functions([Function { name: "bench_parse", head_ns: 2000.0, head_allocations: 30.0 }, old], head)
+    assert both.len() == 3
+    assert both[2] == (Function { name: "bench_old", base_ns: 5.0, head_ns: 0.0, base_allocations: 2.0, head_allocations: 0.0, removed: true })
+    assert both[0] == (Function { name: "bench_parse", base_ns: 2000.0, head_ns: 1577.5, base_allocations: 30.0, head_allocations: 26.0 })
+    assert both[1] == head[1]
+    assert read_functions("error").is_empty()
+}
+
+test "numbers in the report" {
+    for (value, want) in [(0.0123f64, "+1.2%"), (-0.5, "-50.0%"), (0.0, "0.0%"), (0.0001, "0.0%"), (-0.0001, "0.0%"), (1.5, "+150.0%")] {
+        std.r#test.assert_eq_str(want, percent(value), want)
+    }
+    for (n, want) in [(0u64, "0"), (999, "999"), (1000, "1,000"), (1234567, "1,234,567")] {
+        std.r#test.assert_eq_str(want, grouped(n), want)
+    }
+    assert median([]) == 0
+    assert median([3, 1, 2]) == 2
+    assert median([40, 10, 20, 31]) == 25
+    for (message, want) in [("error: a | `b`\r\nline 2\n", "`error: a | 'b'  line 2`"), ("\n", "no message"), ("é".repeat(200), "`${"é".repeat(150)}`")] {
+        std.r#test.assert_eq_str(want, quote(message), want)
+    }
+}
+
+priv fn six(n: u64) -> Vec<u64> {
+    [n, n, n, n, n, n]
+}
+
+test "the report in Markdown" {
+    let changed: Vec<str> = []
+    for i in 0..7 { changed.push("page-$i/index.html") }
+    let results: Vec<Result> = [
+        Result { name: "pages", about: "pages", files: 1251, base: Builds { wall_ns: six(200000000), memory: six(70000000), instructions: 2000000000, allocations: 500000 }, head: Builds { wall_ns: six(100000000), memory: six(70100000), instructions: 1900000000, allocations: 500100 } },
+        Result { name: "blog", about: "posts", files: 811, changed, base: Builds { wall_ns: six(100000000), memory: six(36000000), instructions: 1000000000, allocations: 1000 }, head: Builds { wall_ns: six(100100000), memory: six(36000000), instructions: 1020000000, allocations: 1000 } },
+        Result { name: "new", about: "a new step", files: 3, base: Builds {}, head: Builds { wall_ns: six(5000000), memory: six(9000000), memory_floor: 9000000, instructions: 7000000, allocations: 9000 } },
+        Result { name: "small", about: "a small base", files: 1, base: Builds { wall_ns: six(5000000), memory: six(9000000), memory_floor: 9000000 }, head: Builds { wall_ns: six(5000000), memory: six(12000000), memory_floor: 9000000 } },
+        Result { name: "bad", about: "an error", base: Builds {}, head: Builds { error: "error: a | b\nline 2" } },
+    ]
+    let text = report(results, [Function { name: "bench_parse", base_ns: 2000.0, head_ns: 1000.0, base_allocations: 30.0, head_allocations: 30.0 }, Function { name: "bench_fast", head_ns: 0.0, head_allocations: 0.0 }, Function { name: "bench_old", base_ns: 5.0, head_ns: 0.0, head_allocations: 0.0, removed: true }], ["first", "second"], Versions { base: "main", head: "branch", base_size: 7000000, head_size: 7700000, machine: "Test, 4 threads" }, 6)
+    for want in [
+        "Base: main. Head: branch. Machine: Test, 4 threads.\n",
+        "More instructions: `blog` +2.0%.\n",
+        "Fewer instructions: `pages` -5.0%.\n",
+        "| `pages` | 1,900 M (-5.0%) | 500 k (0.0%) | 100 ms (**-50.0%**) | 70 MB (+0.1%) | 0 of 1,251 |\n",
+        "| `blog` | 1,020 M (+2.0%) | 1 k (0.0%) | 100 ms (+0.1%) | 36 MB (0.0%) | 7 of 811 |\n",
+        "| `new` | 7 M | 9 k | 5 ms | at most 9 MB | - |\n",
+        "| `small` | - | - | 5 ms (0.0%) | 12 MB | 0 of 1 |\n",
+        "| `bad` | Error | | | | |\n\nErrors:\n\n- first\n- second\n\nSize of",
+        "Size of the program: 7,700 kB (+10.0%).\n",
+        "| `bench_parse` | 1,000 ns (-50.0%) | 30 (0.0%) |\n| `bench_fast` | 0 ns | 0 |\n| `bench_old` | removed | |\n",
+        "- `blog`: `page-0/index.html`, `page-1/index.html`, `page-2/index.html`, `page-3/index.html`, `page-4/index.html`, and 2 more\n",
+    ] {
+        if !text.contains(want) { assert want == text }
+    }
+    assert !text.contains("less than 1%")
+    for (base, head, sites) in [(1000u64, 1009u64, "all sites"), (0, 1009, "the sites with a number for both versions"), (1000, 0, "the sites with a number for both versions")] {
+        let same = Result { name: "pages", about: "pages", base: Builds { instructions: 1000 }, head: Builds { instructions: 1009 } }
+        let other = Result { name: "blog", about: "posts", base: Builds { instructions: base }, head: Builds { instructions: head } }
+        assert report([same, other], [], [], Versions { base: "main", head: "branch" }, 6).contains("The number of instructions changes by less than 1% for $sites.\n")
+    }
+    let single = report([Result { name: "pages", about: "pages", base: Builds {}, head: Builds { wall_ns: six(5000000), memory: six(9000000) } }], [], [], Versions { head: "branch" }, 6)
+    assert !single.contains("Errors")
+    assert single.contains("Program: branch. Machine: .\n")
+    assert single.contains("| `pages` | - | - | 5 ms | 9 MB | - |\n")
+}
+
+test "changed files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench")?
+        defer { let _ = try { dir.close()? } }
+        let root = dir.path()
+        write_site([File { path: "a/same.html", text: "1" }, File { path: "a/edit.html", text: "1" }, File { path: "old.html", text: "1" }], "$root/a")?
+        write_site([File { path: "a/same.html", text: "1" }, File { path: "a/edit.html", text: "2" }, File { path: "b/new.html", text: "1" }], "$root/b")?
+        let (files, changed) = changed_files("$root/a", "$root/b")?
+        assert files == 4 && changed == ["a/edit.html", "b/new.html", "old.html"]
+        write_site([File { path: "a/same.html/index.html", text: "1" }], "$root/c")?
+        let (all, moved) = changed_files("$root/a", "$root/c")?
+        assert all == 4 && moved == ["a/edit.html", "a/same.html", "a/same.html/index.html", "old.html"]
+        let (same, none) = changed_files("$root/a", "$root/a")?
+        assert same == 3 && none.is_empty()
+    }
+}
+
+/// Write shell scripts that the tests use as `bouze`.
+priv fn write_programs(programs: [File], root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    write_site(programs, root)?
+    let command = std.sys.command("chmod")
+    command.args = ["+x"]
+    for p in programs { command.args.push("$root/${p.path}") }
+    let _ = std.sys.Process.run(command)?
+}
+
+test "a base that cannot build the site gives a result of the head" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench")?
+        defer { let _ = try { dir.close()? } }
+        let root = dir.path()
+        // The third build with the program `breaks` fails.
+        let writes = "#!/bin/sh\nmkdir -p \"$$4\" && echo page > \"$$4/index.html\"\n"
+        let breaks = "$writes\necho build >> \"$$0.log\"\n[ $$(wc -l < \"$$0.log\") -lt 3 ] || { echo broken >&2; exit 1; }\n"
+        write_programs([File { path: "writes", text: writes }, File { path: "breaks", text: breaks }, File { path: "never", text: "#!/bin/sh\necho no >&2\nexit 1\n" }], root)?
+
+        for (base, want) in [("writes", ""), ("breaks", "broken"), ("never", "no")] {
+            let result = Result { name: "site", about: "", base: Builds {}, head: Builds {} }
+            measure("$root/site", "$root/$base-out", "$root/$base", "$root/writes", 4, mut result)?
+            std.r#test.assert_eq_str(base, result.base.error, want)
+            assert result.files == 1 && result.changed.is_empty() && result.head.wall_ns.len() == 4
+            let builds: u64 = if want.is_empty() { 4 } else { 0 }
+            assert result.base.wall_ns.len() == builds && result.base.memory.len() == builds
+        }
+        std.sys.Fs.remove("$root/breaks.log")?
+        for (head, want) in [("breaks", "broken"), ("never", "no")] {
+            let result = Result { name: "site", about: "", base: Builds {}, head: Builds {} }
+            measure("$root/site", "$root/$head-out", "$root/writes", "$root/$head", 4, mut result)?
+            assert result.head == (Builds { error: want.clone() }) && result.base == (Builds {}) && result.changed.is_empty()
+        }
+    }
+}
+
+test "the report shows a head that fails, and the exit code is 1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bench")?
+        defer { let _ = try { dir.close()? } }
+        let root = dir.path()
+        write_programs([File { path: "bouze", text: "#!/bin/sh\necho no >&2\nexit 1\n" }], root)?
+        assert run(read_options(["--base", root.clone(), "--head", root.clone(), "--only", "liquid", "--report", "$root/report.md"])?)? == 1
+        let text = std.sys.Fs.read_text("$root/report.md")?
+        // The program does not run `blood bench` for the base if the head has no results.
+        assert !text.contains("the functions of the base")
+        for want in ["| `liquid` | Error |", "- The head cannot build the site `liquid`: `no`\n", "- `blood bench` cannot measure the functions of the head: `{\"ok\":false,\"error\":\"no_project\""] {
+            if !text.contains(want) { assert want == text }
+        }
+    }
+}
+
+test "time and message of a program" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench")?
+        defer { let _ = try { dir.close()? } }
+        let root = dir.path()
+        let good = Builds {}
+        build("true", "$root/site", "$root/out", mut good)?
+        assert good.wall_ns.len() == 1 && good.wall_ns[0] > 0 && good.memory[0] > 0 && good.error.is_empty()
+        let bad = Builds {}
+        build("ls", "$root/no-such-folder", "$root/out", mut bad)?
+        assert bad.wall_ns.is_empty() && !bad.error.is_empty()
+    }
+}

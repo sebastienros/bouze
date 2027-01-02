@@ -73,6 +73,8 @@ blood build -o bouze
 
 Or run `./scripts/build.sh --docs` to execute all checks, build `./bouze`, and build `docs/`.
 
+To compare the speed and the memory of two versions, see [`bench/README.md`](bench/README.md).
+
 ## Implemented Features
 
 - **Workflow engine:** `bouze.yml` (also accepts `douze.yml`) loader/validator, inferred `DefaultWorkflow`, DAG topological sort, multi-core parallel step execution (`std.tasks.PoolTasks` with `-p`/`--parallelism`), consumer-counted buffer release, glob matching (`**`, `*`, `?`, `{a,b}`, `[a-z]`, `!negation`), and `ScopeSet` precedence (own -> folder chain -> site -> settings with object completion -> fallback -> default).
