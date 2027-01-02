@@ -8,7 +8,8 @@ A version is a folder with the source of Bouze and its program `bouze`. These co
 
 ```sh
 git worktree add --detach ../base origin/main
-(cd ../base && blood build -o bouze)
+(cd ../base && blood pkg fetch && blood build -o bouze)
+blood pkg fetch
 blood build -o bouze
 blood run --release bench.main -- --base ../base --head .
 ```
@@ -18,6 +19,8 @@ blood run --release bench.main -- --base ../base --head .
 The program runs on Linux and macOS.
 
 On Linux, install `valgrind` to count the instructions. Without it, `blood profile` reads the hardware counters of the processor. On macOS, the instructions include the work of the system for the files, and the number can change by 10% from one run to the next.
+
+Linux does not report less memory for a build than for `bench`. If a build needs less, the report shows "at most" and does not show the change.
 
 If a tool cannot measure a version, or if the head cannot build a site, the report shows the error and the program ends with the exit code 1.
 

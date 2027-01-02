@@ -20,6 +20,8 @@ pub struct Function {
     pub head_ns: f64
     pub base_allocations: f64 = 0.0
     pub head_allocations: f64
+    /// Only the base has this function.
+    pub removed: bool = false
 }
 
 /// The two programs, and the machine that builds the sites.
@@ -82,7 +84,9 @@ priv fn row(r: Result) -> str {
     let instructions = count_cell(r.base.instructions, r.head.instructions, 1000000, " M")
     let allocations = count_cell(r.base.allocations, r.head.allocations, 1000, " k")
     let wall = median_cell(r.base.wall_ns, r.head.wall_ns, "ms")
-    let memory = if median(r.head.memory) > r.head.memory_floor { median_cell(r.base.memory, r.head.memory, "MB") } else { "at most ${median_cell([], r.head.memory, "MB")}" }
+    // A value that is not more than `memory_floor` is the memory of `bench`
+    let base_memory = if median(r.base.memory) > r.base.memory_floor { r.base.memory } else { [] }
+    let memory = if median(r.head.memory) > r.head.memory_floor { median_cell(base_memory, r.head.memory, "MB") } else { "at most ${median_cell([], r.head.memory, "MB")}" }
     let changed = if r.base.wall_ns.is_empty() { "-" } else { "${grouped(r.changed.len())} of ${grouped(r.files)}" }
     "| `${r.name}` | $instructions | $allocations | $wall | $memory | $changed |\n"
 }
@@ -108,9 +112,12 @@ pub fn report(results: [Result], functions: [Function], errors: [str], versions:
         let fewer = changes(results, -1.0)
         if !more.is_empty() { out.push("More instructions: $more.\n\n") }
         if !fewer.is_empty() { out.push("Fewer instructions: $fewer.\n\n") }
-        let counted = false
-        for r in results { if r.base.instructions > 0 { counted = true } }
-        if counted && more.is_empty() && fewer.is_empty() { out.push("The number of instructions changes by less than 1% for all sites.\n\n") }
+        let counted: u64 = 0
+        for r in results { if r.base.instructions > 0 && r.head.instructions > 0 { counted = counted + 1 } }
+        if counted > 0 && more.is_empty() && fewer.is_empty() {
+            let sites = if counted == results.len { "all sites" } else { "the sites with a number for both versions" }
+            out.push("The number of instructions changes by less than 1% for $sites.\n\n")
+        }
     }
     out.push("| Site | Instructions | Allocations | Time | Memory | Changed files |\n| --- | ---: | ---: | ---: | ---: | ---: |\n")
     for r in results { out.push(row(r)) }
@@ -122,7 +129,7 @@ pub fn report(results: [Result], functions: [Function], errors: [str], versions:
     if !functions.is_empty() {
         out.push("\n<details>\n<summary>Functions of the Liquid package</summary>\n\n| Function | Time | Allocations |\n| --- | ---: | ---: |\n")
         for f in functions {
-            if f.head_ns == 0.0 {
+            if f.removed {
                 out.push("| `${f.name}` | removed | |\n")
                 continue
             }
@@ -144,6 +151,7 @@ pub fn report(results: [Result], functions: [Function], errors: [str], versions:
     out.push("\n<details>\n<summary>How to read the table</summary>\n\n")
     out.push("- Instructions and allocations: one build with one thread. ${if std.os.target() is .MacOs { "On macOS, the instructions include the work of the system for the files, and change by some percent each time." } else { "These numbers are the same each time, so a small change is real." }}\n")
     out.push("- Time and memory: the median of $pairs builds with all threads. A bold change is in almost all pairs of builds. Other changes can come from the machine.\n")
+    if std.os.target() is .Linux { out.push("- \"At most\": the build needs less memory than the program that starts it, and Linux does not report the exact value. The table does not show the change of these values.\n") }
     out.push("- Changed files: the files of the output that are not the same as in the build of the base.\n")
     out.push("- Functions of the Liquid package: the shortest time of `blood bench`. The time can change by 10% without a change of the code.\n\n")
     for r in results { out.push("- `${r.name}`: ${r.about}\n") }
