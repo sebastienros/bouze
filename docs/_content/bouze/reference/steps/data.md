@@ -30,6 +30,8 @@ Each file's path relative to `root` (with extension removed) maps to a nested ke
 
 Site data files can contain any value: a mapping, a list, or a scalar.
 
+Two files must not define the same key. If the folder `_data/` contains `pkgs.json` and `pkgs.yml`, or `pkgs.json` and `pkgs/a.json`, the build stops with an error. If the step gets one path from `inputs` and from a step in `needs`, the file from the step gives the value.
+
 ### Folder data (`scope: folder`)
 
 Every non-empty file must contain a mapping (empty/null files are ignored). Its top-level keys apply to all pages in that folder and its nested subfolders.
@@ -43,8 +45,10 @@ Every non-empty file must contain a mapping (empty/null files are ignored). Its 
 - **YAML (`.yml`, `.yaml`)** — supports plain scalar typing (booleans, integers, floats, ISO-8601 dates, null), aliases, and `<<` merge keys.
 - **JSON (`.json`)** — standard JSON values.
 - **TOML (`.toml`)** — tables, arrays, strings, numbers, booleans, and dates/datetimes.
-- **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names.
-- **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists.
+- **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names. Bouze skips empty lines.
+- **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists. Each start tag must have an end tag with the same name, and each end tag must have a start tag.
+
+A data file can start with a UTF-8 byte order mark. Excel writes this mark in the format "CSV UTF-8".
 
 ## Options
 
@@ -60,6 +64,8 @@ error: option 'scope' of step 'site-data' must be 'site' or 'folder', not 'page'
 error: data file '/other/a.json' is not under root '/_data/'
 error: folder data file '/_content/list.yml' must contain a mapping
 error: unsupported data file extension '.txt' for '/_data/notes.txt'
+error: data: data key 'pkgs' is defined by both '/_data/pkgs.json' and '/_data/pkgs/a.json'
+error: xml(3,1): the end tag '</team>' does not match the start tag '<member>' on line 2
 ```
 
 ## Example

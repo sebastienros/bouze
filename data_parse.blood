@@ -281,6 +281,7 @@ priv fn toml_val_to_node(v: toml.Value) -> Node {
 }
 
 /// Parse CSV/TSV into an array of row objects (first row = headers), matching Douze's CsvHelper.
+/// It skips lines without characters.
 pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
     let opts = csv.Options { delimiter, strict_quotes: true, ..csv.Options.rfc4180() }
     let cur = csv.Cursor.new(0, 1)
@@ -294,6 +295,7 @@ pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
             e => fail err("csv error: $e")
         }
         let .Some(_) = next else { break }
+        if rec.raw().is_empty() { continue }
         if first {
             first = false
             for i in 0..rec.len() {
@@ -324,12 +326,12 @@ pub fn parse_csv(text: str, delimiter: u8) -> Node fails { BouzeError } {
     .List(move rows)
 }
 
-/// Parse XML into a Node object tree.
+/// Parse XML into a Node object tree. Each start tag must have an end tag with the same name.
 pub fn parse_xml(text: str) -> Node fails { BouzeError } {
     let sc = xml.Scanner.new()
     sc.push(std.bytes.of_str(text))
     sc.finish()
-    let stack_names: Vec<str> = []
+    let stack_tags: Vec<xml.Token> = []
     let stack_nodes: Vec<Node> = []
     let stack_texts: Vec<str> = []
     let root: Option<Node> = .None
@@ -343,7 +345,6 @@ pub fn parse_xml(text: str) -> Node fails { BouzeError } {
                 let buf = sc.buffer()
                 match token.kind {
                     .StartTag | .EmptyTag => {
-                        let name = std.text.from_utf8_lossy(token.local(buf))
                         let elem = Node.empty_obj()
                         let attrs = token.attrs(buf)
                         loop {
@@ -353,9 +354,10 @@ pub fn parse_xml(text: str) -> Node fails { BouzeError } {
                             elem.obj_set("@$aname", .Str(move aval))
                         }
                         if token.kind is .EmptyTag {
+                            let name = std.text.from_utf8_lossy(token.local(buf))
                             attach_xml_child(mut stack_nodes, mut root, name, move elem)
                         } else {
-                            stack_names.push(move name)
+                            stack_tags.push(token)
                             stack_nodes.push(move elem)
                             stack_texts.push("")
                         }
@@ -368,28 +370,62 @@ pub fn parse_xml(text: str) -> Node fails { BouzeError } {
                         }
                     }
                     .EndTag => {
-                        if !stack_nodes.is_empty() {
-                            let name = try { stack_names.pop()? } catch { _ => "" }
-                            let elem = try { stack_nodes.pop()? } catch { _ => Node.empty_obj() }
-                            let txt = try { stack_texts.pop()? } catch { _ => "" }
-                            let trimmed = txt.trim()
-                            let final_node = if elem.obj_len() == 0 {
-                                Node.Str(trimmed)
-                            } else {
-                                if !trimmed.is_empty() {
-                                    elem.obj_set("#text", .Str(trimmed))
-                                }
-                                move elem
-                            }
-                            attach_xml_child(mut stack_nodes, mut root, name, move final_node)
+                        let .Some(start) = stack_tags.try_pop() else {
+                            let end_name = std.text.from_utf8_lossy(token.qualified(buf))
+                            fail xml_error(text, token.start, "the end tag '</$end_name>' has no start tag")
                         }
+                        if start.qualified(buf) != token.qualified(buf) {
+                            let start_name = std.text.from_utf8_lossy(start.qualified(buf))
+                            let end_name = std.text.from_utf8_lossy(token.qualified(buf))
+                            let (start_line, _) = line_col(text, start.start)
+                            fail xml_error(text, token.start, "the end tag '</$end_name>' does not match the start tag '<$start_name>' on line $start_line")
+                        }
+                        let name = std.text.from_utf8_lossy(start.local(buf))
+                        let elem = try { stack_nodes.pop()? } catch { _ => Node.empty_obj() }
+                        let txt = try { stack_texts.pop()? } catch { _ => "" }
+                        let trimmed = txt.trim()
+                        let final_node = if elem.obj_len() == 0 {
+                            Node.Str(trimmed)
+                        } else {
+                            if !trimmed.is_empty() {
+                                elem.obj_set("#text", .Str(trimmed))
+                            }
+                            move elem
+                        }
+                        attach_xml_child(mut stack_nodes, mut root, name, move final_node)
                     }
                     _ => {}
                 }
             }
         }
     }
+    if stack_tags.try_pop() is .Some(start) {
+        let start_name = std.text.from_utf8_lossy(start.qualified(sc.buffer()))
+        fail xml_error(text, start.start, "the start tag '<$start_name>' has no end tag")
+    }
     root ?? .Null
+}
+
+/// Error at the byte offset `at` of an XML text, with the line and the column.
+priv fn xml_error(text: str, at: u64, msg: str) -> BouzeError {
+    let (line, col) = line_col(text, at)
+    err("xml($line,$col): $msg")
+}
+
+/// Line and column of a byte offset in a text. Both start at 1. The column counts characters.
+priv fn line_col(text: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..std.num.min(at, text.len()) {
+        let b = text.byte(i)
+        if b == '\n' {
+            line = line + 1
+            col = 1
+        } else if b & 0xC0 != 0x80 {
+            col = col + 1
+        }
+    }
+    (line, col)
 }
 
 priv fn attach_xml_child(mut stack_nodes: Vec<Node>, mut root: Option<Node>, name: str, move child: Node) {
@@ -417,8 +453,14 @@ priv fn attach_xml_child(mut stack_nodes: Vec<Node>, mut root: Option<Node>, nam
     stack_nodes.push(move parent)
 }
 
+/// Text without the byte order mark that Excel and some editors write at the start of a file.
+priv fn without_bom(text: str) -> view str {
+    if text.starts_with("\u{FEFF}") { text[3..text.len()] } else { text }
+}
+
 /// Parse a data file according to its virtual path extension.
-pub fn parse_data_file(vpath: str, text: str) -> Node fails { BouzeError } {
+pub fn parse_data_file(vpath: str, raw: str) -> Node fails { BouzeError } {
+    let text = without_bom(raw)
     let ext = to_ascii_lower(vpath_ext(vpath))
     match ext {
         ".yml" | ".yaml" => parse_yaml(text)?
@@ -439,12 +481,7 @@ pub struct FrontMatterResult {
 
 /// Split YAML (`---`) or TOML (`+++`) front matter from a file's content.
 pub fn split_frontmatter(raw: str) -> FrontMatterResult fails { BouzeError } {
-    // Strip UTF-8 BOM if present
-    let text = if raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8 {
-        raw[3..raw.len()].clone()
-    } else {
-        raw.clone()
-    }
+    let text = without_bom(raw).to_owned()
     let delim_byte: u8 = 0u8
     let is_toml = false
     if text.starts_with("---") {
@@ -551,4 +588,51 @@ test "parse yaml, json, toml, csv, frontmatter" {
     assert fm.data.obj_get("title") == .Some(.Str("Hi"))
     assert fm.data.obj_get("layout") == .Some(.Null)
     assert fm.body == "# Body\n"
+}
+
+test "a data file can start with a byte order mark" {
+    for (path, text, json) in [
+        ("/_data/team.csv", "name,role\nAda,eng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("/_data/team.csv", "\"first name\",role\r\nZoë,eng\r\n", "[{\"first name\":\"Zoë\",\"role\":\"eng\"}]"),
+        ("/_data/team.tsv", "name\trole\nAda\teng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("/_data/team.json", "{ \"name\": \"Ada\" }", "{\"name\":\"Ada\"}"),
+        ("/_data/team.toml", "name = \"Ada\"\n", "{\"name\":\"Ada\"}"),
+        ("/_data/team.yml", "name: Ada\n", "{\"name\":\"Ada\"}"),
+        ("/_data/team.xml", "<name>Ada</name>", "{\"name\":\"Ada\"}"),
+        ("/_data/empty.csv", "", "[]"),
+    ] {
+        assert parse_data_file(path, text)?.to_json() == json
+        assert parse_data_file(path, "\u{FEFF}$text")?.to_json() == json
+    }
+    let page = split_frontmatter("\u{FEFF}---\ntitle: Hi\n---\nText\n")?
+    assert page.data.to_json() == "{\"title\":\"Hi\"}" && page.body == "Text\n"
+}
+
+test "an empty line in a CSV file is not a row" {
+    for (text, json) in [
+        ("name,role\n\nAda,eng\n\n\nBob,ops\n\n", "[{\"name\":\"Ada\",\"role\":\"eng\"},{\"name\":\"Bob\",\"role\":\"ops\"}]"),
+        ("name,role\r\nAda,eng\r\n\r\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("\n\nname,role\nAda,eng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("name\n\nAda\n", "[{\"name\":\"Ada\"}]"),
+        ("name\n\"Ada\n\nBob\"\n", "[{\"name\":\"Ada\\n\\nBob\"}]"),
+        ("name\n\"\"\n \n,\n", "[{\"name\":\"\"},{\"name\":\" \"},{\"name\":\"\"}]"),
+        ("\n\n", "[]"),
+    ] {
+        assert parse_csv(text, ',')?.to_json() == json
+        assert parse_csv(text.replace(",", "\t"), '\t')?.to_json() == json
+    }
+}
+
+test "each start tag in an XML file needs an end tag with the same name" {
+    assert parse_xml("<x:a>\r\n  <b/><b>1</b ></x:a>")?.to_json() == "{\"a\":{\"b\":[{},\"1\"]}}"
+    for (text, msg) in [
+        ("<a><b></a>", "xml(1,7): the end tag '</a>' does not match the start tag '<b>' on line 1"),
+        ("<a>\r\n  <é>\r\n  ü</É>\r\n</a>", "xml(3,4): the end tag '</É>' does not match the start tag '<é>' on line 2"),
+        ("<x:a></y:a>", "xml(1,6): the end tag '</y:a>' does not match the start tag '<x:a>' on line 1"),
+        ("<a>\n  <b>\n  </b>", "xml(1,1): the start tag '<a>' has no end tag"),
+        ("<a></a>\n</b>", "xml(2,1): the end tag '</b>' has no start tag"),
+    ] {
+        let r = try { parse_xml(text)? }
+        assert r is .Err(e) && e.msg == msg
+    }
 }
