@@ -179,13 +179,6 @@ pub fn GlobSet.is_match(gs: GlobSet, path: str) -> bool {
     matched
 }
 
-/// Match a single brace-free glob pattern against a relative path (using `/` separators).
-pub fn glob_match_str(pat: str, text: str) -> bool {
-    let p_segs = split_glob_segs(pat)
-    let t_segs: Vec<view str> = if text.is_empty() { [] } else { std.text.split_views(text, "/") }
-    match_segs_views(p_segs, 0, t_segs, 0)
-}
-
 priv fn split_glob_segs(s: str) -> Vec<str> {
     if s.is_empty() {
         return []
