@@ -18,6 +18,8 @@ Files under `_data/` (configured by `uses: data` with `scope: site`) become top-
 | `_data/people.toml` | `people` |
 | `_data/docs/releases.yml` | `docs.releases` |
 
+Two files must not define the same key. The build stops if `_data/` contains `docs.yml` and `docs.json`, or `docs.yml` and `docs/releases.yml`.
+
 For example, given `_data/team.csv`:
 
 ```text title="_data/team.csv"

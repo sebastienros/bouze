@@ -43,6 +43,7 @@ pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildCon
 
     if is_site {
         let site_obj = Node.empty_obj()
+        let keys: Map<str, DataKey> = Map.new()
         for i in 0..files.len() {
             let rel = vpath_strip_root(files[i].path, root)
             let stripped = if rel.starts_with("/") { rel[1..rel.len()].clone() } else { rel }
@@ -50,6 +51,7 @@ pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildCon
             if segs.is_empty() { continue }
             let last_idx = segs.len() - 1
             segs[last_idx] = vpath_stem(segs[last_idx])
+            define_data_key(mut keys, files, i, segs)?
             let val = std.mem.replace(mut parsed_vals[i], .Null)
             set_nested_obj(mut site_obj, segs, 0, move val)
         }
@@ -88,6 +90,33 @@ pub fn run_data_step(def: StepDefinition, files: Vec<VirtualFile>, ctx: BuildCon
     }
 }
 
+/// A key of the site data: the first file that defines it, and whether the key is a folder.
+priv struct DataKey {
+    file: u64,
+    is_folder: bool,
+}
+
+/// Add the keys that `files[i]` defines: one for each folder in its path, and one for the file.
+/// Two files can share only the key of a folder. If the step gets one path two times, the last copy
+/// gives the value.
+priv fn define_data_key(mut keys: Map<str, DataKey>, files: Vec<VirtualFile>, i: u64, segs: Vec<str>) fails { BouzeError } {
+    let key = ""
+    for n in 0..segs.len() {
+        if n > 0 { key.push("/") }
+        key.push(segs[n])
+        let is_folder = n + 1 < segs.len()
+        if keys.get_view(key) is .Some(other) {
+            let other_path = files[other.file].path
+            if (!is_folder || !other.is_folder) && other_path != files[i].path {
+                let name = key.replace("/", ".")
+                fail err("data: data key '$name' is defined by both '$other_path' and '${files[i].path}'")
+            }
+        } else {
+            keys.insert(key.clone(), DataKey { file: i, is_folder })
+        }
+    }
+}
+
 priv fn set_nested_obj(mut target: Node, segs: Vec<str>, idx: u64, move val: Node) {
     if idx + 1 >= segs.len() {
         target.obj_set(segs[idx], move val)
@@ -110,9 +139,6 @@ priv fn set_nested_obj(mut target: Node, segs: Vec<str>, idx: u64, move val: Nod
         }
     }
     if found is .Some(fi) {
-        if !(entries[fi].value is .Obj(_)) {
-            entries[fi].value = Node.empty_obj()
-        }
         set_nested_obj(mut entries[fi].value, segs, idx + 1, move val)
     } else {
         let child = Node.empty_obj()
@@ -120,4 +146,70 @@ priv fn set_nested_obj(mut target: Node, segs: Vec<str>, idx: u64, move val: Nod
         entries.push(NodeEntry { key: key.clone(), value: move child })
     }
     target = .Obj(move entries)
+}
+
+test "two data files must not define the same key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bouze-data")?
+        defer { let _ = try { dir.close()? } }
+        let cases: Vec<(Vec<str>, str)> = [
+            (["/pkgs.json", "/pkgs.yml"], "data: data key 'pkgs' is defined by both '/_data/pkgs.json' and '/_data/pkgs.yml'"),
+            (["/pkgs.json", "/pkgs/a.json"], "data: data key 'pkgs' is defined by both '/_data/pkgs.json' and '/_data/pkgs/a.json'"),
+            (["/pkgs/a.json", "/pkgs/b.yml", "/pkgs/b/c d.json"], "data: data key 'pkgs.b' is defined by both '/_data/pkgs/b.yml' and '/_data/pkgs/b/c d.json'"),
+            (["/pkgs.b.json", "/pkgs/b.json", "/pkgs/c/b.yml"], "{\"b\":1,\"c\":{\"b\":null}}"),
+        ]
+        for i in 0..cases.len() {
+            let opts = BuildOptions.default()
+            opts.source_dir = "${dir.path()}/$i"
+            opts.output_dir = "${opts.source_dir}/_site"
+            opts.quiet = true
+            std.sys.Fs.make_dir_all("${opts.source_dir}/_content")?
+            std.sys.write_text("${opts.source_dir}/_content/index.txt", "{{ pkgs | json }}")?
+            for name in cases[i].0 {
+                let path = "${opts.source_dir}/_data$name"
+                std.sys.Fs.make_dir_all(vpath_get_dir(path))?
+                std.sys.write_text(path, if name.ends_with(".yml") { "" } else { "1" })?
+            }
+            match try { run_build(opts.clone())? } {
+                .Ok(_) => assert std.sys.Fs.read_text("${opts.output_dir}/index.txt")? == cases[i].1
+                .Err(e) => assert e.msg == cases[i].1
+            }
+        }
+    }
+}
+
+test "the data step gets files from `inputs` and from a step in `needs`" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bouze-data")?
+        defer { let _ = try { dir.close()? } }
+        let opts = BuildOptions.default()
+        opts.source_dir = dir.path()
+        opts.output_dir = "${opts.source_dir}/_site"
+        opts.quiet = true
+        for (name, text) in [
+            ("_content/index.txt", "{{ api.map | json }}"),
+            ("_data/moved.yml", "[]"),
+            ("_data/api/map.json", "1"),
+        ] {
+            let path = "${opts.source_dir}/$name"
+            std.sys.Fs.make_dir_all(vpath_get_dir(path))?
+            std.sys.write_text(path, text)?
+        }
+        // The step `moved` writes `[]` to its manifest
+        for (manifest, result) in [
+            ("_data/api/map.json", "[]"),
+            ("_data/api.json", "data: data key 'api' is defined by both '/_data/api/map.json' and '/_data/api.json'"),
+        ] {
+            let config = "steps:\n"
+            config.push("  moved: { inputs: _data/moved.yml, uses: redirects, with: { data: _data/moved.yml, manifest: $manifest } }\n")
+            config.push("  data: { inputs: '_data/**', needs: moved, uses: data, with: { scope: site } }\n")
+            config.push("  pages: { inputs: '_content/**', needs: data, uses: liquid }\n")
+            config.push("  write: { needs: pages, uses: write }\n")
+            std.sys.write_text("${opts.source_dir}/bouze.yml", config)?
+            match try { run_build(opts.clone())? } {
+                .Ok(_) => assert std.sys.Fs.read_text("${opts.output_dir}/_content/index.txt")? == result
+                .Err(e) => assert e.msg == result
+            }
+        }
+    }
 }
