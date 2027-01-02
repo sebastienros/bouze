@@ -45,6 +45,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
             site: s.clone(),
             markdown: MarkdownOptions.default(),
             workflow: default_workflow(s),
+            warnings: [],
         }
     }
 
@@ -54,8 +55,13 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         return BuildSummary { steps_run: 0, files_written: 0, elapsed_ms: total_timer.elapsed_ms(), output_dir: "" }
     }
 
-    if !opts.quiet && !loaded.workflow.steps.any(|s| s.uses == "write") {
-        std.sys.Stdio.eprintln("warn: no 'write' step: nothing will be written to the output folder")
+    if !opts.quiet {
+        for w in loaded.warnings {
+            std.sys.Stdio.eprintln("warn: $w")
+        }
+        if !loaded.workflow.steps.any(|s| s.uses == "write") {
+            std.sys.Stdio.eprintln("warn: no 'write' step: nothing will be written to the output folder")
+        }
     }
 
     let output_dir = if !opts.output_dir.is_empty() {

@@ -26,6 +26,8 @@ Place `check-code` after [markdown](markdown.md) (or [headings](headings.md)) an
 
 Language names are matched case-insensitively. Fences in other languages pass through unchecked.
 
+A YAML block with `bouze.yml` or `douze.yml` in its info string, as in `title="bouze.yml"`, must also be a correct [workflow file](../configuration.md). An unknown key, step, or option in the block is an error. A name of Douze that has no effect in Bouze is correct.
+
 ### Skipping intentionally invalid samples
 
 Add the skip keyword (`nocheck` by default, or `no-check` / `invalid`) to a code fence's info string to skip validation for that block:
@@ -50,6 +52,7 @@ title: [intentionally unclosed
 error: check-code: /guide/config/index.html: invalid yaml fence
 error: check-code: /guide/data/index.html: invalid json fence
 error: check-code: /guide/frontmatter/index.html: invalid toml fence
+error: check-code: /guide/search/index.html: invalid workflow fence: unknown option 'skpi' for step 'search'; did you mean 'skip'?
 ```
 
 ## Example

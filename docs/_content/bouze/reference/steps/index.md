@@ -4,7 +4,7 @@ description: Every built-in workflow step in Bouze, with its shape, default matc
 liquid: false
 ---
 
-Each entry under `steps:` in `bouze.yml` names a built-in step with `uses: <name>` and configures it with `with:`. This page lists all 19 built-in steps; each step has its own reference page documenting every option, output, and error.
+Each entry under `steps:` in `bouze.yml` names a built-in step with `uses: <name>` and configures it with `with:`. This page lists all 19 built-in steps; each step has its own reference page documenting every option, output, and error. An unknown option stops the build, and an option of Douze that has no effect in Bouze gives a [warning](../configuration.md#settings-of-douze).
 
 ## All steps
 
