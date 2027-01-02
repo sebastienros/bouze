@@ -19,7 +19,7 @@ For each matching non-binary file:
 1. **Per-page opt-out** — if `markdown` resolves to `false` (front matter, folder data, or site data), the file remains untouched and keeps its `.md` path.
 2. **Preprocessing & extensions** — handles:
    - CommonMark + GFM tables, task lists, strikethrough, and autolinks.
-   - Footnotes (`[^id]` and `[^id]: ...`), collected into a `<div class="footnotes">` block at the end of the page.
+   - Footnotes (`[^id]` and `[^id]: ...`), numbered in the order of their first references and collected into a `<div class="footnotes">` block at the end of the page. The text in `{% markdown %}`, in `{% slot %}`, and in the body of a shortcode has its own block.
    - Custom containers (`:::note[Title]`, `:::tip`, `:::caution`, `:::danger`) and GitHub alert blockquotes (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`).
    - Synced tabs (`::::tabs[Group]` / `:::tab[Label]`), injecting `tabs.css` and `tabs.js` once per page that uses tabs.
    - Inline SVG rendering for `mermaid` (`mermaid: true`), `dot`/`graphviz` (`graphviz: true`), and YAML `chart` (`charts: true`) fences.

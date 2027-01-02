@@ -204,6 +204,7 @@ pub fn render_bouze_markdown_with_sources(
         normalize_md_html(render_markdown_basic(src))
     } else {
         let placeholders: Vec<str> = []
+        let footnotes = Footnotes { defs: [], refs: [] }
         let tabs_url = if !opts.tabs.url.is_empty() {
             vpath_dir(opts.tabs.url)
         } else if !opts.tabs.output.is_empty() {
@@ -225,9 +226,10 @@ pub fn render_bouze_markdown_with_sources(
             mut has_tabs,
             mut has_math,
             mut placeholders,
+            mut footnotes,
         )
-        let html = render_markdown_basic(preprocessed)
-        raw_region_strip_markers(normalize_md_html(restore_md_placeholders(html, placeholders)))
+        let html = restore_md_placeholders(render_markdown_basic(preprocessed), placeholders)
+        raw_region_strip_markers(normalize_md_html(write_footnotes(html, footnotes)))
     }
 
     // Rewrite relative links (`href`, `src`, `poster`) in rendered HTML using O(1) `sources_map`
@@ -402,10 +404,10 @@ priv fn preprocess_md_blocks(
     mut has_tabs: bool,
     mut has_math: bool,
     mut placeholders: Vec<str>,
+    mut footnotes: Footnotes,
 ) -> str {
     let lines = split_lines_keep_nl(src)
     let out = std.bytes.Bytes.with_capacity(src.len() + 128)
-    let footnote_defs: Vec<(str, str)> = []
     let i: u64 = 0
 
     while i < lines.len() {
@@ -555,12 +557,13 @@ priv fn preprocess_md_blocks(
                 let inner_md = body_buf.to_str() ?? ""
                 if kind == "tabs" {
                     let tabs_html = render_tabs_container(
-                        inner_md, label_raw, tabs_url, opts, math_css_url, mut has_tabs, mut has_math,
+                        inner_md, label_raw, tabs_url, opts, math_css_url, mut has_tabs, mut has_math, mut footnotes,
                     )
                     out.push_str(add_placeholder(mut placeholders, move tabs_html, true))
                 } else {
                     let aside_html = render_aside_container(
                         kind, label_raw, id_attr, inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math,
+                        mut footnotes,
                     )
                     out.push_str(add_placeholder(mut placeholders, move aside_html, true))
                 }
@@ -597,7 +600,7 @@ priv fn preprocess_md_blocks(
                 }
                 let inner_md = body_buf.to_str() ?? ""
                 let aside_html = render_aside_container(
-                    mapped_kind, "", "", inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math,
+                    mapped_kind, "", "", inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut footnotes,
                 )
                 out.push_str(add_placeholder(mut placeholders, move aside_html, true))
                 continue
@@ -645,7 +648,7 @@ priv fn preprocess_md_blocks(
                     }
                 }
                 let ftext = fbuf.to_str() ?? ""
-                footnote_defs.push((move fid, move ftext))
+                footnotes.defs.push((move fid, move ftext))
                 continue
             }
         }
@@ -656,22 +659,10 @@ priv fn preprocess_md_blocks(
             processed_line = preprocess_inline_math(processed_line, math_css_url, mut has_math, mut placeholders)
         }
         if processed_line.contains("[^") {
-            processed_line = preprocess_footnote_refs(processed_line, mut placeholders)
+            processed_line = preprocess_footnote_refs(processed_line, mut placeholders, mut footnotes)
         }
         out.push_str(processed_line)
         i = i + 1
-    }
-
-    // Emit footnotes section at bottom if any footnote definitions existed
-    if !footnote_defs.is_empty() {
-        let fbuf = std.bytes.Bytes.new()
-        fbuf.push_str("<div class=\"footnotes\"><hr /><ol>")
-        for fd in footnote_defs {
-            let rendered_def = render_markdown_basic(fd.1).trim()
-            fbuf.push_str("<li id=\"fn:${html_encode(fd.0)}\">$rendered_def</li>")
-        }
-        fbuf.push_str("</ol></div>")
-        out.push_str(add_placeholder(mut placeholders, fbuf.to_str() ?? "", true))
     }
 
     out.to_str() ?? src.clone()
@@ -687,6 +678,7 @@ priv fn render_aside_container(
     math_css_url: str,
     mut has_tabs: bool,
     mut has_math: bool,
+    mut footnotes: Footnotes,
 ) -> str {
     let default_title = if opts.aside.titles.obj_get(kind) is .Some(.Str(t)) && !t.is_empty() {
         t
@@ -716,7 +708,7 @@ priv fn render_aside_container(
         title_html = html_encode(default_title)
     }
     let sub_placeholders: Vec<str> = []
-    let sub_pre = preprocess_md_blocks(inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut sub_placeholders)
+    let sub_pre = preprocess_md_blocks(inner_md, opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut sub_placeholders, mut footnotes)
     let sub_html = restore_md_placeholders(render_markdown_basic(sub_pre), sub_placeholders)
     let tag = opts.aside.tag
     let cls = opts.aside.css_class
@@ -733,6 +725,7 @@ priv fn render_tabs_container(
     math_css_url: str,
     mut has_tabs: bool,
     mut has_math: bool,
+    mut footnotes: Footnotes,
 ) -> str {
     let out = std.bytes.Bytes.new()
     if !has_tabs {
@@ -768,7 +761,7 @@ priv fn render_tabs_container(
                     body_buf.push_str(cur)
                 }
                 let sub_ph: Vec<str> = []
-                let sub_pre = preprocess_md_blocks(body_buf.to_str() ?? "", opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut sub_ph)
+                let sub_pre = preprocess_md_blocks(body_buf.to_str() ?? "", opts, tabs_url, math_css_url, mut has_tabs, mut has_math, mut sub_ph, mut footnotes)
                 let sub_html = restore_md_placeholders(render_markdown_basic(sub_pre), sub_ph)
                 let id_part = if !id_attr.is_empty() { " id=\"${html_encode(id_attr)}\"" } else { "" }
                 out.push_str("<div$id_part class=\"douze-tabs__panel\">\n<div class=\"douze-tabs__label\">${html_encode(label)}</div>\n$sub_html</div>\n")
@@ -894,7 +887,7 @@ priv fn preprocess_inline_math(line: str, math_css_url: str, mut has_math: bool,
     out.to_str() ?? line.clone()
 }
 
-priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>) -> str {
+priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>, mut footnotes: Footnotes) -> str {
     let out = std.bytes.Bytes.with_capacity(line.len())
     let i: u64 = 0
     while i < line.len() {
@@ -916,8 +909,10 @@ priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>) -> str {
             if close is .Some(cp) {
                 let fid = line[i + 2..cp].clone()
                 if !fid.is_empty() && !fid.contains(" ") {
-                    let html = "<sup id=\"fnref:${html_encode(fid)}\"><a href=\"#fn:${html_encode(fid)}\" class=\"footnote-ref\">${html_encode(fid)}</a></sup>"
-                    out.push_str(add_placeholder(mut placeholders, move html, false))
+                    // `write_footnotes` replaces this mark: the number depends on the notes that follow
+                    let mark = "<!--DZMD_FN_${footnotes.refs.len()}-->"
+                    footnotes.refs.push(move fid)
+                    out.push_str(add_placeholder(mut placeholders, move mark, false))
                     i = cp + 1
                     continue
                 }
@@ -927,6 +922,82 @@ priv fn preprocess_footnote_refs(line: str, mut placeholders: Vec<str>) -> str {
         i = i + 1
     }
     out.to_str() ?? line.clone()
+}
+
+/// Footnotes of a page, also those in its asides and tabs: a page has one list of notes.
+priv struct Footnotes {
+    /// Label and Markdown text of each note.
+    pub defs: Vec<(str, str)>,
+    /// Label of each reference. A reference in code has no mark in the HTML, so it gets no number.
+    pub refs: Vec<str>,
+}
+
+/// Replace the marks of the references and add the list of notes at the end of the page.
+/// The first reference to a note gives the note its number, and the list has the same order.
+/// A note without a reference is at the end of the list. A reference without a note shows its label.
+priv fn write_footnotes(html: str, footnotes: Footnotes) -> str {
+    if footnotes.defs.is_empty() && footnotes.refs.is_empty() {
+        return html.clone()
+    }
+    let def_of: Map<str, u64> = Map.new()
+    for d in 0..footnotes.defs.len() {
+        let label = footnotes.defs[d].0
+        if !def_of.contains(label) {
+            def_of.insert(label.clone(), d)
+        }
+    }
+
+    // Number the notes and write the references
+    let order: Vec<u64> = []
+    let seen: Map<str, (u64, u64)> = Map.new()
+    let out = std.bytes.Bytes.with_capacity(html.len() + 256)
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        let mark: Option<u64> = try { html.find_from("<!--DZMD_FN_", i)? }
+        let .Some(m) = mark else { break }
+        i = m + 12
+        if parse_placeholder_idx(html, i) is .Some((idx, after)) && idx < footnotes.refs.len() && eq_bytes_at(html, after, "-->") {
+            let label = footnotes.refs[idx]
+            // The number of the note, and the references to it before this one
+            let (number, count) = if seen.lookup(label) is .Some(s) {
+                (s.0, s.1 + 1)
+            } else if def_of.lookup(label) is .Some(d) {
+                order.push(d)
+                (order.len(), 0u64)
+            } else {
+                (0u64, 0u64)
+            }
+            seen.insert(label.clone(), (number, count))
+            let enc = html_encode(label)
+            let nth = if count == 0 { "" } else { "$count" }
+            let text = if number == 0 { enc.clone() } else { "$number" }
+            out.push_str(html[copied..m])
+            out.push_str("<sup id=\"fnref$nth:$enc\"><a href=\"#fn:$enc\" class=\"footnote-ref\">$text</a></sup>")
+            i = after + 3
+            copied = i
+        }
+    }
+    out.push_str(html[copied..html.len()])
+
+    if !footnotes.defs.is_empty() {
+        let listed: Set<u64> = Set.new()
+        for d in order {
+            listed.insert(d)
+        }
+        for d in 0..footnotes.defs.len() {
+            if !listed.contains(d) {
+                order.push(d)
+            }
+        }
+        out.push_str("<div class=\"footnotes\"><hr /><ol>")
+        for d in order {
+            let text = render_markdown_basic(footnotes.defs[d].1).trim()
+            out.push_str("<li id=\"fn:${html_encode(footnotes.defs[d].0)}\">$text</li>")
+        }
+        out.push_str("</ol></div>\n")
+    }
+    out.to_str() ?? html.clone()
 }
 
 /// Rewrite relative `href`, `src`, and `poster` links in rendered HTML using O(1) `collections:sources` map.
