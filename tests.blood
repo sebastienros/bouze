@@ -1067,6 +1067,29 @@ test "markdown multi-backtick code spans, multi-line footnotes, aside inline mar
     assert out.html.contains("second paragraph")
 }
 
+test "a price is not an inline formula" {
+    let md_opts = MarkdownOptions.default()
+    md_opts.math.enabled = true
+    let prices = [
+        ("It costs $$5 and $$10.", "It costs $$5 and $$10."),
+        ("Now **$$5** instead of **$$10**.", "Now <strong>$$5</strong> instead of <strong>$$10</strong>."),
+        ("From $$5-$$10, $$5/$$10, ($$5) or US$$5 and US$$10.", "From $$5-$$10, $$5/$$10, ($$5) or US$$5 and US$$10."),
+        ("It costs 5 $$ or 10 $$ today.", "It costs 5 $$ or 10 $$ today."),
+        ("Set $$5 in `$$PRICE` first.", "Set $$5 in <code>$$PRICE</code> first."),
+        ("\\$$x\\$$ and `$$x$$`", "$$x$$ and <code>$$x$$</code>"),
+        ("\\$$5 to 10$$, or $$x$$5", "$$5 to 10$$, or $$x$$5"),
+    ]
+    for p in prices {
+        let out = render_bouze_markdown(p.0, "/test.md", ScopeSet.empty(), md_opts)
+        assert !out.has_math
+        assert out.html == "<p>${p.1}</p>\n"
+    }
+    // The `$` of a formula after a price does not close the price, with or without the escape
+    let mixed = render_bouze_markdown("From \\$$5 or $$6: $$x$$, the $$n$$th and ($$a$$-$$b$$).", "/test.md", ScopeSet.empty(), md_opts)
+    assert mixed.html.contains("<p>From $$5 or $$6: ")
+    assert mixed.html.split("<math>").len() == 5
+}
+
 test "paginate evaluates liquid tags in title/description and shares hrefs/pages via PaginationSet" {
     provide { std.tasks.PoolTasks } {
         let items: Vec<Node> = []

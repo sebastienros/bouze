@@ -101,6 +101,10 @@ $$
 \sum_{k=1}^{n} k = \frac{n(n+1)}{2}
 ```
 
+### Prices
+
+The `$` that opens a formula has no space after it. The `$` that closes it has no space before it and no digit after it. Thus `$5 and $10` stays text. Write `\$` for a dollar sign that must stay text, as in `from \$5 to 10\$`.
+
 ### Math assets
 
 When at least one page contains a formula:

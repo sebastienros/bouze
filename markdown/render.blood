@@ -817,6 +817,38 @@ priv fn find_code_span_end(s: str, start: u64) -> Option<u64> {
     .None
 }
 
+/// Find the `$` that closes the inline formula whose text starts at `start`.
+/// This is the next `$` that is not escaped and not in a code span. If it comes after a space or before a digit,
+/// the opening `$` is part of a price, as in `$5 and $10` or `**$5** to **$10**`, and the result is `.None`.
+priv fn find_inline_math_end(line: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' {
+            i = i + 2
+            continue
+        }
+        if b == '`' {
+            if find_code_span_end(line, i) is .Some(span_end) {
+                i = span_end
+                continue
+            }
+            while i < line.len() && line.byte(i) == '`' { i = i + 1 }
+            continue
+        }
+        if b == '$' {
+            let before = line.byte(i - 1)
+            let digit_after = i + 1 < line.len() && line.byte(i + 1) >= '0' && line.byte(i + 1) <= '9'
+            if before == ' ' || before == '\t' || digit_after {
+                return .None
+            }
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
 priv fn preprocess_inline_math(line: str, math_css_url: str, mut has_math: bool, mut placeholders: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(line.len())
     let i: u64 = 0
@@ -834,22 +866,15 @@ priv fn preprocess_inline_math(line: str, math_css_url: str, mut has_math: bool,
             i = k
             continue
         }
+        if b == '\\' && i + 1 < line.len() {
+            // The next character is escaped: `\$` does not open a formula
+            out.push_byte(b)
+            out.push_byte(line.byte(i + 1))
+            i = i + 2
+            continue
+        }
         if b == '$' && i + 1 < line.len() && line.byte(i + 1) != '$' && line.byte(i + 1) != ' ' && line.byte(i + 1) != '\t' {
-            // Find closing `$` not preceded by space or backslash
-            let j = i + 1
-            let found: Option<u64> = .None
-            while j < line.len() {
-                if line.byte(j) == '\\' && j + 1 < line.len() {
-                    j = j + 2
-                    continue
-                }
-                if line.byte(j) == '$' && line.byte(j - 1) != ' ' && line.byte(j - 1) != '\t' {
-                    found = .Some(j)
-                    break
-                }
-                j = j + 1
-            }
-            if found is .Some(end_pos) {
+            if find_inline_math_end(line, i + 1) is .Some(end_pos) {
                 let latex = line[i + 1..end_pos].clone()
                 let mml = render_latex_to_mathml(latex, false)
                 let prefix = if !has_math {
