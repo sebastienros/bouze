@@ -44,7 +44,7 @@ Every non-empty file must contain a mapping (empty/null files are ignored). Its 
 - **JSON (`.json`)** — standard JSON values.
 - **TOML (`.toml`)** — tables, arrays, strings, numbers, booleans, and dates/datetimes.
 - **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names. Bouze skips empty lines.
-- **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists.
+- **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists. Each start tag must have an end tag with the same name, and each end tag must have a start tag.
 
 A data file can start with a UTF-8 byte order mark. Excel writes this mark in the format "CSV UTF-8".
 
@@ -62,6 +62,7 @@ error: option 'scope' of step 'site-data' must be 'site' or 'folder', not 'page'
 error: data file '/other/a.json' is not under root '/_data/'
 error: folder data file '/_content/list.yml' must contain a mapping
 error: unsupported data file extension '.txt' for '/_data/notes.txt'
+error: xml(3,1): the end tag '</team>' does not match the start tag '<member>' on line 2
 ```
 
 ## Example
