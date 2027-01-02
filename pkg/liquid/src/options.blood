@@ -509,13 +509,22 @@ pub enum LoadedPartial {
 // Composable Extension Services (all zero-cost by default)
 // ============================================================
 
-/// Result of `Resolver.lookup_keys`.
-pub enum KeyLookup {
-    Found(Value),
-    /// Position of the first key that its object does not have.
+/// Type of the value at a host address.
+@derive(Copy, Eq, Show)
+pub enum HostKind {
+    /// List with this number of items.
+    List(u64),
+    /// Object with this number of properties.
+    Object(u64),
+    Other,
+}
+
+/// Result of `Resolver.value_at`.
+pub enum HostLookup {
+    /// Copy of the value that the first `n` items of `props` lead to. The caller applies the other items.
+    Found(Value, u64),
+    /// Position of the first item of `props` that its object does not have.
     Missing(u64),
-    /// The resolver has no answer. The caller must read the full variable.
-    Unknown,
 }
 
 /// Custom variable/property-path resolution (e.g. `bouze`'s layered `ScopeSet`) and optional
@@ -525,7 +534,19 @@ pub shareable service Resolver default Resolver.None {
     fn apply_var_filter(name: str, root: str, props: [str], args: [FilterArgValue]) -> Option<Value> from {} fails { Error };
     fn resolve_var_len(root: str, props: [str]) -> Option<u64> from {};
     fn resolve_var_elem(root: str, props: [str], elem_idx: u64, elem_props: [str]) -> Option<Value> from {};
-    fn lookup_keys(root: str, keys: [str]) -> KeyLookup from {};
+
+    /// Address of the value that `props` lead to from the variable `root`, so that `assign` can keep the address and not copy the value.
+    /// An address is a list of numbers that the host selects. It must lead to the same value during the full render.
+    /// The address of a list item is the address of the list and then the index of the item.
+    /// `.None` means that the caller must use `resolve_var`.
+    /// For a list or an object that has an address, `Hooks.on_assign` does not run, and `Filters` cannot replace
+    /// the filters `size`, `first`, and `last`.
+    fn locate(root: str, props: [str]) -> Option<Vec<u64>> from {};
+    /// Number that extends the address of an object to its property `key`, or the address of a list to its `first` or `last` item.
+    fn locate_key(at: [u64], key: str) -> Option<u64> from {};
+    fn kind_at(at: [u64]) -> HostKind from {};
+    /// Copy only the value that `props` lead to from the address `at`.
+    fn value_at(at: [u64], props: [str]) -> HostLookup from {};
 }
 
 pub layer Resolver.None: Resolver {
@@ -533,7 +554,10 @@ pub layer Resolver.None: Resolver {
     @inline(always) fn apply_var_filter(_name: str, _root: str, _props: [str], _args: [FilterArgValue]) -> Option<Value> fails { Error } { .None }
     @inline(always) fn resolve_var_len(_root: str, _props: [str]) -> Option<u64> { .None }
     @inline(always) fn resolve_var_elem(_root: str, _props: [str], _elem_idx: u64, _elem_props: [str]) -> Option<Value> { .None }
-    @inline(always) fn lookup_keys(_root: str, _keys: [str]) -> KeyLookup { .Unknown }
+    @inline(always) fn locate(_root: str, _props: [str]) -> Option<Vec<u64>> { .None }
+    @inline(always) fn locate_key(_at: [u64], _key: str) -> Option<u64> { .None }
+    @inline(always) fn kind_at(_at: [u64]) -> HostKind { .Other }
+    @inline(always) fn value_at(_at: [u64], _props: [str]) -> HostLookup { .Found(.Nil, 0) }
 }
 
 /// Stateful / host-backed custom filter dispatch (also able to override built-in filters).

@@ -6,7 +6,7 @@
 A fast, standalone [Liquid](https://shopify.github.io/liquid/) template engine written in pure [Blood](https://github.com/anomalyco/blood), modeled after [Fluid](https://github.com/sebastienros/fluid) and tested against the [Golden Liquid](https://github.com/jg-rp/golden-liquid) compatibility suite.
 
 - **Zero dependencies, zero FFI, `caps: []`**: runs anywhere Blood runs (native, sandboxed, or `wasm32`) with no filesystem, clock, or network capabilities required.
-- **High performance, minimal allocations**: zero-copy literal spans into the template source, borrowed `for` and `render ... for` loops, lazy integer ranges, direct-to-buffer single-filter fast paths, and zero-copy pre-parsed partial AST caching.
+- **High performance, minimal allocations**: zero-copy literal spans into the template source, borrowed `for` and `render ... for` loops, `assign` without a copy of host lists and objects, lazy integer ranges, direct-to-buffer single-filter fast paths, and zero-copy pre-parsed partial AST caching.
 - **Thread-safe sharing**: parsed `Template` ASTs and `TemplateOptions` are compiler-verified `std.Shareable` — parse and configure once, then render concurrently across `std.tasks.PoolTasks` threads.
 - **Composable host extensions**: plug in custom variable resolvers, stateful filters, partial loaders, lifecycle hooks, encoders, live clocks, or TZif timezone resolvers individually via Blood `shareable service` layers without paying for unused hooks.
 - **Compatibility**: passes **1,124 / 1,124** non-skipped Golden Liquid tests (with the same 10 skips as Fluid) plus a comprehensive Fluid compatibility suite (whitespace trimming flags, non-greedy trimming, arbitrary-precision `BigInt` math, strftime directives & `%Z` zone names, strict variables/filters, statement locations, and resource limits).
@@ -344,7 +344,7 @@ let out = provide { liquid.DefaultHost } {
 
 | Service | Purpose |
 | --- | --- |
-| `Resolver` | Custom variable/property-path lookup (`resolve_var(root, props)`) and direct variable-filter fast paths (`apply_var_filter`). |
+| `Resolver` | Custom variable/property-path lookup (`resolve_var(root, props)`), direct variable-filter fast paths (`apply_var_filter`), and addresses of host values (`locate`, `locate_key`, `kind_at`, and `value_at`), so that `assign` does not copy a list or an object. |
 | `Filters` | Custom/override filter dispatch (`apply_filter`). |
 | `Tags` | Custom/override simple and block tag dispatch (`render_tag`, `begin_block`, `end_block`). |
 | `TemplateLoader` | External partial loader (`load_template`) returning `.PlainText(str)`, `.Source(str)`, or `.Parsed(Template)`. |

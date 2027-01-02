@@ -228,13 +228,54 @@ test "a lookup with a variable key gives the same result as a lookup in a copy" 
         "[table.ann]", "[table.ann].url", ".rows[table.odd]", ".word[table.odd]", "[word][table.odd]", "['3'][table.rows].url",
     ]
     for p in paths {
+        // A filter makes a copy of `table`
+        let copied = render_liquid("$keys{% assign c = table | default: 0 %}{{ c$p | json }}", scopes, meta, .None, ctx, .Html, false, [])?
         let direct = render_liquid("$keys{{ table$p | json }}", scopes, meta, .None, ctx, .Html, false, [])?
-        let copied = render_liquid("$keys{% assign c = table %}{{ c$p | json }}", scopes, meta, .None, ctx, .Html, false, [])?
         assert direct.output == copied.output
+        let assigned = render_liquid("$keys{% assign c = table %}{{ c$p | json }}", scopes, meta, .None, ctx, .Html, false, [])?
+        assert assigned.output == copied.output
+        let result = render_liquid("$keys{% assign c = table$p %}{{ c | json }}", scopes, meta, .None, ctx, .Html, false, [])?
+        assert result.output == copied.output
     }
 
     let ends = render_liquid("{{ table.rows | first | json }}{{ table.rows | last }}{{ table.none | first }}{% assign table = 'a,b' | split: ',' %}{{ table[1] }}{{ table | last }}", scopes, meta, .None, ctx, .None, false, [])?
     assert ends.output == "{\"id\":\"a\"}textbb"
+}
+
+test "assign and for read the values of each scope without a copy" {
+    let scopes = ScopeSet.empty()
+    let site_vals = Node.empty_obj()
+    site_vals.obj_set("table", parse_yaml("ann: { tags: [x, y] }\nbob: { tags: [] }\n")?)
+    site_vals.obj_set("theme", parse_yaml("{ color: red, size: 1 }")?)
+    scopes.add_site("data", move site_vals)
+    let folder_vals = Node.empty_obj()
+    folder_vals.obj_set("table", parse_yaml("ann: { tags: [folder] }\n")?)
+    scopes.add_folders([FolderScope { directory: "/docs/", values: move folder_vals }])
+    let meta = Metadata.new("/docs/")
+    meta.set("own", parse_yaml("- { id: 1, kids: [a, b] }\n- { id: 2 }\n")?)
+    let layout_vals = Node.empty_obj()
+    layout_vals.obj_set("layout_data", parse_yaml("[{ n: 1 }, { n: 2 }]")?)
+    let fallback: Option<Node> = .Some(move layout_vals)
+    let src = "{% assign t = table.ann %}{{ t.tags | join: ',' }}|{% for o in own %}{% assign k = o.kids %}{{ o.id }}{% for x in k %}{{ x }}{% endfor %}{% endfor %}|{% assign l = layout_data %}{% for x in l reversed %}{{ x.n }}{% endfor %}|{% assign h = theme %}{{ h.color }}{{ h.size }}{% if h %}y{% endif %}"
+    let ctx = test_ctx()
+    assert render_liquid(src, scopes, meta, fallback, ctx, .Html, false, [])?.output == "folder|1ab2|21|red1y"
+    assert render_liquid(src, scopes, Metadata.new("/"), fallback, ctx, .Html, false, [])?.output == "x,y||21|red1y"
+
+    // `settings` adds a key to a site variable
+    scopes.settings = .Some(parse_yaml("theme: { color: blue, font: mono }")?)
+    assert render_liquid("{% assign h = theme %}{{ h.color }}{{ h.size }}{{ h.font }}", scopes, meta, .None, ctx, .Html, false, [])?.output == "red1mono"
+}
+
+test "assign and if read the same value of a duplicate key as the output tag" {
+    let keys: Vec<str> = []
+    for i in 0..30 {
+        keys.push("\"k$i\": $i")
+    }
+    let object = "{ \"dup\": false, ${std.text.join(keys, ", ")}, \"dup\": \"last\" }"
+    let src = "{% assign k = 'dup' %}{{ big.dup }}{% assign v = big.dup %}{{ v }}{% if big.dup %}y{% endif %}{{ big[k] }};{{ top.big.dup }}{% assign v = top.big.dup %}{{ v }}{% if top.big.dup %}y{% endif %}{{ top.big[k] }};{% assign b = big %}{{ b.dup }}"
+    let scopes = ScopeSet.empty()
+    scopes.add_site("data", parse_json("{ \"big\": $object, \"top\": { \"big\": $object } }")?)
+    assert render_liquid(src, scopes, Metadata.new("/"), .None, test_ctx(), .Html, false, [])?.output == "lastlastyfalse;lastlastyfalse;false"
 }
 
 test "sidebar filters handle nested groups, bare URLs, duplicates, and shadowed variables" {

@@ -304,14 +304,32 @@ priv layer DouzeResolver(
         }
     }
 
-    fn lookup_keys(root: str, keys: [str]) -> liquid.KeyLookup {
+    fn locate(root: str, props: [str]) -> Option<Vec<u64>> {
         // `resolve_var` adds the shared lists of a `PaginationSet` to this variable
         if root == "pagination" && !ctx.pagination_sets.is_empty() {
-            return .Unknown
+            return .None
         }
-        match scopes.resolve_borrowed(meta, root, fallback) {
-            .Some(node) => lookup_node_keys(node, keys, 0)
-            .None => .Unknown
+        scopes.locate(meta, root, props, fallback)
+    }
+
+    fn locate_key(at: [u64], key: str) -> Option<u64> {
+        let .Some(node) = scopes.node_at(meta, fallback, at) else { return .None }
+        node.child_position(key)
+    }
+
+    fn kind_at(at: [u64]) -> liquid.HostKind {
+        let .Some(node) = scopes.node_at(meta, fallback, at) else { return .Other }
+        match node {
+            .List(items) => .List(items.len())
+            .Obj(entries) => .Object(entries.len())
+            _ => .Other
+        }
+    }
+
+    fn value_at(at: [u64], props: [str]) -> liquid.HostLookup {
+        match scopes.node_at(meta, fallback, at) {
+            .Some(node) => lookup_node_props(node, props, 0)
+            .None => .Found(.Nil, props.len())
         }
     }
 }

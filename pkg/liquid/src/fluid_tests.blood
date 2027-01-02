@@ -620,7 +620,10 @@ priv layer TestResolver: Resolver {
 
     fn resolve_var_len(_root: str, _props: [str]) -> Option<u64> { .None }
     fn resolve_var_elem(_root: str, _props: [str], _elem_idx: u64, _elem_props: [str]) -> Option<Value> { .None }
-    fn lookup_keys(_root: str, _keys: [str]) -> KeyLookup { .Unknown }
+    fn locate(_root: str, _props: [str]) -> Option<Vec<u64>> { .None }
+    fn locate_key(_at: [u64], _key: str) -> Option<u64> { .None }
+    fn kind_at(_at: [u64]) -> HostKind { .Other }
+    fn value_at(_at: [u64], _props: [str]) -> HostLookup { .Found(.Nil, 0) }
 }
 
 priv layer TestFilters: Filters {
@@ -905,11 +908,271 @@ priv layer BorrowListResolver(items: Vec<Value>): Resolver {
         }
         .None
     }
-    fn lookup_keys(root: str, keys: [str]) -> KeyLookup {
-        if root == "first_item" && keys.len() > 0 && !items.is_empty() {
-            return if items[0].obj_get(keys[0], false) is .Some(v) { .Found(move v) } else { .Missing(0) }
+    fn locate(_root: str, _props: [str]) -> Option<Vec<u64>> { .None }
+    fn locate_key(_at: [u64], _key: str) -> Option<u64> { .None }
+    fn kind_at(_at: [u64]) -> HostKind { .Other }
+    fn value_at(_at: [u64], _props: [str]) -> HostLookup { .Found(.Nil, 0) }
+}
+
+/// Host with the variables of the object `vars`.
+/// If `mark_copies` is true, a copy of a list or an object is the text `<copy>`.
+priv layer AddressResolver(vars: Value, mark_copies: bool): Resolver {
+    fn resolve_var(root: str, props: [str]) -> Option<Value> {
+        let .Some(i) = key_position(vars, root) else { return .None }
+        vars_value(vars, [i], props, mark_copies)
+    }
+    fn apply_var_filter(_name: str, _root: str, _props: [str], _args: [FilterArgValue]) -> Option<Value> fails { Error } { .None }
+    fn resolve_var_len(root: str, props: [str]) -> Option<u64> {
+        let .Some(at) = path_address(vars, root, props) else { return .None }
+        if value_child(vars, at, 0) is .Some(v) && v is .Array(list) { .Some(list.len()) } else { .None }
+    }
+    fn resolve_var_elem(root: str, props: [str], elem_idx: u64, elem_props: [str]) -> Option<Value> {
+        let .Some(at) = path_address(vars, root, props) else { return .None }
+        at.push(elem_idx)
+        vars_value(vars, at, elem_props, mark_copies)
+    }
+    fn locate(root: str, props: [str]) -> Option<Vec<u64>> { path_address(vars, root, props) }
+    fn locate_key(at: [u64], key: str) -> Option<u64> {
+        if value_child(vars, at, 0) is .Some(v) { key_position(v, key) } else { .None }
+    }
+    fn kind_at(at: [u64]) -> HostKind {
+        let .Some(v) = value_child(vars, at, 0) else { return .Other }
+        match v {
+            .Array(list) => .List(list.len())
+            .Object(entries) => .Object(entries.len())
+            _ => .Other
         }
-        .Unknown
+    }
+    fn value_at(at: [u64], props: [str]) -> HostLookup { value_at_props(vars, at, props, mark_copies) }
+}
+
+priv fn vars_value(vars: Value, at: [u64], props: [str], mark_copies: bool) -> Option<Value> {
+    match value_at_props(vars, at, props, mark_copies) {
+        .Found(v, n) => {
+            let mp: Option<str> = .None
+            .Some(walk_static_props(v, props, n, false, false, mut mp))
+        }
+        .Missing(_) => .None
+    }
+}
+
+priv fn path_address(vars: Value, root: str, props: [str]) -> Option<Vec<u64>> {
+    let .Some(first) = key_position(vars, root) else { return .None }
+    let at: Vec<u64> = [first]
+    for p in props {
+        let .Some(v) = value_child(vars, at, 0) else { return .None }
+        let .Some(i) = key_position(v, p) else { return .None }
+        at.push(i)
+    }
+    .Some(move at)
+}
+
+priv fn value_at_props(vars: Value, at: [u64], props: [str], mark_copies: bool) -> HostLookup {
+    let .Some(v) = value_child(vars, at, 0) else { return .Found(.Nil, props.len()) }
+    if v is .Object(_) && props.len() > 0 && key_position(v, props[0]) is .None && props[0] != "size" && props[0] != "first" && props[0] != "empty" {
+        return .Missing(0)
+    }
+    if props.len() > 0 && key_position(v, props[0]) is .Some(i) {
+        let child = at.to_vec()
+        child.push(i)
+        return match value_at_props(vars, child, props[1..props.len()], mark_copies) {
+            .Found(found, n) => .Found(found, n + 1)
+            .Missing(n) => .Missing(n + 1)
+        }
+    }
+    if mark_copies && props.is_empty() && (v is .Array(_) | .Object(_)) {
+        return .Found(.Str("<copy>"), 0)
+    }
+    .Found(v.to_owned(), 0)
+}
+
+priv fn value_child(v: Value, at: [u64], idx: u64) -> Option<view Value> from { v } {
+    if idx >= at.len() {
+        return .Some(v)
+    }
+    match v {
+        .Array(list) => if at[idx] < list.len() { value_child(list[at[idx]], at, idx + 1) } else { .None }
+        .Object(entries) => if at[idx] < entries.len() { value_child(entries[at[idx]].value, at, idx + 1) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn key_position(v: Value, key: str) -> Option<u64> {
+    match v {
+        .Array(list) => if list.is_empty() { .None } else if key == "first" { .Some(0) } else if key == "last" { .Some(list.len() - 1) } else { .None }
+        .Object(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].key == key {
+                    return .Some(i)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn host_type(name: str, tags: [str], text: str) -> Value {
+    let list: Vec<Value> = []
+    for t in tags {
+        list.push(.Str(t.clone()))
+    }
+    Value.object([
+        Entry { key: "name", value: .Str(name.clone()) },
+        Entry { key: "tags", value: .Array(move list) },
+        Entry { key: "docs", value: Value.object([Entry { key: "text", value: .Str(text.clone()) }]) },
+    ])
+}
+
+/// `pkgs.core.types` is a list with the objects A, B, and C.
+priv fn host_vars() -> Value {
+    Value.object([
+        Entry { key: "pkgs", value: Value.object([
+            Entry { key: "core", value: Value.object([
+                Entry { key: "name", value: .Str("Core") },
+                Entry { key: "types", value: .Array([host_type("A", ["x", "y"], "one"), host_type("B", [], "two"), host_type("C", ["z"], "three")]) },
+            ]) },
+            Entry { key: "none", value: Value.object([]) },
+        ]) },
+        Entry { key: "key", value: .Str("core") },
+        Entry { key: "words", value: .Array([.Str("p"), .Nil, .Str("r")]) },
+        Entry { key: "auto", value: .Array([.Str("1"), .Str("2")]) },
+    ])
+}
+
+priv fn host_options() -> TemplateOptions fails { Error } {
+    let o = TemplateOptions.default()
+    o.parser_options = ParserOptions.default().with_identifier_tag("greet").with_identifier_block("with_var").with_arguments_block("card")
+    o.preparse_partial("one.liquid", "<{{ item.name }}{{ item.docs.text }}{{ one.name }}>")?
+    o.preparse_partial("all.liquid", "{{ all }},")?
+    o.preparse_partial("row.liquid", "({{ forloop.index }}{{ item.name }}{{ item[0] }}{{ tag }})")?
+    o.preparse_partial("auto.liquid", "[{{ auto }}]")?
+    move o
+}
+
+priv fn render_on_host(src: str, vars: Value, mark_copies: bool, o: TemplateOptions) -> str fails { Error } {
+    let ctx = TemplateContext.new()
+    provide { DefaultHost } {
+        provide { AddressResolver(vars, mark_copies), SampleTagsBase("test") } {
+            render_with_host(parse_with(src, o.parser_options)?, o, mut ctx)?
+        }
+    }
+}
+
+test "fluid: a host value gives the same output as a copy in the context data" {
+    let vars = host_vars()
+    let o = host_options()?
+    let setup = "{% assign pkg = pkgs[key] %}{% assign types = pkg.types %}{% assign t = types[1] %}"
+    let cases: Vec<str> = [
+        "{{ pkg.name }}{{ t.name }}{{ t.docs.text }}{{ t.tags.size }}{{ types.first.name }}{{ types.last.docs.text }}{{ pkg.size }}{{ types.empty }}{{ pkgs.none.empty }}",
+        "{{ pkg.types[-1].name }}{{ pkg['name'] }}{{ types['last'].name }}{{ types['size'] }}{{ pkg.first[0] }}{{ t.name.size }}",
+        "[{{ pkg.gone }}{{ pkg.gone.more }}{{ pkg['gone'] }}{{ types[9].name }}{{ types.gone }}{{ types['gone'] }}{{ t.name.gone }}{{ words[1] }}]",
+        "{% assign a = pkg %}{% assign a = 'text' %}{{ a }}{% assign a = words %}{{ a[0] }}{% capture a %}cap{% endcapture %}{{ a }}{% assign a = t %}{{ a.name }}",
+        // The object hides the earlier list
+        "{% assign a = 'x,y' | split: ',' %}{% assign a = pkg %}{% for x in a %}{{ x[0] }};{% endfor %}{{ a.name }}",
+        // The assignments do not change the list of the active loop
+        "{% assign n = 1 %}{% assign a = 'x,y,z' | split: ',' %}{% for v in a %}{{ v }}{% assign n = words %}{% assign a = types %}{% endfor %}{{ n[0] }}{{ a[0].name }}",
+        "{% for t in types %}{{ t.name }}{% assign types = words %}{% endfor %}{{ types[0] }}{{ t.name }}",
+        "{% for t in types limit: 2 %}{{ forloop.index }}{{ t.name }}{% endfor %}{% for t in types offset: continue %}{{ t.name }}{{ forloop.length }}{% endfor %}",
+        "{% for t in pkg.types reversed offset: 1 %}{{ t.name }}{% for g in t.tags %}{{ g }}{{ forloop.parentloop.index }}{% endfor %}{% endfor %}",
+        "{% for t in types %}{% if t.name == 'B' %}{% continue %}{% endif %}{{ t.name }}{% if t.tags contains 'z' %}{% break %}{% endif %}{% endfor %}",
+        "{% for g in types[1].tags %}x{% else %}none{% endfor %}{% for w in words %}{{ w | default: '-' }}{% endfor %}{% for g in pkgs[key].types[0].tags %}{{ g }}{% endfor %}",
+        "{% for t in types %}{% assign keep = t %}{% endfor %}{{ keep.name }}{{ keep.tags | join: ',' }}",
+        "{{ types | map: 'name' | join: ',' }}{{ types | size }}{{ types | last | json }}{{ t.name | downcase }}{{ t.gone | default: 'd' }}{{ words | json }}{{ pkg }}",
+        "{% if pkg and types %}1{% endif %}{% unless pkgs.none %}2{% else %}3{% endunless %}{% if t.gone or words %}4{% endif %}{% if t.gone %}5{% elsif t.tags %}6{% endif %}{% if words[1] %}7{% endif %}{% if types == empty %}8{% endif %}",
+        "{% include 'one', item: t %}{% include 'one' with t %}{% include 'one' for types %}{% include 'auto' %}{% include 'all' for words %}{% include 'all' with t %}{{ item.name }}",
+        "{% render 'one', item: t %}{% render 'one' with t as item %}{% render 'row' for types as item %}{% render 'row' for types as item, tag: t.name %}{% render 'row' for pkg as item %}{% render 'row' for words as tag %}",
+        "{% greet t %}{% for t in types %}{% greet t %}{{ t.name }}{% endfor %}{% with_var types %}{{ types }}{% endwith_var %}{{ types[0].name }}{% greet gone %}",
+        "{% tablerow t in types cols: 2 %}{{ t.name }}{% endtablerow %}{% case t.name %}{% when 'B' %}b{% endcase %}",
+        "{% for t in pkgs.core.types %}{% assign keep = t %}{{ keep.name }}{% for g in t.tags %}{{ g }}{% endfor %}{% include 'one', item: t %}{% render 'one' with t as item %}{{ t.tags | size }}{% if t %}y{% endif %}{% endfor %}{{ keep.name }}",
+        "{{ ['pkgs'][key].name }}{% assign a = ['pkgs']['core'] %}{{ a.name }}{{ ['types'][0].name }}{{ [key] }}",
+        "{{ types | size }}{{ types | size | plus: 1 }}{{ types | first }}{{ types | last | size }}{{ pkg | size }}{{ pkg | first }}{{ pkg | last }}{{ key | size }}{{ key | first }}{{ t.tags | first }}{{ t.tags | size }}{{ t.name | size }}{{ t.gone | size }}",
+        // The assigned variable `forloop` is visible only to some filters in a loop
+        "{% assign forloop = pkg %}{{ forloop.name }}{% for w in words %}[{{ forloop.name }}{{ forloop.name | upcase }}{{ forloop | size }}{{ forloop | first }}]{% endfor %}{% for forloop in types %}{{ forloop.name }}{{ forloop.name | upcase }}{% endfor %}",
+    ]
+    for c in cases {
+        let src = "$setup$c"
+        let data = TemplateContext.from_object(vars.clone())
+        let want = provide { DefaultHost } {
+            provide { SampleTagsBase("test") } {
+                render_with_host(parse_with(src, o.parser_options)?, o, mut data)?
+            }
+        }
+        assert render_on_host(src, vars, false, o)? == want
+    }
+}
+
+test "fluid: assign, for, if, include, and render do not copy a list or an object of the host" {
+    let vars = host_vars()
+    let o = host_options()?
+    let src = "{% assign pkg = pkgs[key] %}{% for t in pkg.types %}{% assign d = t.docs %}{{ t.name }}{{ d.text }}{% endfor %}{% if pkg.types and pkgs %}y{% endif %}{% include 'one', item: pkg.types[0] %}{% include 'one' for pkg.types %}{% render 'one', item: pkg.types[1] %}{% render 'row' for pkg.types as item %}"
+    assert render_on_host(src, vars, true, o)? == "AoneBtwoCthreey<Aone><A><B><C><Btwo>(1A)(2B)(3C)"
+    assert render_on_host("{% assign pkg = pkgs[key] %}{{ pkg.types }}", vars, true, o)? == "<copy>"
+    // The item of a loop
+    let items = "{% for t in pkgs.core.types %}{% assign q = t %}{{ q.name }}{% for g in t.tags %}{{ g }}{% endfor %}{% if t %}{% render 'one', item: t %}{% endif %}{{ t.tags | size }}{{ t | size }}{% endfor %}"
+    assert render_on_host(items, vars, true, o)? == "Axy<Aone>23B<Btwo>03Cz<Cthree>13"
+    let filters = "{% assign types = pkgs.core.types %}{{ types | size }}{{ types | size | plus: 1 }}{{ pkgs[key] | size }}{% assign t = types | last %}{{ t }}{{ types[0].tags | first }}"
+    assert render_on_host(filters, vars, true, o)? == "342<copy>x"
+    // Other filters use a copy of the list
+    for filter in ["sort: 'name'", "reverse", "uniq"] {
+        assert render_on_host("{% assign types = pkgs.core.types %}{{ types | $filter }}", vars, true, o)? == "<copy>"
+    }
+}
+
+test "fluid: a custom filter has priority over `size`, `first`, and `last` of a host list" {
+    let vars = host_vars()
+    for name in ["size", "first", "last"] {
+        let ctx = TemplateContext.new()
+        ctx.add_filter(name, custom_shout_filter)
+        provide { DefaultHost } {
+            provide { AddressResolver(vars, false) } {
+                let src = "{% assign list = words %}{{ list | $name }}{{ words | $name }}{% assign n = list | $name %}{{ n }}"
+                assert render_with_host(parse(src)?, TemplateOptions.default(), mut ctx)? == "PR!PR!PR!"
+            }
+        }
+    }
+}
+
+test "fluid: a custom block in a loop can assign the variable of the list" {
+    let o = host_options()?
+    let card = "<div class=\"card\" data-title=\"\"></div>"
+    for list in ["pkgs.core.types | map: 'name'", "pkgs.core.types", "pkgs[key].types"] {
+        let src = "{% assign own = $list %}{% for t in own %}{{ t.name | default: t }}{% card %}{% assign own = forloop.index %}{% endcard %}{{ own }};{% endfor %}"
+        assert render_on_host(src, host_vars(), false, o)? == "A${card}1;B${card}2;C${card}3;"
+    }
+}
+
+test "fluid: a missing property of a host value is an undefined variable" {
+    let vars = host_vars()
+    let strict = host_options()?
+    strict.strict_variables = true
+    for (src, name) in [
+        ("{% assign pkg = pkgs[key] %}{{ pkg.gone }}", "gone"),
+        ("{% assign pkg = pkgs[key] %}{{ pkg['gone'] }}", "gone"),
+        ("{{ pkgs[key].gone }}", "gone"),
+        ("{% assign pkg = pkgs.core.gone %}", "pkgs"),
+    ] {
+        let r = try { render_on_host(src, vars, false, strict)? }
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert e.format() == "Undefined variable '$name'"
+        }
+    }
+    let ctx = TemplateContext.new()
+    provide { DefaultHost } {
+        provide { AddressResolver(vars, false), TestHooks } {
+            assert render_with_host(parse("{% assign p = pkgs[key] %}{{ p.gone }}")?, TemplateOptions.default(), mut ctx)? == "[gone not found]"
+        }
+    }
+}
+
+test "fluid: on_assign runs for a string of the host and not for a list of the host" {
+    let vars = host_vars()
+    let ctx = TemplateContext.new()
+    provide { DefaultHost } {
+        provide { AddressResolver(vars, false), TestHooks } {
+            assert render_with_host(parse("{% assign hooked = key %}{{ hooked }}{% assign hooked = words %}{{ hooked }}")?, TemplateOptions.default(), mut ctx)? == "hooked:corepr"
+        }
     }
 }
 
@@ -946,70 +1209,47 @@ test "fluid: a dynamic index uses Resolver without a read of the full variable" 
         Value.object([Entry { key: "title", value: .Str("A") }]),
         Value.object([Entry { key: "title", value: .Str("B") }]),
     ]
-    let src = "{% assign i = 1 %}{% assign k = 'title' %}{% assign gone = 'gone' %}{{ collections.all[0].title }}{{ collections.all[i][k] }}{{ collections.all[-1].title }}[{{ collections.all[7].title }}]{{ first_item[k] }}[{{ first_item[gone].x }}]"
+    let src = "{% assign i = 1 %}{% assign k = 'title' %}{{ collections.all[0].title }}{{ collections.all[i][k] }}{{ collections.all[-1].title }}[{{ collections.all[7].title }}]"
     let lctx = TemplateContext.new()
     let out = provide { DefaultHost } {
         provide { BorrowListResolver(items) } {
             render_with_host(parse(src)?, TemplateOptions.default(), mut lctx)?
         }
     }
-    assert out == "ABB[]A[]"
+    assert out == "ABB[]"
 
-    let strict = TemplateOptions.default()
-    strict.strict_variables = true
-    let lctx2 = TemplateContext.new()
-    let r = try {
-        provide { DefaultHost } {
-            provide { BorrowListResolver(items) } {
-                render_with_host(parse("{% assign gone = 'gone' %}{{ first_item[gone] }}")?, strict, mut lctx2)?
-            }
-        }
-    }
-    assert r is .Err(_)
-    if r is .Err(e) {
-        assert e.format().contains("Undefined variable 'gone'")
-    }
+    let src2 = "{% assign gone = 'gone' %}{{ pkgs[key].name }}{{ pkgs[key].types[1].name }}{{ pkgs[key]['types'][-1].docs.text }}[{{ pkgs[gone].x }}{{ pkgs[key].types[7].name }}]"
+    assert render_on_host(src2, host_vars(), true, host_options()?)? == "CoreBthree[]"
 }
 
 test "fluid: each index is evaluated one time" {
-    let items: Vec<Value> = [Value.object([Entry { key: "title", value: .Str("title") }])]
+    let vars = Value.object([Entry { key: "host", value: Value.object([Entry { key: "title", value: .Str("title") }]) }])
     // Each `downcase` is one step
     let o = TemplateOptions.default().with_max_steps(30)
     o.parser_options.allow_parentheses = true
-    for (root, want) in [("first_item", "title"), ("undefined", ""), ("local", "")] {
+    for (root, want) in [("host", "title"), ("undefined", ""), ("local", "")] {
         let path = "'title'"
         for _ in 0..20 {
             path = "$root[($path | downcase)]"
         }
-        let tmpl = parse_with("{% assign local = 'x' %}{{ $path }}", o.parser_options)?
-        let ctx = TemplateContext.new()
-        let out = provide { DefaultHost } {
-            provide { BorrowListResolver(items) } {
-                render_with_host(tmpl, o, mut ctx)?
-            }
+        for src in ["{{ $path }}", "{% assign v = $path %}{{ v }}", "{% for v in $path %}{{ v }}{% endfor %}", "{% if $path %}title{% endif %}"] {
+            assert render_on_host("{% assign local = 'x' %}$src", vars, false, o)? == want
         }
-        assert out == want
     }
 }
 
 test "fluid: an undefined variable is reported before an error in a later index" {
-    let items: Vec<Value> = [Value.object([Entry { key: "title", value: .Str("A") }])]
+    let vars = Value.object([Entry { key: "host", value: Value.object([Entry { key: "title", value: .Str("A") }]) }])
     let o = TemplateOptions.default()
     o.parser_options.allow_parentheses = true
     for (strict, want) in [(true, "Undefined variable 'gone'"), (false, "divided by 0")] {
         o.strict_variables = strict
-        let tmpl = parse_with("{{ first_item.gone[(1 | divided_by: 0)] }}", o.parser_options)?
-        let ctx = TemplateContext.new()
-        let r = try {
-            provide { DefaultHost } {
-                provide { BorrowListResolver(items) } {
-                    render_with_host(tmpl, o, mut ctx)?
-                }
+        for src in ["{{ host.gone[(1 | divided_by: 0)] }}", "{% assign v = host.gone[(1 | divided_by: 0)] %}"] {
+            let r = try { render_on_host(src, vars, false, o)? }
+            assert r is .Err(_)
+            if r is .Err(e) {
+                assert e.format().contains(want)
             }
-        }
-        assert r is .Err(_)
-        if r is .Err(e) {
-            assert e.format().contains(want)
         }
     }
 }

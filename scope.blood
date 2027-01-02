@@ -236,8 +236,13 @@ pub fn ScopeSet.merge_over_move(mut sc: ScopeSet, move other: ScopeSet) {
     }
 }
 
+/// First folder in the chain from `dir` up to `/`. The text is empty if no folder has values.
+priv fn folder_chain_start(folders: Vec<FolderScope>, dir: str) -> str {
+    if folders.is_empty() { "" } else { vpath_dir(dir) }
+}
+
 priv fn find_folder_val(folders: Vec<FolderScope>, dir: str, key: str) -> Option<Node> {
-    let cur = vpath_dir(dir)
+    let cur = folder_chain_start(folders, dir)
     while !cur.is_empty() {
         for f in folders {
             if f.directory == cur {
@@ -421,59 +426,35 @@ priv fn walk_node_list_elem_props(
     }
 }
 
+/// Position of `key` in `entries`, the object at `path` in the scope. A large object has an O(1) hash index.
+priv fn SiteScope.key_position(s: SiteScope, path: str, entries: [NodeEntry], key: str) -> Option<u64> {
+    if s.obj_index_paths.get_view(path) is .Some(iidx) {
+        return s.obj_indices[iidx].lookup(key)
+    }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Walk a read-borrowed `SiteScope` using its O(1) hash indices when available for large maps (>= 24 keys).
 priv fn walk_site_scope_props(s: SiteScope, root: str, props: [str]) -> Option<Node> {
     let .Obj(top) = s.values else { return .None }
-    let root_idx: Option<u64> = if s.obj_index_paths.get_view("") is .Some(iidx) {
-        s.obj_indices[iidx].lookup(root)
-    } else {
-        let found: Option<u64> = .None
-        for i in 0..top.len() {
-            if top[i].key == root {
-                found = .Some(i)
-                break
-            }
-        }
-        found
-    }
-    let .Some(ri) = root_idx else { return .None }
+    let .Some(ri) = s.key_position("", top, root) else { return .None }
     if props.is_empty() {
         return .Some(top[ri].value.clone())
     }
     if top[ri].value is .Obj(lvl1) {
         let p0 = props[0]
-        let idx1: Option<u64> = if s.obj_index_paths.get_view(root) is .Some(iidx) {
-            s.obj_indices[iidx].lookup(p0)
-        } else {
-            let found: Option<u64> = .None
-            for i in 0..lvl1.len() {
-                if lvl1[i].key == p0 {
-                    found = .Some(i)
-                    break
-                }
-            }
-            found
-        }
-        if idx1 is .Some(i1) {
+        if s.key_position(root, lvl1, p0) is .Some(i1) {
             if props.len() == 1u64 {
                 return .Some(lvl1[i1].value.clone())
             }
             if lvl1[i1].value is .Obj(lvl2) {
                 let p1 = props[1]
-                let path2 = "$root\x00$p0"
-                let idx2: Option<u64> = if s.obj_index_paths.get_view(path2) is .Some(iidx) {
-                    s.obj_indices[iidx].lookup(p1)
-                } else {
-                    let found: Option<u64> = .None
-                    for i in 0..lvl2.len() {
-                        if lvl2[i].key == p1 {
-                            found = .Some(i)
-                            break
-                        }
-                    }
-                    found
-                }
-                if idx2 is .Some(i2) {
+                if s.key_position("$root\x00$p0", lvl2, p1) is .Some(i2) {
                     return walk_node_props(lvl2[i2].value, props, 2u64)
                 }
                 if p1 == "size" && props.len() == 2u64 {
@@ -500,7 +481,7 @@ pub fn ScopeSet.resolve_bool(sc: ScopeSet, meta: Metadata, key: str) -> Option<b
             }
         }
     }
-    let cur = vpath_dir(meta.directory)
+    let cur = folder_chain_start(sc.folders, meta.directory)
     while !cur.is_empty() {
         for f in sc.folders {
             if f.directory == cur {
@@ -550,7 +531,7 @@ pub fn ScopeSet.has_non_null(sc: ScopeSet, meta: Metadata, key: str) -> bool {
             }
         }
     }
-    let cur = vpath_dir(meta.directory)
+    let cur = folder_chain_start(sc.folders, meta.directory)
     while !cur.is_empty() {
         for f in sc.folders {
             if f.directory == cur {
@@ -602,7 +583,7 @@ pub fn ScopeSet.resolve_props_borrowed(sc: ScopeSet, meta: Metadata, root: str, 
         }
     }
     // 2. Folder chain
-    let cur = vpath_dir(meta.directory)
+    let cur = folder_chain_start(sc.folders, meta.directory)
     while !cur.is_empty() {
         for f in sc.folders {
             if f.directory == cur {
@@ -681,78 +662,181 @@ pub fn Node.obj_get_borrowed(n: Node, key: str) -> Option<view Node> {
     }
 }
 
-/// Borrow the value that `resolve(meta, key, fallback)` returns a copy of.
-/// `.None` means that the key does not exist, or that `resolve` merges it with `settings`.
-pub fn ScopeSet.resolve_borrowed(sc: ScopeSet, meta: Metadata, key: str, fallback: Option<Node>) -> Option<view Node> {
-    if meta.own.obj_get_borrowed(key) is .Some(v) {
-        return .Some(v)
-    }
-    if sc.settings is .Some(sn) && sn.obj_has(key) {
-        return .None
-    }
-    let cur = vpath_dir(meta.directory)
-    while !cur.is_empty() {
-        for i in 0..sc.folders.len() {
-            if sc.folders[i].directory == cur {
-                if sc.folders[i].values.obj_get_borrowed(key) is .Some(v) {
-                    return .Some(v)
-                }
-            }
-        }
-        cur = vpath_parent(cur)
-    }
-    for i in 0..sc.site.len() {
-        if sc.site[i].values.obj_get_borrowed(key) is .Some(v) {
-            return .Some(v)
-        }
-    }
-    if opt_obj_get_borrowed(fallback, key) is .Some(v) {
-        return .Some(v)
-    }
-    opt_obj_get_borrowed(sc.default_scope, key)
-}
+/// The first number of an address is the type of scope, the second is the position of the scope, and the third is the
+/// position of the variable in the scope. Each next number is the position of a child.
+priv const AT_OWN: u64 = 0
+priv const AT_FOLDER: u64 = 1
+priv const AT_SITE: u64 = 2
+priv const AT_FALLBACK: u64 = 3
+priv const AT_DEFAULT: u64 = 4
 
-priv fn opt_obj_get_borrowed(scope: Option<Node>, key: str) -> Option<view Node> {
-    if scope is .Some(.Obj(entries)) {
+priv fn Node.obj_position(n: Node, key: str) -> Option<u64> {
+    if n is .Obj(entries) {
         for i in 0..entries.len() {
             if entries[i].key == key {
-                return .Some(entries[i].value)
+                return .Some(i)
             }
         }
     }
     .None
 }
 
-/// Walk `keys` from a borrowed `Node` and copy only the value at the end.
-/// The result is the same as when Liquid reads the keys one by one from a copy.
-pub fn lookup_node_keys(node: Node, keys: [str], idx: u64) -> liquid.KeyLookup {
-    if idx >= keys.len() {
-        return .Found(node_to_liquid_borrowed(node))
+/// Position of the property `key` in an object, or of the `first` or `last` item in a list.
+pub fn Node.child_position(n: Node, key: str) -> Option<u64> {
+    match n {
+        .List(items) => {
+            match key {
+                "first" if !items.is_empty() => .Some(0)
+                "last" if !items.is_empty() => .Some(items.len() - 1)
+                _ => .None
+            }
+        }
+        _ => n.obj_position(key)
     }
-    let key = keys[idx]
-    let is_last = idx + 1 == keys.len()
+}
+
+/// Add the position of each key in `props[idx..]` to `at`, the address of `node`.
+priv fn walk_address(node: Node, props: [str], idx: u64, move at: Vec<u64>) -> Option<Vec<u64>> {
+    if idx >= props.len() {
+        return .Some(move at)
+    }
+    let .Some(pos) = node.child_position(props[idx]) else { return .None }
+    at.push(pos)
+    match node {
+        .Obj(entries) => walk_address(entries[pos].value, props, idx + 1, move at)
+        .List(items) => walk_address(items[pos], props, idx + 1, move at)
+        _ => .None
+    }
+}
+
+/// Address of the value that `props` lead to from entry `e` of the scope `values`.
+priv fn scope_address(kind: u64, scope: u64, values: Node, e: u64, props: [str]) -> Option<Vec<u64>> {
+    let .Obj(entries) = values else { return .None }
+    walk_address(entries[e].value, props, 0, [kind, scope, e])
+}
+
+/// Same as `scope_address` for a site scope. Like `walk_site_scope_props`, this function uses the hash indices.
+priv fn site_address(scope: u64, s: SiteScope, e: u64, root: str, props: [str]) -> Option<Vec<u64>> {
+    let .Obj(top) = s.values else { return .None }
+    let at: Vec<u64> = [AT_SITE, scope, e]
+    if props.is_empty() {
+        return .Some(move at)
+    }
+    let .Obj(lvl1) = top[e].value else { return walk_address(top[e].value, props, 0, move at) }
+    let .Some(i1) = s.key_position(root, lvl1, props[0]) else { return .None }
+    at.push(i1)
+    if props.len() == 1u64 {
+        return .Some(move at)
+    }
+    let .Obj(lvl2) = lvl1[i1].value else { return walk_address(lvl1[i1].value, props, 1, move at) }
+    let .Some(i2) = s.key_position("$root\x00${props[0]}", lvl2, props[1]) else { return .None }
+    at.push(i2)
+    walk_address(lvl2[i2].value, props, 2, move at)
+}
+
+/// Address of the value that `props` lead to from the variable `key`.
+/// `.None` means that the value does not exist, or that `resolve` merges the variable with `settings`.
+pub fn ScopeSet.locate(sc: ScopeSet, meta: Metadata, key: str, props: [str], fallback: Option<Node>) -> Option<Vec<u64>> {
+    if meta.own.obj_position(key) is .Some(e) {
+        return scope_address(AT_OWN, 0, meta.own, e, props)
+    }
+    if sc.settings is .Some(sn) && sn.obj_has(key) {
+        return .None
+    }
+    let cur = folder_chain_start(sc.folders, meta.directory)
+    while !cur.is_empty() {
+        for i in 0..sc.folders.len() {
+            if sc.folders[i].directory == cur {
+                if sc.folders[i].values.obj_position(key) is .Some(e) {
+                    return scope_address(AT_FOLDER, i, sc.folders[i].values, e, props)
+                }
+            }
+        }
+        cur = vpath_parent(cur)
+    }
+    for i in 0..sc.site.len() {
+        if sc.site[i].values is .Obj(top) && sc.site[i].key_position("", top, key) is .Some(e) {
+            return site_address(i, sc.site[i], e, key, props)
+        }
+    }
+    if fallback is .Some(fb) && fb.obj_position(key) is .Some(e) {
+        return scope_address(AT_FALLBACK, 0, fb, e, props)
+    }
+    if sc.default_scope is .Some(def) && def.obj_position(key) is .Some(e) {
+        return scope_address(AT_DEFAULT, 0, def, e, props)
+    }
+    .None
+}
+
+/// Borrow the value at an address from `locate`.
+pub fn ScopeSet.node_at(sc: ScopeSet, meta: Metadata, fallback: Option<Node>, at: [u64]) -> Option<view Node> from { sc, meta, fallback } {
+    match at[0] {
+        AT_OWN => child_at(meta.own, at, 2)
+        AT_FOLDER => child_at(sc.folders[at[1]].values, at, 2)
+        AT_SITE => child_at(sc.site[at[1]].values, at, 2)
+        AT_FALLBACK => opt_child_at(fallback, at)
+        _ => opt_child_at(sc.default_scope, at)
+    }
+}
+
+priv fn opt_child_at(scope: Option<Node>, at: [u64]) -> Option<view Node> from { scope } {
+    if scope is .Some(.Obj(entries)) && at[2] < entries.len() {
+        return child_at(entries[at[2]].value, at, 3)
+    }
+    .None
+}
+
+priv fn child_at(node: Node, at: [u64], idx: u64) -> Option<view Node> from { node } {
+    if idx >= at.len() {
+        return .Some(node)
+    }
+    let pos = at[idx]
+    match node {
+        .Obj(entries) => if pos < entries.len() { child_at(entries[pos].value, at, idx + 1) } else { .None }
+        .List(items) => if pos < items.len() { child_at(items[pos], at, idx + 1) } else { .None }
+        _ => .None
+    }
+}
+
+/// Borrow the value that `resolve(meta, key, fallback)` returns a copy of.
+/// `.None` means that the key does not exist, or that `resolve` merges it with `settings`.
+pub fn ScopeSet.resolve_borrowed(sc: ScopeSet, meta: Metadata, key: str, fallback: Option<Node>) -> Option<view Node> from { sc, meta, fallback } {
+    let .Some(at) = sc.locate(meta, key, [], fallback) else { return .None }
+    sc.node_at(meta, fallback, at)
+}
+
+/// Walk `props` from a borrowed `Node` and copy only the value at the end.
+/// The result is the same as when Liquid reads `props` from a copy of the `Node`.
+pub fn lookup_node_props(node: Node, props: [str], idx: u64) -> liquid.HostLookup {
+    if idx >= props.len() {
+        return .Found(node_to_liquid_borrowed(node), idx)
+    }
+    let prop = props[idx]
+    let is_last = idx + 1 == props.len()
     match node {
         .Obj(entries) => {
             for e in entries {
-                if e.key == key {
-                    return lookup_node_keys(e.value, keys, idx + 1)
+                if e.key == prop {
+                    return lookup_node_props(e.value, props, idx + 1)
                 }
             }
-            match key {
-                "size" => if is_last { .Found(.Int(entries.len().to_i64())) } else { .Unknown }
-                "first" | "empty" => .Unknown
+            match prop {
+                "size" if is_last => .Found(.Int(entries.len().to_i64()), idx + 1)
+                "empty" if is_last => .Found(.Bool(entries.is_empty()), idx + 1)
+                "first" if !entries.is_empty() => .Found(.Array([.Str(entries[0].key.clone()), node_to_liquid_borrowed(entries[0].value)]), idx + 1)
                 _ => .Missing(idx)
             }
         }
         .List(items) => {
-            match key {
-                "size" => if is_last { .Found(.Int(items.len().to_i64())) } else { .Unknown }
-                "first" => if items.is_empty() { .Unknown } else { lookup_node_keys(items[0], keys, idx + 1) }
-                "last" => if items.is_empty() { .Unknown } else { lookup_node_keys(items[items.len() - 1], keys, idx + 1) }
-                _ => .Unknown
+            match prop {
+                "size" if is_last => .Found(.Int(items.len().to_i64()), idx + 1)
+                "empty" if is_last => .Found(.Bool(items.is_empty()), idx + 1)
+                "first" if !items.is_empty() => lookup_node_props(items[0], props, idx + 1)
+                "last" if !items.is_empty() => lookup_node_props(items[items.len() - 1], props, idx + 1)
+                _ => .Found(.Nil, props.len())
             }
         }
-        _ => .Unknown
+        _ => .Found(node_to_liquid_borrowed(node), idx)
     }
 }
 
@@ -771,7 +855,7 @@ pub fn ScopeSet.resolve_list_len_borrowed(
             }
         }
     }
-    let cur = vpath_dir(meta.directory)
+    let cur = folder_chain_start(sc.folders, meta.directory)
     while !cur.is_empty() {
         for f in sc.folders {
             if f.directory == cur {
@@ -850,7 +934,7 @@ pub fn ScopeSet.resolve_list_elem_props_borrowed(
             }
         }
     }
-    let cur = vpath_dir(meta.directory)
+    let cur = folder_chain_start(sc.folders, meta.directory)
     while !cur.is_empty() {
         for f in sc.folders {
             if f.directory == cur {
