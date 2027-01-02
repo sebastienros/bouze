@@ -45,7 +45,7 @@ If `git` is unavailable or the source directory is not inside a Git repository, 
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `ignore-authors` | string or list of strings | `["*[bot]"]` | Case-insensitive wildcard patterns matched against author names and email addresses to omit from `page.authors`. Pass `[]` to keep all authors. |
+| `ignore-authors` | string or list of strings | `["*[bot]"]` | Names or email addresses to leave out of `page.authors`, in uppercase or lowercase. `*` matches any text. All other characters, such as `[` and `?`, match only themselves. `[]` keeps all authors. |
 | `date` | `created` or `updated` | none | Copies `page.created` or `page.updated` into `page.date` (affecting default collection sort order when front matter has no `date`). |
 
 ## Continuous integration

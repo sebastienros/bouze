@@ -274,17 +274,31 @@ priv fn load_git_repo_info(
 
 priv fn is_author_ignored(name: str, email: str, patterns: Vec<str>) -> bool {
     for pat in patterns {
-        if simple_wildcard_match(pat, name) || simple_wildcard_match(pat, email) {
+        if wildcard_match(pat, name) || wildcard_match(pat, email) {
             return true
         }
     }
     false
 }
 
-priv fn simple_wildcard_match(pat: str, text: str) -> bool {
-    let p = to_ascii_lower(pat)
-    let t = to_ascii_lower(text)
-    glob_match_str(p, t)
+/// Compare `text` with `pattern` without regard to case. In the pattern, `*` matches any text, and all other characters match only themselves.
+priv fn wildcard_match(pattern: str, text: str) -> bool {
+    let parts = std.text.lower(pattern).split("*")
+    let rest = std.text.lower(text)
+    let last = parts.len() - 1
+    if last == 0 {
+        return rest == parts[0]
+    }
+    if !rest.starts_with(parts[0]) {
+        return false
+    }
+    let at = parts[0].len()
+    for i in 1..last {
+        let found: Option<u64> = try { rest.find_from(parts[i], at)? }
+        let .Some(start) = found else { return false }
+        at = start + parts[i].len()
+    }
+    at + parts[last].len() <= rest.len() && rest.ends_with(parts[last])
 }
 
 /// Pure-Blood SHA-256 returning lowercase 64-char hex (used for `git` `with.email-hash: true`).
@@ -367,4 +381,66 @@ pub fn sha256_hex(data: [u8]) -> str {
         }
     }
     out.to_str() ?? ""
+}
+
+test "only * is special in the patterns of ignore-authors" {
+    for (pattern, text, matches) in [
+        ("*[bot]", "renovate[bot]", true),
+        ("*[bot]", "Robert", false),
+        ("*[bot]", "Bob", false),
+        ("*[bot]", "Marco", false),
+        ("*[bot]", "lisa@example.to", false),
+        ("*@example.com", "ada@example.com", true),
+        ("*@example.com", "ada@example.com.au", false),
+        ("ada", "Ada", true),
+        ("ada", "Ada Lovelace", false),
+        ("ada*", "Ada Lovelace", true),
+        ("a?a", "Ada", false),
+        ("*a*a*", "Ada", true),
+        ("a*a", "a", false),
+        ("a**", "Ada", true),
+        ("**a", "a", true),
+        ("ci/*", "CI/build/main", true),
+        ("élodie *", "ÉLODIE Weiß", true),
+        ("*", "", true),
+        ("", "", true),
+        ("", "Ada", false),
+    ] {
+        assert "$pattern $text ${wildcard_match(pattern, text)}" == "$pattern $text $matches"
+    }
+}
+
+test "page.authors has all authors, without the bots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-git-authors")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        let _ = run_git_cmd(root, ["init", "-q"])
+        for (name, email) in [
+            ("Ada", "ada@example.com"),
+            ("Grace", "grace@example.com"),
+            ("Robert", "robert@example.com"),
+            ("Bob", "bob@example.com"),
+            ("Marco", "marco@example.com"),
+            ("Lisa", "lisa@example.to"),
+            ("renovate[bot]", "renovate@mail.example"),
+        ] {
+            std.sys.write_text("$root/page.md", "---\nby: $name\n---\n{% for a in page.authors %}{{ a.name }};{% endfor %}")?
+            let _ = run_git_cmd(root, ["add", "page.md"])
+            let _ = run_git_cmd(root, ["-c", "user.name=$name", "-c", "user.email=$email", "commit", "-q", "-m", "Edit"])
+        }
+        for (options, authors) in [
+            ("{}", "Ada;Bob;Grace;Lisa;Marco;Robert;"),
+            ("{ ignore-authors: [] }", "Ada;Bob;Grace;Lisa;Marco;Robert;renovate[bot];"),
+            ("{ ignore-authors: ada }", "Bob;Grace;Lisa;Marco;Robert;renovate[bot];"),
+            ("{ ignore-authors: ['*@example.com', '*[BOT]'] }", "Lisa;"),
+        ] {
+            std.sys.write_text("$root/bouze.yml", "steps:\n  pages: { inputs: page.md, uses: frontmatter }\n  git: { needs: pages, uses: git, with: $options }\n  render: { needs: git, uses: liquid }\n  write: { needs: render, uses: write }\n")?
+            let opts = BuildOptions.default()
+            opts.source_dir = root.clone()
+            opts.quiet = true
+            let _ = run_build(opts)?
+            assert std.sys.Fs.read_text("$root/_site/page.md")? == authors
+        }
+    }
 }
