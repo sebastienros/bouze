@@ -178,7 +178,15 @@ Added by Bouze on top of the standard library (`liquid/filters.blood`):
 {{ "Hello, World! 2" | slug }}
 ```
 
-Produces a lowercase URL-safe slug (`hello-world-2`), collapsing non-alphanumeric runs into hyphens and trimming leading/trailing separators.
+The result is `hello-world-2`: lowercase, with one hyphen for each run of characters that are not letters, numbers, `_`, or `~`. Latin letters lose their accents. The letters of other scripts stay, with their marks:
+
+| Text | Slug |
+| --- | --- |
+| `Café au lait` | `cafe-au-lait` |
+| `Привет, мир!` | `привет-мир` |
+| `日本語` | `日本語` |
+
+The filter removes apostrophes, and it removes hyphens and `_` at the start and at the end.
 
 ### `json` and `jsonify`
 

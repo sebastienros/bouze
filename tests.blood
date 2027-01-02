@@ -827,6 +827,19 @@ test "term and terms find a tag named size" {
     assert res.output == "size Sizes size The web Sizes web"
 }
 
+test "tags of all scripts have a slug, and two tags with the same slug stop the build" {
+    let posts: Vec<Node> = [.Str("a"), .Str("b")]
+    let groups = taxonomy_group("tags", posts, [["Привет", "日本語"], ["Привет"]], true, .None)?
+    let slugs: Vec<str> = []
+    for g in groups {
+        slugs.push("${taxonomy_term_slug(g.term)} ${g.items.len()}")
+    }
+    assert std.text.join(slugs, ", ") == "привет 2, 日本語 1"
+
+    let same = try { taxonomy_group("tags", posts, [["Łódź"], ["Łodz"]], true, .None)? }
+    assert same is .Err(e) && e.msg == "'Łodz' and 'Łódź' of 'tags' would share the url of 'łodz'"
+}
+
 test "ScopeSet deduplicates diamond DAG sources and indexes large SiteScopes" {
     let big = Node.empty_obj()
     for i in 0u64..40u64 {
