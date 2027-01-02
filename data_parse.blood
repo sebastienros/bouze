@@ -417,8 +417,14 @@ priv fn attach_xml_child(mut stack_nodes: Vec<Node>, mut root: Option<Node>, nam
     stack_nodes.push(move parent)
 }
 
+/// Text without the byte order mark that Excel and some editors write at the start of a file.
+priv fn without_bom(text: str) -> view str {
+    if text.starts_with("\u{FEFF}") { text[3..text.len()] } else { text }
+}
+
 /// Parse a data file according to its virtual path extension.
-pub fn parse_data_file(vpath: str, text: str) -> Node fails { BouzeError } {
+pub fn parse_data_file(vpath: str, raw: str) -> Node fails { BouzeError } {
+    let text = without_bom(raw)
     let ext = to_ascii_lower(vpath_ext(vpath))
     match ext {
         ".yml" | ".yaml" => parse_yaml(text)?
@@ -439,12 +445,7 @@ pub struct FrontMatterResult {
 
 /// Split YAML (`---`) or TOML (`+++`) front matter from a file's content.
 pub fn split_frontmatter(raw: str) -> FrontMatterResult fails { BouzeError } {
-    // Strip UTF-8 BOM if present
-    let text = if raw.len() >= 3 && raw.byte(0) == 0xEFu8 && raw.byte(1) == 0xBBu8 && raw.byte(2) == 0xBFu8 {
-        raw[3..raw.len()].clone()
-    } else {
-        raw.clone()
-    }
+    let text = without_bom(raw).to_owned()
     let delim_byte: u8 = 0u8
     let is_toml = false
     if text.starts_with("---") {
@@ -551,4 +552,22 @@ test "parse yaml, json, toml, csv, frontmatter" {
     assert fm.data.obj_get("title") == .Some(.Str("Hi"))
     assert fm.data.obj_get("layout") == .Some(.Null)
     assert fm.body == "# Body\n"
+}
+
+test "a data file can start with a byte order mark" {
+    for (path, text, json) in [
+        ("/_data/team.csv", "name,role\nAda,eng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("/_data/team.csv", "\"first name\",role\r\nZoë,eng\r\n", "[{\"first name\":\"Zoë\",\"role\":\"eng\"}]"),
+        ("/_data/team.tsv", "name\trole\nAda\teng\n", "[{\"name\":\"Ada\",\"role\":\"eng\"}]"),
+        ("/_data/team.json", "{ \"name\": \"Ada\" }", "{\"name\":\"Ada\"}"),
+        ("/_data/team.toml", "name = \"Ada\"\n", "{\"name\":\"Ada\"}"),
+        ("/_data/team.yml", "name: Ada\n", "{\"name\":\"Ada\"}"),
+        ("/_data/team.xml", "<name>Ada</name>", "{\"name\":\"Ada\"}"),
+        ("/_data/empty.csv", "", "[]"),
+    ] {
+        assert parse_data_file(path, text)?.to_json() == json
+        assert parse_data_file(path, "\u{FEFF}$text")?.to_json() == json
+    }
+    let page = split_frontmatter("\u{FEFF}---\ntitle: Hi\n---\nText\n")?
+    assert page.data.to_json() == "{\"title\":\"Hi\"}" && page.body == "Text\n"
 }

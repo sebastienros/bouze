@@ -46,6 +46,8 @@ Every non-empty file must contain a mapping (empty/null files are ignored). Its 
 - **CSV / TSV (`.csv`, `.tsv`)** — parsed as a list of row objects keyed by the header row column names.
 - **XML (`.xml`)** — parsed into an object tree keyed by element name: attributes become `@name`, text on elements that also have attributes or children becomes `#text`, text-only elements become strings, and repeated sibling tags become lists.
 
+A data file can start with a UTF-8 byte order mark. Excel writes this mark in the format "CSV UTF-8".
+
 ## Options
 
 | Option | Type | Default | Meaning |
