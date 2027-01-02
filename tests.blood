@@ -758,6 +758,57 @@ test "unimplemented built-in and run steps fail explicitly instead of silent pas
     }
 }
 
+test "a build with a disabled step writes the same page as a build without the step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-disabled")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content")?
+        std.sys.write_text("$root/_content/index.md", "---\ntitle: Hi\n---\nPages: {{ collections.all | size }}\n")?
+
+        let off = "steps:\n  pages: { inputs: '_content/**', uses: frontmatter }\n  permalink: { needs: pages, uses: permalink, enabled: false }\n  list: { needs: [permalink, pages], uses: collect }\n  render: { needs: [permalink, list], uses: liquid }\n  write: { needs: render, uses: write }\n"
+        let without = "steps:\n  pages: { inputs: '_content/**', uses: frontmatter }\n  list: { needs: pages, uses: collect }\n  render: { needs: [pages, list], uses: liquid }\n  write: { needs: render, uses: write }\n"
+        let pages: Vec<str> = []
+        for yml in [off, without] {
+            std.sys.write_text("$root/bouze.yml", yml)?
+            let opts = BuildOptions.default()
+            opts.source_dir = root.clone()
+            opts.output_dir = "$root/out${pages.len()}"
+            opts.quiet = true
+            let sum = run_build(opts)?
+            assert sum.steps_run == 4
+            assert sum.files_written == 1
+            pages.push(std.sys.Fs.read_text("${sum.output_dir}/_content/index.md")?)
+        }
+        assert pages[0].contains("Pages: 1\n")
+        assert pages[0] == pages[1]
+    }
+}
+
+test "a build without a write step gives a warning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-no-write")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        for (steps, quiet, warns) in [
+            ("{}", false, true),
+            ("{ write: { inputs: '**/*.md', uses: write, enabled: false } }", false, true),
+            ("{ write: { inputs: '**/*.md', uses: write, enabled: false } }", true, false),
+            ("{ write: { inputs: '**/*.md', uses: write } }", false, false),
+        ] {
+            std.sys.write_text("$root/bouze.yml", "steps: $steps\n")?
+            provide { std.sys.Stdio.Capture } {
+                let opts = BuildOptions.default()
+                opts.source_dir = root.clone()
+                opts.quiet = quiet
+                let _ = run_build(opts)?
+                let warning = if warns { "warn: no 'write' step: nothing will be written to the output folder\n" } else { "" }
+                assert std.sys.Stdio.Capture.stderr_text()? == warning
+            }
+        }
+    }
+}
+
 test "headings scanner skips raw elements, ignores data-id, handles > in attrs, and slugs Unicode" {
     provide { std.tasks.PoolTasks } {
         let html = "<script><h2>Not A Heading</h2></script><style><h2>Also Ignored</h2></style><svg><text><h2>SVG</h2></text></svg><template><h2>Tpl</h2></template><pre><h2>Pre</h2></pre><h2 data-id=\"wrong\" title=\"a > b\">Über — Café!🚀</h2><h3 id=\"custom-id\">Custom</h3>"
@@ -876,8 +927,8 @@ test "check-markdown handles comments/indented code and check-code validates xml
         let f_liq_bad = VirtualFile.from_text("/l2.html", "", "<pre><code class=\"language-liquid\">{% if x %}oops</code></pre>", Metadata.new("/"), .None)
         assert (try { check_code_validate_files(def_cc.clone(), [move f_liq_bad])? }) is .Err(_)
 
-        // Workflow snippet validation: bare steps excerpt passes, unknown top-level key fails
-        let f_wf_ok = VirtualFile.from_text("/w1.html", "", "<pre><code class=\"language-yaml\" data-meta='title=\"bouze.yml\"'>headings:\n  needs: markdown\n  uses: headings\n</code></pre>", Metadata.new("/"), .None)
+        // Workflow snippet validation: bare steps excerpt passes (a disabled step can have an unknown `uses`), unknown top-level key fails
+        let f_wf_ok = VirtualFile.from_text("/w1.html", "", "<pre><code class=\"language-yaml\" data-meta='title=\"bouze.yml\"'>headings:\n  needs: markdown\n  uses: headings\nold:\n  needs: headings\n  uses: old-step\n  enabled: false\n</code></pre>", Metadata.new("/"), .None)
         let _ = check_code_validate_files(def_cc.clone(), [move f_wf_ok])?
         let f_wf_bad = VirtualFile.from_text("/w2.html", "", "<pre><code class=\"language-yaml\" data-meta='title=\"bouze.yml\"'>bogus_key: 123\n</code></pre>", Metadata.new("/"), .None)
         assert (try { check_code_validate_files(def_cc, [move f_wf_bad])? }) is .Err(_)

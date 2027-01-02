@@ -86,9 +86,9 @@ Every entry under `steps:` supports:
 | `needs` | string or list | Upstream step names whose files and scopes feed into this step. |
 | `match` | string or list | Restricts which incoming virtual files the step transforms; unmatched files pass through unchanged. |
 | `with` | mapping | Step-specific configuration options. |
-| `enabled` | boolean | Set to `false` to skip a step without deleting its definition. |
+| `enabled` | boolean | Set to `false` to remove the step from the build. A step that needs a removed step gets the `needs` of that step. |
 
-Step names must match `[a-z][a-z0-9-]*` (up to 64 characters). Bouze topologically sorts all steps and fails early if a cycle or unknown dependency is detected.
+Step names must match `[a-z][a-z0-9-]*` (up to 64 characters). Bouze removes the disabled steps, topologically sorts the other steps, and fails early if it finds a cycle, an unknown dependency, or a step without `needs` and `inputs`.
 
 ## Branches and merging
 

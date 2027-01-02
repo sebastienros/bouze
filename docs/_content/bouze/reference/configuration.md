@@ -6,7 +6,7 @@ liquid: false
 
 `bouze.yml` at the root of the source directory (falling back to `douze.yml` if `bouze.yml` is absent, or the path passed to `-w` / `--workflow`) configures a Bouze build. It is a YAML mapping with optional top-level keys `site`, `markdown`, `steps`, and `vars`.
 
-A site without `bouze.yml`, an empty file, or a file without `steps:` builds with the [default workflow](#default-workflow).
+A site without `bouze.yml`, an empty file, or a file without `steps:` builds with the [default workflow](#default-workflow). With `steps: {}`, the build has no steps and writes no files.
 
 ```yaml title="bouze.yml"
 site:
@@ -162,7 +162,7 @@ Step names must start with a lowercase ASCII letter (`a`–`z`), contain only lo
 | `needs` | string or list of strings | none | Upstream step names whose output files and published scopes enter this step. Earlier entries take higher precedence when merging scopes. |
 | `match` | string or list of strings | step default | Glob patterns selecting which incoming virtual files the step transforms. Unmatched files pass through unchanged. |
 | `with` | mapping | `{}` | Step-specific options documented on each step's reference page. |
-| `enabled` | boolean | `true` | Set to `false` to skip the step without deleting its definition. |
+| `enabled` | boolean | `true` | Set to `false` to remove the step from the build. A step that needs a removed step gets the `needs` of that step. |
 
 `match` is evaluated against each file's **current virtual path**. After [permalink](steps/permalink.md) runs, `/_content/guide/intro.md` becomes `/guide/intro/index.md`; after [markdown](steps/markdown.md) runs, it becomes `/guide/intro/index.html`.
 
@@ -250,4 +250,9 @@ Bouze validates the workflow before reading site files and exits with code `1` o
 | `unknown field '<field>' in step '<name>'` | Unrecognized field inside a step mapping. |
 | `step '<name>' needs unknown step '<dep>'` | A `needs` entry references a step name that is not defined. |
 | `step '<name>' cannot depend on itself` | Self-dependency in `needs`. |
+| `step '<name>' has no 'needs' and no 'inputs', so nothing enters it` | Step definition omits `needs` and `inputs`. This error can also occur if a step in its `needs` is disabled. |
 | `workflow contains a dependency cycle` | Cyclic `needs` edges among steps. |
+
+Bouze removes disabled steps before it checks the names in `uses` and `needs`.
+
+If no step uses `write`, the build prints a warning: `no 'write' step: nothing will be written to the output folder`. `--quiet` hides the warning.

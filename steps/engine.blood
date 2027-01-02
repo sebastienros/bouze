@@ -54,6 +54,10 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         return BuildSummary { steps_run: 0, files_written: 0, elapsed_ms: total_timer.elapsed_ms(), output_dir: "" }
     }
 
+    if !opts.quiet && !loaded.workflow.steps.any(|s| s.uses == "write") {
+        std.sys.Stdio.eprintln("warn: no 'write' step: nothing will be written to the output folder")
+    }
+
     let output_dir = if !opts.output_dir.is_empty() {
         opts.output_dir.clone()
     } else if loaded.site.output_folder.starts_with("/") {
@@ -82,7 +86,7 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
     // Source `.md` texts for `collect` are captured once when steps read disk inputs (avoiding double reads).
     let has_collect = false
     for s in loaded.workflow.steps {
-        if s.enabled && s.uses == "collect" {
+        if s.uses == "collect" {
             has_collect = true
             break
         }
@@ -206,7 +210,6 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
         rev = rev - 1u64
         let step_idx = order[rev]
         let def = wf.steps[step_idx]
-        if !def.enabled { continue }
         let reads = step_reads_scopes(def.uses, !ctx.site.url.is_empty())
         let need_sc = reads || step_needs_scopes[step_idx]
         step_needs_scopes[step_idx] = need_sc
@@ -227,9 +230,6 @@ pub fn run_build(opts: BuildOptions) -> BuildSummary needs { std.sys.Fs, std.sys
 
     for step_idx in order {
         let def = wf.steps[step_idx]
-        if !def.enabled {
-            continue
-        }
         let step_timer = std.time.Timer.start()
 
         let is_readonly = def.uses == "collect"
