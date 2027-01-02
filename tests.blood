@@ -1099,6 +1099,28 @@ test "markdown multi-backtick code spans, multi-line footnotes, aside inline mar
     assert out.html.contains("second paragraph")
 }
 
+test "HTML from a shortcode, an include, or a Markdown block stays as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-html")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content")?
+        std.sys.Fs.make_dir_all("$root/_includes/shortcodes")?
+        std.sys.write_text("$root/_includes/shortcodes/video.liquid", "<iframe src=\"/v/{{ id }}\"></iframe>")?
+        std.sys.write_text("$root/_includes/count.liquid", "<script>let a = 1 && 2</script>\n")?
+        let src = "One {% video id: 1 %}.\n\n{% video id: 2 %}\n\n{% include \"count.liquid\" %}\n\n{% markdown %}\nA <style>b{}</style>\n{% endmarkdown %}\n"
+        std.sys.write_text("$root/_content/index.md", src)?
+        let opts = BuildOptions.default()
+        opts.source_dir = root.clone()
+        opts.quiet = true
+        let sum = run_build(opts)?
+        let page = std.sys.Fs.read_text("${sum.output_dir}/index.html")?
+        assert page.contains("<p>One <iframe src=\"/v/1\"></iframe>.</p>\n<iframe src=\"/v/2\"></iframe>\n")
+        assert page.contains("\n<script>let a = 1 && 2</script>\n")
+        assert page.contains("<p>A <style>b{}</style></p>\n")
+    }
+}
+
 test "a price is not an inline formula" {
     let md_opts = MarkdownOptions.default()
     md_opts.math.enabled = true

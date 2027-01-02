@@ -201,7 +201,7 @@ pub fn render_bouze_markdown_with_sources(
     let has_math = false
 
     let restored = if !needs_md_preprocess(src, opts.math.enabled) {
-        normalize_md_html(render_markdown_basic(src))
+        render_markdown_basic(src)
     } else {
         let placeholders: Vec<str> = []
         let footnotes = Footnotes { defs: [], refs: [] }
@@ -229,7 +229,7 @@ pub fn render_bouze_markdown_with_sources(
             mut footnotes,
         )
         let html = restore_md_placeholders(render_markdown_basic(preprocessed), placeholders)
-        raw_region_strip_markers(normalize_md_html(write_footnotes(html, footnotes)))
+        raw_region_strip_markers(write_footnotes(html, footnotes))
     }
 
     // Rewrite relative links (`href`, `src`, `poster`) in rendered HTML using O(1) `sources_map`
@@ -243,22 +243,6 @@ pub fn render_bouze_markdown_with_sources(
     }
 
     MarkdownRenderOutput { html: final_html, has_tabs, has_math }
-}
-
-priv fn normalize_md_html(html: str) -> str {
-    let s = html.clone()
-    if s.contains(" align=\"") {
-        s = s.replace("<th align=\"left\">", "<th style=\"text-align: left;\">")
-        s = s.replace("<th align=\"right\">", "<th style=\"text-align: right;\">")
-        s = s.replace("<th align=\"center\">", "<th style=\"text-align: center;\">")
-        s = s.replace("<td align=\"left\">", "<td style=\"text-align: left;\">")
-        s = s.replace("<td align=\"right\">", "<td style=\"text-align: right;\">")
-        s = s.replace("<td align=\"center\">", "<td style=\"text-align: center;\">")
-    }
-    if s.contains("<li>\n<p>") {
-        s = s.replace("<li>\n<p>", "<li><p>")
-    }
-    s
 }
 
 priv fn add_placeholder(mut placeholders: Vec<str>, move html: str, block: bool) -> str {

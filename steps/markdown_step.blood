@@ -81,17 +81,3 @@ priv fn process_markdown_file(
     f.has_tabs = res.has_tabs
     f.has_math = res.has_math
 }
-
-/// Core CommonMark + GFM Markdown renderer via Blood's `md` package.
-pub fn render_markdown_basic(src: str) -> str {
-    let opts = md.Options {
-        flavor: md.Options.gfm().flavor,
-        unsafe_html: true,
-        heading_ids: false,
-    }
-    let r = md.Renderer.html(opts)
-    let out: Vec<u8> = Vec.with_capacity(src.len() + 64)
-    r.feed(std.bytes.of_str(src), mut out)
-    r.finish_into(mut out)
-    out.into_str_lossy()
-}
