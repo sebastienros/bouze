@@ -8,8 +8,7 @@ pub fn run_paginate_step(
     scopes: ScopeSet,
     mut ctx: BuildContext,
 ) -> StepResult fails { BouzeError } {
-    let default_pages = GlobSet.parse(["**/*.html", "**/*.md", "**/*.json", "**/*.liquid", "**/*.xml", "**/*.txt"])
-    let match_set = if def.match_globs.is_empty() { default_pages } else { GlobSet.parse(def.match_globs) }
+    let templates = TemplateFiles.of(def)
     let root = if def.with_opts.obj_get("root") is .Some(.Str(r)) && !r.is_empty() {
         vpath_dir(r)
     } else {
@@ -18,7 +17,7 @@ pub fn run_paginate_step(
 
     let out: Vec<VirtualFile> = []
     for f in move files {
-        if !match_set.is_match(f.path) || !is_paginated_file(f.metadata, scopes) {
+        if !templates.contains(f) || !is_paginated_file(f.metadata, scopes) {
             out.push(move f)
             continue
         }

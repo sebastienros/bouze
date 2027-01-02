@@ -45,6 +45,8 @@ Files inside `_content/` that no transformation step matches — images (`.png`,
 - `_content/assets/site.css` → `_site/assets/site.css`
 - `_content/guide/diagram.svg` → `_site/guide/diagram.svg`
 
+To use site data in a text file such as CSS or JavaScript, add `.liquid` to its name. Bouze renders `_content/assets/site.css.liquid` as a [Liquid template](liquid.md) and writes `_site/assets/site.css`.
+
 ## Customizing directory names
 
 Override any default directory in `bouze.yml`:

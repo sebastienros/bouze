@@ -1,5 +1,25 @@
 namespace bouze
 
+/// The files that the steps `liquid` and `paginate` read as templates.
+pub struct TemplateFiles {
+    pub globs: GlobSet,
+    /// Each file whose source ends with `.liquid` is a template. `permalink` moves `main.css.liquid` to `main.css`.
+    pub liquid_sources: bool,
+}
+
+/// The files of `match`, or the default files if the step has no `match`.
+pub fn TemplateFiles.of(def: StepDefinition) -> TemplateFiles {
+    if def.match_globs.is_empty() {
+        TemplateFiles { globs: GlobSet.parse(["**/*.html", "**/*.md", "**/*.json", "**/*.liquid", "**/*.xml", "**/*.txt"]), liquid_sources: true }
+    } else {
+        TemplateFiles { globs: GlobSet.parse(def.match_globs), liquid_sources: false }
+    }
+}
+
+pub fn TemplateFiles.contains(t: TemplateFiles, f: VirtualFile) -> bool {
+    t.globs.is_match(f.path) || (t.liquid_sources && f.source_path.ends_with(".liquid"))
+}
+
 /// `uses: liquid`: renders each file's text as a Liquid template (protecting Markdown code fences by default),
 /// merging any `{% capture %}` variables back into the file's own metadata for layouts.
 pub fn run_liquid_step(
@@ -8,9 +28,7 @@ pub fn run_liquid_step(
     scopes: ScopeSet,
     ctx: BuildContext,
 ) -> StepResult needs { std.tasks.Tasks, std.sys.Stdio } fails { BouzeError } {
-    let default_match = GlobSet.parse(["**/*.html", "**/*.md", "**/*.json", "**/*.liquid", "**/*.xml", "**/*.txt"])
-    let match_set = if def.match_globs.is_empty() { default_match } else { GlobSet.parse(def.match_globs) }
-
+    let templates = TemplateFiles.of(def)
     let encode_opt = if def.with_opts.obj_get("encode") is .Some(.Str(s)) { s } else { "auto" }
     let protect_fences = def.with_opts.obj_get("protect") != .Some(.Str("none"))
 
@@ -38,7 +56,7 @@ pub fn run_liquid_step(
     let workers = effective_workers(ctx.parallelism, files.len(), 32u64)
     if workers <= 1u64 {
         for i in 0..files.len() {
-            process_liquid_file(mut files[i], match_set, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut warnings)?
+            process_liquid_file(mut files[i], templates, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut warnings)?
         }
     } else {
         let cl = par_chunk_len(ctx.parallelism, workers, files.len())
@@ -52,7 +70,7 @@ pub fn run_liquid_step(
                 if failed.load(.Relaxed) {
                     return
                 }
-                let r = try { process_liquid_file(mut chunk[j], match_set, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut local_warns)? }
+                let r = try { process_liquid_file(mut chunk[j], templates, encode_opt, protect_fences, shared_opts, sources_map, scopes, ctx, mut local_warns)? }
                 if r is .Err(e) {
                     failed.store(true, .Relaxed)
                     let global_i = base + j
@@ -92,7 +110,7 @@ pub fn run_liquid_step(
 
 priv fn process_liquid_file(
     mut f: VirtualFile,
-    match_set: GlobSet,
+    templates: TemplateFiles,
     encode_opt: str,
     protect_fences: bool,
     shared_opts: liquid.TemplateOptions,
@@ -101,7 +119,7 @@ priv fn process_liquid_file(
     ctx: BuildContext,
     mut warnings: Vec<str>,
 ) fails { BouzeError } {
-    if f.is_binary || !has_liquid_syntax(f.text) || !match_set.is_match(f.path) {
+    if f.is_binary || !has_liquid_syntax(f.text) || !templates.contains(f) {
         return
     }
     // Check `liquid: false` opt-out without cloning
@@ -147,4 +165,58 @@ priv fn process_liquid_file(
         }
     }
     f.text = move rendered.output
+}
+
+test "each source file with the extension .liquid is a template" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-liquid-files")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/_content/two words")?
+        std.sys.Fs.make_dir_all("$root/_data")?
+        std.sys.write_text("$root/_data/brand.yml", "name: A & B\n")?
+        let cases = [
+            ("type.html.liquid", "{{ brand.name }}", "type/index.html", "A &amp; B"),
+            ("page.md.liquid", "{{ brand.name }}", "page/index.html", "<p>A &amp; B</p>\n"),
+            ("type.xml.liquid", "{{ brand.name }}", "type.xml", "A &amp; B"),
+            ("type.svg.liquid", "{{ brand.name }}", "type.svg", "A &amp; B"),
+            ("type.rss.liquid", "{{ brand.name }}", "type.rss", "A &amp; B"),
+            ("type.atom.liquid", "{{ brand.name }}", "type.atom", "A &amp; B"),
+            ("type.json.liquid", "{{ brand.name }}", "type.json", "A & B"),
+            ("type.txt.liquid", "{{ brand.name }}", "type.txt", "A & B"),
+            ("type.css.liquid", "{{ brand.name }}", "type.css", "A & B"),
+            ("type.js.liquid", "{{ brand.name }}", "type.js", "A & B"),
+            ("type.csv.liquid", "{{ brand.name }}", "type.csv", "A & B"),
+            ("type.webmanifest.liquid", "{{ brand.name }}", "type.webmanifest", "A & B"),
+            ("type.ics.liquid", "{{ brand.name }}", "type.ics", "A & B"),
+            ("type.yml.liquid", "{{ brand.name }}", "type.yml", "A & B"),
+            ("type.toml.liquid", "{{ brand.name }}", "type.toml", "A & B"),
+            ("name.liquid", "---\npermalink: /assets/name.css\n---\n{{ brand.name }}", "assets/name.css", "A & B"),
+            ("two words/größe.css.liquid", "a\r\n{{ brand.name }}\r\n", "two words/größe.css", "a\r\nA & B\r\n"),
+            ("rows.csv.liquid", "---\npagination: { data: brand, size: 1 }\npermalink: '/rows/{{ pagination.pageNumber }}.csv'\n---\n{{ pagination.items[0] }}", "rows/0.csv", "name"),
+            ("empty.css.liquid", "", "empty.css", ""),
+            // Bouze does not render the last two files
+            ("main.css", "{{ brand.name }}", "main.css", "{{ brand.name }}"),
+            ("off.css.liquid", "---\nliquid: false\n---\n{{ brand.name }}", "off.css", "{{ brand.name }}"),
+        ]
+        for (name, source, _, _) in cases {
+            std.sys.write_text("$root/_content/$name", source)?
+        }
+        let opts = BuildOptions.default()
+        opts.source_dir = root.clone()
+        opts.quiet = true
+        let _ = run_build(opts)?
+        for (_, _, output, text) in cases {
+            let written = std.sys.Fs.read_text("$root/_site/$output")?
+            assert "$output: $written" == "$output: $text"
+        }
+    }
+}
+
+test "a step with match reads only the files of match as templates" {
+    let def = StepDefinition.new("render")
+    def.match_globs = ["**/*.js"]
+    let templates = TemplateFiles.of(def)
+    assert templates.contains(VirtualFile.from_text("/a.js", "/_content/a.js", "", Metadata.new("/"), .None))
+    assert !templates.contains(VirtualFile.from_text("/a.css", "/_content/a.css.liquid", "", Metadata.new("/"), .None))
 }

@@ -9,7 +9,7 @@ liquid: false
 | | |
 | --- | --- |
 | Shape | map (parallel) |
-| Default `match` | `**/*.html`, `**/*.md`, `**/*.json`, `**/*.liquid`, `**/*.xml`, `**/*.txt` |
+| Default `match` | `**/*.html`, `**/*.md`, `**/*.json`, `**/*.liquid`, `**/*.xml`, `**/*.txt`, and [template files](#template-files) such as `main.css.liquid` |
 | Default workflow | yes, as `render` (after `paginate`, before `markdown`) |
 
 ## What it does
@@ -23,6 +23,14 @@ For each matching non-binary file:
 5. **Captured variables** — any variables assigned via `{% capture name %}...{% endcapture %}` are written back to the file's own metadata so outer layouts rendered later by [layout](layout.md) can read them.
 
 File paths and other metadata are preserved unchanged.
+
+### Template files
+
+A source file whose name ends with `.liquid` is a template for a text file of any type. Bouze renders `assets/main.css.liquid` and writes `assets/main.css`. To keep the Liquid code in the output, set `liquid: false` in the front matter.
+
+Bouze copies `assets/main.css` without a change, because CSS and JavaScript can contain `{{`.
+
+If the step has a `match`, it renders only the files of `match`. The names of the source files then have no effect. Use the path that the file has when the step runs. In the default workflow, this is the path after [permalink](permalink.md): `assets/main.css`.
 
 ## Options
 

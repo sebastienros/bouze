@@ -5,7 +5,7 @@ description: Pure-Blood Liquid engine with pre-parsed templates, context-aware o
 
 Bouze embeds its own pure-Blood Liquid parser and evaluator ([`pkg/liquid`](https://github.com/sebastienros/bouze/tree/main/pkg/liquid), `caps: []`, zero dependencies) wired to site metadata and filters (`liquid/eval.blood`, `liquid/filters.blood`). Templates run in two places:
 
-- **[`uses: liquid`](../reference/steps/liquid.md)** renders page files (`.md`, `.html`, `.xml`, `.json`, `.txt`, `.liquid`) before Markdown conversion.
+- **[`uses: liquid`](../reference/steps/liquid.md)** renders page files (`.md`, `.html`, `.xml`, `.json`, `.txt`, `.liquid`) and templates for other files, such as `main.css.liquid`, before Markdown conversion.
 - **[`uses: layout`](../reference/steps/layout.md)** wraps rendered HTML pages in one or more layouts from `_includes/`.
 
 ## Markdown fence protection
