@@ -1,0 +1,141 @@
+namespace bench
+
+/// The results of one site.
+pub struct Result {
+    pub name: str
+    pub about: str
+    /// Empty if there is no base, or if the base cannot build the site.
+    pub base: Builds
+    pub head: Builds
+    /// The number of files in the output of the head.
+    pub files: u64 = 0
+    pub changed: Vec<str> = []
+}
+
+/// The results of one function of `blood bench`. The values of the base are 0 if only the head has the function.
+@derive(Eq, Show)
+pub struct Function {
+    pub name: str
+    pub base_ns: f64 = 0.0
+    pub head_ns: f64
+    pub base_allocations: f64 = 0.0
+    pub head_allocations: f64
+}
+
+/// The two programs, and the machine that builds the sites.
+pub struct Versions {
+    pub base: str = ""
+    pub head: str
+    pub base_size: u64 = 0
+    pub head_size: u64 = 0
+    pub machine: str = ""
+}
+
+/// `0.0123` as `+1.2%`.
+pub fn percent(value: f64) -> str {
+    let text = std.text.fmt_f64_fixed(value * 100.0, 1)
+    if text == "-0.0" { "0.0%" } else if value > 0.0 && text != "0.0" { "+$text%" } else { "$text%" }
+}
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: u64) -> str {
+    let text = "$n"
+    let out: str = ""
+    for i in 0..text.len() {
+        if i > 0 && (text.len() - i) % 3 == 0 { out.push(",") }
+        out.push(text[i..i + 1])
+    }
+    out
+}
+
+/// The relative change from `base` to `head`, or 0 if there is no base.
+priv fn change(base: f64, head: f64) -> f64 {
+    if base == 0.0 { 0.0 } else { (head - base) / base }
+}
+
+priv fn cell(value: str, base: f64, head: f64) -> str {
+    if base == 0.0 { value.clone() } else { "$value (${percent(change(base, head))})" }
+}
+
+/// A cell with the median of the head and the change from the base. The change is bold if the pairs of builds agree.
+priv fn median_cell(base: [u64], head: [u64], unit: str) -> str {
+    let value = "${grouped((median(head) + 500000) / 1000000)} $unit"
+    if base.len == 0 { return value }
+    let text = percent(change(median(base).to_f64(), median(head).to_f64()))
+    let clear = !(std.perf.stats.analyze_ns(head, base, std.perf.stats.VerdictConfig.default()) is .Inconclusive { .. })
+    if clear { "$value (**$text**)" } else { "$value ($text)" }
+}
+
+/// A cell with a count of the head and the change from the base, or "-" if there is no count.
+priv fn count_cell(base: u64, head: u64, unit: u64, name: str) -> str {
+    if head == 0 { "-" } else { cell("${grouped((head + unit / 2) / unit)}$name", base.to_f64(), head.to_f64()) }
+}
+
+priv fn row(r: Result) -> str {
+    if !r.head.error.is_empty() {
+        let message = r.head.error.replace("\n", " ").replace("|", "\\|")
+        return "| `${r.name}` | Error: ${message[0..std.text.floor_char_boundary(message, 300)]} | | | | |\n"
+    }
+    let instructions = count_cell(r.base.instructions, r.head.instructions, 1000000, " M")
+    let allocations = count_cell(r.base.allocations, r.head.allocations, 1000, " k")
+    let wall = median_cell(r.base.wall_ns, r.head.wall_ns, "ms")
+    let memory = median_cell(r.base.memory, r.head.memory, "MB")
+    let changed = if r.base.wall_ns.is_empty() { "-" } else { "${grouped(r.changed.len())} of ${grouped(r.files)}" }
+    "| `${r.name}` | $instructions | $allocations | $wall | $memory | $changed |\n"
+}
+
+/// The sites with a change of 1% or more of the instructions, such as "`blog` +4.2%, `code` +1.1%".
+priv fn changes(results: [Result], sign: f64) -> str {
+    let found: Vec<str> = []
+    for r in results {
+        let value = if r.head.instructions == 0 { 0.0 } else { change(r.base.instructions.to_f64(), r.head.instructions.to_f64()) }
+        if value * sign >= 0.01 { found.push("`${r.name}` ${percent(value)}") }
+    }
+    std.text.join(found, ", ")
+}
+
+/// The report as Markdown.
+pub fn report(results: [Result], functions: [Function], versions: Versions, pairs: u64) -> str {
+    let out: str = "## Benchmarks\n\n"
+    if versions.base.is_empty() {
+        out.push("Program: ${versions.head}. Machine: ${versions.machine}.\n\n")
+    } else {
+        out.push("Base: ${versions.base}. Head: ${versions.head}. Machine: ${versions.machine}.\n\n")
+        let more = changes(results, 1.0)
+        let fewer = changes(results, -1.0)
+        if !more.is_empty() { out.push("More instructions: $more.\n\n") }
+        if !fewer.is_empty() { out.push("Fewer instructions: $fewer.\n\n") }
+        let counted = false
+        for r in results { if r.base.instructions > 0 { counted = true } }
+        if counted && more.is_empty() && fewer.is_empty() { out.push("The number of instructions changes by less than 1% for all sites.\n\n") }
+    }
+    out.push("| Site | Instructions | Allocations | Time | Memory | Changed files |\n| --- | ---: | ---: | ---: | ---: | ---: |\n")
+    for r in results { out.push(row(r)) }
+    out.push("\nSize of the program: ${cell("${grouped(versions.head_size / 1000)} kB", versions.base_size.to_f64(), versions.head_size.to_f64())}.\n")
+    if !functions.is_empty() {
+        out.push("\n<details>\n<summary>Functions of the Liquid package</summary>\n\n| Function | Time | Allocations |\n| --- | ---: | ---: |\n")
+        for f in functions {
+            let ns = cell("${grouped(f.head_ns.to_u64())} ns", f.base_ns, f.head_ns)
+            let allocations = cell(grouped(f.head_allocations.to_u64()), f.base_allocations, f.head_allocations)
+            out.push("| `${f.name}` | $ns | $allocations |\n")
+        }
+        out.push("\n</details>\n")
+    }
+    let changed: str = ""
+    for r in results {
+        if r.changed.is_empty() { continue }
+        let more = if r.changed.len() > 5 { ", and ${grouped(r.changed.len() - 5)} more" } else { "" }
+        let first: Vec<str> = []
+        for i in 0..r.changed.len() { if i < 5 { first.push("`${r.changed[i]}`") } }
+        changed.push("- `${r.name}`: ${std.text.join(first, ", ")}$more\n")
+    }
+    if !changed.is_empty() { out.push("\n<details>\n<summary>Changed files</summary>\n\n$changed\n</details>\n") }
+    out.push("\n<details>\n<summary>How to read the table</summary>\n\n")
+    out.push("- Instructions and allocations: one build with one thread. ${if std.os.target() is .MacOs { "On macOS, the instructions include the work of the system for the files, and change by some percent each time." } else { "These numbers are the same each time, so a small change is real." }}\n")
+    out.push("- Time and memory: the median of $pairs builds with all threads. A bold change is in almost all pairs of builds. Other changes can come from the machine.\n")
+    out.push("- Changed files: the files of the output that are not the same as in the build of the base.\n")
+    out.push("- Functions of the Liquid package: the shortest time of `blood bench`.\n\n")
+    for r in results { out.push("- `${r.name}`: ${r.about}\n") }
+    out.push("\n</details>\n")
+    out
+}

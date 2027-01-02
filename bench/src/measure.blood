@@ -1,0 +1,117 @@
+namespace bench
+
+@derive(Eq, Show)
+pub struct BenchError {
+    pub msg: str
+}
+
+/// The builds of one site by one program. The times with the same index are from the same pair of builds.
+@derive(Eq, Show)
+pub struct Builds {
+    pub wall_ns: Vec<u64> = []
+    pub memory: Vec<u64> = []
+    /// The instructions of one build with one thread. 0 if nothing can count them.
+    pub instructions: u64 = 0
+    /// The heap allocations of one build with one thread. 0 if nothing can count them.
+    pub allocations: u64 = 0
+    /// The message of the program if it cannot build the site.
+    pub error: str = ""
+}
+
+priv fn build_args(source: str, out: str) -> Vec<str> {
+    ["-s", source.clone(), "-o", out.clone(), "--no-cache", "-q"]
+}
+
+/// Build `source` one time into an empty folder and add the time and the memory to `builds`.
+pub fn build(program: str, source: str, out: str, mut builds: Builds) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    std.sys.Fs.remove_tree(out)?
+    let log = "$out.log"
+    let command = std.sys.command(program)
+    command.args = build_args(source, out)
+    let start = std.perf.now_ns()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true })?
+    let pid = match child.detach() {
+        .Ok(pid) => pid
+        .Err(failed) => {
+            let std.sys.IoDetachError { child, error } = move failed
+            child.abort()
+            fail error
+        }
+    }
+    let (exit, used) = std.perf.wait4_rusage(pid.to_i32())?
+    let wall_ns = std.perf.now_ns() - start
+    if exit != (std.sys.Exit.Code { code: 0u8 }) {
+        builds.error = std.text.trim(std.sys.Fs.read_text(log)?).clone()
+        if builds.error.is_empty() { builds.error = std.text.show(exit) }
+        return ()
+    }
+    builds.wall_ns.push(wall_ns)
+    builds.memory.push(used.peak_rss_bytes ?? 0)
+}
+
+/// The command of `valgrind` that counts the instructions of one build. The machines of GitHub have no hardware
+/// counters. The build has one thread, so that the count is the same each time.
+pub fn valgrind_command(program: str, source: str, out: str) -> std.sys.Command {
+    let command = std.sys.command("valgrind")
+    command.args = ["--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", program.clone()]
+    for arg in build_args(source, out) { command.args.push(arg.clone()) }
+    command.args.push("-p")
+    command.args.push("1")
+    command
+}
+
+/// The number in a line such as `==5105== I refs:        905,626,478`, or 0.
+pub fn read_valgrind(text: str) -> u64 {
+    let n: Option<u64> = try {
+        let start = text.find("I refs:")? + 7
+        let end = start + (text[start..].find("\n") ?? text[start..].len)
+        std.text.parse_u64(std.text.trim(text[start..end]).replace(",", ""))?
+    }
+    n ?? 0
+}
+
+/// The command of `blood profile` that counts the allocations of one build, and the instructions if the machine has
+/// hardware counters.
+pub fn profile_command(program: str, source: str, out: str) -> std.sys.Command {
+    let command = std.sys.command("blood")
+    command.args = ["profile", "--bin", program.clone(), "--runs", "1", "--no-checksum", "--json", "--"]
+    for arg in build_args(source, out) { command.args.push(arg.clone()) }
+    command.args.push("-p")
+    command.args.push("1")
+    command
+}
+
+/// The number `key` in the summary of `blood profile`, or 0.
+pub fn read_profile(json: str, key: str) -> u64 {
+    let .Ok(doc) = (try { std.json.Doc.parse(json)? }) else { return 0 }
+    let .Some(summary) = doc.root().get("summary") else { return 0 }
+    let .Some(value) = summary.get(key) else { return 0 }
+    value.as_u64() ?? 0
+}
+
+/// The paths of the files that are not the same in the folders `a` and `b`, in the order of their names.
+pub fn changed_files(a: str, b: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for entry in std.fs_ops.walk_dir(a)? {
+        if entry.is_dir { continue }
+        let path = entry.path[a.len + 1..]
+        seen.insert(path.clone())
+        let other = "$b/$path"
+        if !std.sys.Fs.exists(other)? || std.sys.Fs.read(entry.path)? != std.sys.Fs.read(other)? { changed.push(path.clone()) }
+    }
+    for entry in std.fs_ops.walk_dir(b)? {
+        let path = entry.path[b.len + 1..]
+        if !entry.is_dir && !seen.contains(path) { changed.push(path.clone()) }
+    }
+    changed.sort()
+    changed
+}
+
+/// The value in the middle of the sorted list, or 0 for an empty list.
+pub fn median(values: [u64]) -> u64 {
+    if values.len == 0 { return 0 }
+    let sorted = values.to_vec()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}

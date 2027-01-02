@@ -1,0 +1,7 @@
+/// Builds the same sites with two versions of Bouze and compares instructions, time, memory and output files.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    src: "src"
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+}

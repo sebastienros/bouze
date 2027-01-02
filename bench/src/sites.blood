@@ -1,0 +1,432 @@
+namespace bench
+
+/// One file of a site.
+pub struct File {
+    pub path: str
+    pub text: str
+}
+
+/// A site that the benchmarks build.
+pub struct Site {
+    pub name: str
+    pub about: str
+    /// Gives the files of the site. Each call gives the same files.
+    pub files: fn() -> Vec<File>
+}
+
+/// The sites of the benchmarks. Each step and each feature that takes time must be in one of them.
+pub fn sites() -> Vec<Site> {
+    [
+        Site { name: "pages", about: "1,000 pages with layouts, includes, data and 200 assets", files: pages_site },
+        Site { name: "blog", about: "500 posts with tags, archives, related posts and feeds", files: blog_site },
+        Site { name: "markdown", about: "300 pages with tables, lists, notes, tabs and footnotes", files: markdown_site },
+        Site { name: "code", about: "60 pages with highlighted code in 8 languages", files: code_site },
+        Site { name: "markup", about: "200 pages with formulas, diagrams and charts", files: markup_site },
+        Site { name: "checks", about: "400 pages with link checks, search, redirects and a sitemap", files: checks_site },
+        Site { name: "liquid", about: "100 pages with loops, filters and partials", files: liquid_site },
+        Site { name: "data", about: "YAML, JSON, TOML, CSV and XML data files with 2,000 items each", files: data_site },
+    ]
+}
+
+priv fn file(path: str, text: str) -> File {
+    File { path: path.clone(), text: text.clone() }
+}
+
+priv const WORDS: [str; 50] = [
+    "action", "build", "cache", "deploy", "engine", "file", "graph", "host", "input", "join", "kernel", "layout",
+    "markdown", "node", "output", "page", "query", "render", "step", "template", "unit", "value", "worker", "zone",
+    "the", "a", "of", "to", "and", "in", "with", "for", "is", "on", "that", "by", "this", "from", "site", "data",
+    "scope", "content", "liquid", "include", "collection", "tag", "date", "path", "stream", "yaml",
+]
+
+priv fn word(mut rng: std.rand.Rng) -> str {
+    WORDS[rng.below(50)].clone()
+}
+
+priv fn sentence(mut rng: std.rand.Rng, words: u64) -> str {
+    let out: str = ""
+    for i in 0..words {
+        if i > 0 { out.push(" ") }
+        out.push(word(mut rng))
+    }
+    out.push(".")
+    out
+}
+
+priv fn digits(n: u64, width: u64) -> str {
+    let text = "$n"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+/// The date of item `i`: one day after the date of the item before it.
+priv fn date(i: u64) -> str {
+    "${2016 + i / 336}-${digits(i / 28 % 12 + 1, 2)}-${digits(i % 28 + 1, 2)}"
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// pages
+
+priv fn pages_site() -> Vec<File> {
+    let count: u64 = 1000
+    let files: Vec<File> = [
+        file("_includes/base.html", r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>{{ title }} - {{ site.title }}</title>
+    <link rel="stylesheet" href="/assets/css/style-000.css">
+  </head>
+  <body>
+    {% include 'header' %}
+    <div class="main">
+      {% include 'nav' %}
+      <main>{{ content | raw }}</main>
+    </div>
+    {% include 'footer' %}
+  </body>
+</html>
+"#),
+        file("_includes/post.html", r#"---
+layout: base.html
+---
+<article>
+  <header>
+    <p class="date">{{ date | date: "%Y-%m-%d" }}</p>
+    <ul class="tags">{% for tag in tags %}<li><a href="/tags/{{ tag }}/">{{ tag }}</a></li>{% endfor %}</ul>
+  </header>
+  {{ content | raw }}
+</article>
+"#),
+        file("_includes/header.liquid", r#"<header class="site">
+  <a href="{{ site.url }}">{{ site.title }}</a>
+  <ul>{% for item in menu %}<li><a href="{{ item.url }}">{{ item.title }}</a></li>{% endfor %}</ul>
+</header>
+"#),
+        file("_includes/nav.liquid", r#"<nav>
+  <ul>
+  {%- for p in collections.all limit: 50 %}
+    <li><a href="{{ p.data.url }}">{{ p.data.title }}</a></li>
+  {%- endfor %}
+  </ul>
+</nav>
+"#),
+        file("_includes/footer.liquid", r#"<footer>
+  <ul>{% for author in authors %}<li>{{ author.name }} ({{ author.role }})</li>{% endfor %}</ul>
+  <p>{{ site.copyright }}</p>
+</footer>
+"#),
+        file("_data/layout.json", "\"post.html\"\n"),
+        file("_data/site.json", "{ \"title\": \"Pages\", \"url\": \"https://example.org/\", \"copyright\": \"Copyright the authors\" }\n"),
+        file("_data/authors.yml", "- name: Ada\n  role: editor\n- name: Grace\n  role: author\n- name: Linus\n  role: reviewer\n"),
+        file("_content/index.md", "---\ntitle: Home\n---\n# {{ title }}\n\nThe site has {{ collections.all.size }} pages.\n"),
+        file("_content/products.html", r#"---
+title: Products
+pagination:
+  data: products
+  size: 20
+  alias: items
+---
+<h1>{{ title }} {{ pagination.pageNumber }}</h1>
+<ul>
+{%- for p in items %}
+  <li>{{ p.id }}: {{ p.name }} ({{ p.category }}) {{ p.price }}</li>
+{%- endfor %}
+</ul>
+{% if pagination.page.next %}<a href="{{ pagination.page.next.href }}">next</a>{% endif %}
+"#),
+    ]
+    let menu: Vec<str> = []
+    for i in 0..10 { menu.push("  { \"title\": \"Section $i\", \"url\": \"/docs/section-$i/\" }") }
+    files.push(file("_data/menu.json", "[\n${std.text.join(menu, ",\n")}\n]\n"))
+
+    let rng = std.rand.seeded(1)
+    let products: Vec<str> = []
+    for i in 0..1000 {
+        products.push("  { \"id\": $i, \"name\": \"Product $i\", \"price\": ${rng.below(900) + 10}.5, \"category\": \"${word(mut rng)}\" }")
+    }
+    files.push(file("_data/products.json", "[\n${std.text.join(products, ",\n")}\n]\n"))
+
+    for i in 0..count {
+        let text = "---\ntitle: Page $i\ndate: ${date(i)}\ntags: [tag-${i % 20}, tag-${i % 7 + 20}]\n---\n# {{ title }}\n\n"
+        for part in 0..4 {
+            text.push("## ${sentence(mut rng, 4)}\n\n")
+            for _ in 0..2 {
+                let other = rng.below(count)
+                text.push("${sentence(mut rng, 70)} See [page $other](/docs/page-${digits(other, 4)}/) and **${word(mut rng)}**.\n\n")
+            }
+            for _ in 0..3 { text.push("- ${sentence(mut rng, 8)}\n") }
+            text.push("\n```text\n${sentence(mut rng, 12)}\n```\n\n")
+        }
+        files.push(File { path: "_content/docs/page-${digits(i, 4)}.md", text })
+    }
+    for i in 0..100 {
+        let css: str = ""
+        let js: str = ""
+        for line in 0..40 {
+            css.push(".c$i-$line { color: #${digits(rng.below(1000000), 6)}; margin: ${rng.below(20)}px; }\n")
+            js.push("export function f${i}_$line(x) { return x * ${rng.below(1000)} + ${rng.below(1000)}; }\n")
+        }
+        files.push(File { path: "_content/assets/css/style-${digits(i, 3)}.css", text: css })
+        files.push(File { path: "_content/assets/js/script-${digits(i, 3)}.js", text: js })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// blog
+
+priv fn blog_site() -> Vec<File> {
+    let posts: u64 = 500
+    let files: Vec<File> = [
+        file("_data/site.yml", "title: Blog\nurl: https://example.com\nauthor: Ada\n"),
+        file("_data/layout.yml", "base.html\n"),
+        file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }} | {{ site.title }}</title></head><body>{{ content }}</body></html>\n"),
+        file("_includes/post.html", r#"---
+layout: base.html
+---
+<article><h1>{{ title }}</h1><p>{{ content | reading_time }} min</p>{{ content }}</article>
+{%- assign topics = tags | terms: "tags" %}{% for t in topics %}<a href="/tags/{{ t.slug }}/">{{ t.label }}</a> {% endfor %}
+{%- assign newer = collections.post | next_item %}{% if newer %}<a href="{{ newer.url }}">{{ newer.data.title }}</a>{% endif %}
+{%- assign older = collections.post | previous_item %}{% if older %}<a href="{{ older.url }}">{{ older.data.title }}</a>{% endif %}
+{%- assign related = collections | related: 3 %}{% for post in related %}<a href="{{ post.url }}">{{ post.data.title }}</a>{% endfor %}
+"#),
+        file("_includes/post-list.html", r#"{%- for post in posts %}<article><h2><a href="{{ post.url }}">{{ post.data.title }}</a></h2>{{ post | excerpt }}</article>{% endfor %}
+{% if pagination.page.next %}<a href="{{ pagination.page.next.href }}">Next</a>{% endif %}
+"#),
+        file("_content/posts/posts.yml", "layout: post.html\ncollection: post\n"),
+        file("_content/blog.html", "---\ntitle: Blog\npagination: { data: collections.post, size: 10, reverse: true, alias: posts }\n---\n{% include 'post-list.html' %}"),
+        file("_content/tag.html", "---\ntitle: \"{{ pagination.group.label }}\"\npagination: { data: collections.post, by: tags, size: 10, reverse: true, alias: posts }\npermalink: /tags/{{ pagination.group.slug }}/\n---\n{% include 'post-list.html' %}"),
+        file("_content/tags.html", "---\ntitle: Tags\n---\n{% assign tags = collections.post | group_by: 'tags' %}{% for t in tags %}<a href=\"/tags/{{ t.slug }}/\">{{ t.label }}</a> {{ t.size }} {% endfor %}"),
+        file("_content/archive.html", "---\ntitle: \"{{ pagination.group.name }}\"\npagination: { data: collections.post, by: date, format: '%Y/%m', reverse: true }\n---\n{% for post in pagination.items %}<a href=\"{{ post.url }}\">{{ post.data.title }}</a>{% endfor %}"),
+        file("_content/feed.xml.liquid", "{{ collections.post | feed: 'atom', content: 'full' }}"),
+        file("_content/tag-feed.xml.liquid", "---\npagination: { data: collections.post, by: tags }\npermalink: /tags/{{ pagination.group.slug }}/feed.xml\n---\n{{ pagination.items | feed: 'rss' }}"),
+    ]
+    let rng = std.rand.seeded(2)
+    for i in 0..posts {
+        let text = "---\ntitle: Post $i\ndate: ${date(i)}\ntags: [tag-${rng.below(50)}, tag-${rng.below(50) + 50}]\n---\n${sentence(mut rng, 40)}\n\n<!-- more -->\n\n"
+        for part in 0..6 {
+            text.push("## Part $part\n\n${sentence(mut rng, 70)} [link](/posts/post-${digits(rng.below(posts), 4)}/)\n\n")
+        }
+        files.push(File { path: "_content/posts/post-${digits(i, 4)}.md", text })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// markdown
+
+priv fn markdown_site() -> Vec<File> {
+    let files: Vec<File> = [
+        file("_data/layout.yml", "base.html\n"),
+        file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }}</title></head><body>{{ content }}</body></html>\n"),
+    ]
+    let rng = std.rand.seeded(3)
+    for i in 0..300 {
+        let text = "---\ntitle: Page $i\n---\n# Page $i\n\n"
+        for part in 0..3 {
+            text.push("## ${sentence(mut rng, 4)}\n\n${sentence(mut rng, 30)} *${word(mut rng)}* and **${word(mut rng)}** with `${word(mut rng)}()`, ~~${word(mut rng)}~~, https://example.com/${word(mut rng)} and a note[^$part].\n\n")
+            text.push("| Name | Kind | Number | Text |\n| --- | :---: | ---: | --- |\n")
+            for row in 0..8 { text.push("| `${word(mut rng)}` | ${word(mut rng)} | ${rng.below(1000)} | ${sentence(mut rng, 6)} |\n") }
+            text.push("\n- ${sentence(mut rng, 8)}\n  - ${sentence(mut rng, 6)}\n  - ${sentence(mut rng, 6)}\n- [x] ${sentence(mut rng, 5)}\n- [ ] ${sentence(mut rng, 5)}\n\n")
+            text.push("1. ${sentence(mut rng, 8)}\n\n   ${sentence(mut rng, 12)}\n\n2. ${sentence(mut rng, 8)}\n\n")
+            text.push("> ${sentence(mut rng, 14)}\n> ${sentence(mut rng, 10)}\n\n")
+            text.push("> [!TIP]\n> ${sentence(mut rng, 12)}\n\n:::note[${word(mut rng)}]\n${sentence(mut rng, 14)}\n:::\n\n")
+            text.push("::::tabs\n:::tab[One]\n${sentence(mut rng, 8)}\n:::\n:::tab[Two]\n${sentence(mut rng, 8)}\n:::\n::::\n\n")
+            text.push("<details><summary>${word(mut rng)}</summary>\n\n${sentence(mut rng, 10)}\n\n</details>\n\n")
+            text.push("![${word(mut rng)}](/images/${word(mut rng)}.png \"${word(mut rng)}\") and [${word(mut rng)}][ref$part].\n\n")
+            text.push("[ref$part]: https://example.com/${word(mut rng)} \"${word(mut rng)}\"\n[^$part]: ${sentence(mut rng, 9)}\n\n")
+        }
+        files.push(File { path: "_content/page-${digits(i, 3)}.md", text })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// code
+
+priv fn code_sample(language: str, n: u64) -> str {
+    match language {
+        "csharp" => "namespace Sample.Part$n;\n\n/// <summary>Reads item $n.</summary>\npublic sealed class Reader$n(string path) : IDisposable\n{\n    private readonly List<int> _items = [1, 2, $n];\n\n    public async Task<string?> ReadAsync(CancellationToken token = default)\n    {\n        var text = await File.ReadAllTextAsync(path, token); // all of it\n        return text.Length > $n ? text[..$n] : null;\n    }\n\n    public void Dispose() => _items.Clear();\n}\n",
+        "typescript" => "import { read } from './part-$n.js';\n\nexport interface Item$n { id: number; name?: string }\n\nexport async function load$n(ids: readonly number[]): Promise<Item$n[]> {\n  const found = new Map<number, Item$n>();\n  for (const id of ids) {\n    const text = await read(`/items/$${id}.json`); // one request\n    found.set(id, { id, name: text.trim() || undefined });\n  }\n  return [...found.values()].filter((item) => item.id !== $n);\n}\n",
+        "python" => "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Item$n:\n    \"\"\"One item of part $n.\"\"\"\n    name: str\n    size: int = $n\n\n    def label(self, prefix: str = \"item\") -> str:\n        if self.size > ${n + 10}:\n            return f\"{prefix}-{self.name.lower()}-{self.size:04d}\"\n        return prefix  # no number\n",
+        "html" => "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <title>Part $n</title>\n    <style>.part-$n { margin: 0 auto; color: #1f883d; }</style>\n  </head>\n  <body class=\"part-$n\" data-id=\"$n\">\n    <!-- the list -->\n    <ul>\n      <li><a href=\"/items/$n/\">Item $n</a></li>\n    </ul>\n    <script>document.body.dataset.ready = String($n);</script>\n  </body>\n</html>\n",
+        "css" => ":root { --gap-$n: ${n % 9}px; }\n\n.card-$n > .title:hover::before {\n  content: \"$n\";\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  background: linear-gradient(90deg, #fff 0%, rgb(0 0 0 / 20%) 100%);\n}\n\n@media (min-width: ${400 + n}px) {\n  .card-$n { padding: calc(var(--gap-$n) * 2) !important; }\n}\n",
+        "json" => "{\n  \"name\": \"part-$n\",\n  \"version\": \"1.$n.0\",\n  \"private\": true,\n  \"files\": [\"dist\", \"src/$n\"],\n  \"scripts\": { \"build\": \"tsc -p .\", \"test\": \"node --test\" },\n  \"limits\": { \"size\": $n, \"ratio\": 0.$n, \"none\": null }\n}\n",
+        "yaml" => "# Part $n\nname: part-$n\non:\n  push:\n    branches: [main, \"release/$n\"]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: $n\n    steps:\n      - uses: actions/checkout@v7\n      - name: Build\n        run: |\n          make part-$n\n          make test\n",
+        _ => "#!/usr/bin/env bash\nset -euo pipefail\n\n# Build part $n\nfor file in src/part-$n/*.txt; do\n  name=\"$$(basename \"$$file\" .txt)\"\n  if [[ -f \"out/$$name\" && $n -gt 3 ]]; then\n    echo \"skip $${name}\" >&2\n    continue\n  fi\n  sort -u \"$$file\" | grep -v '^#' > \"out/$$name\"\ndone\n",
+    }
+}
+
+priv fn code_site() -> Vec<File> {
+    let files: Vec<File> = [
+        file("bouze.yml", r#"steps:
+  pages: { inputs: "_content/**", uses: frontmatter }
+  permalink: { needs: pages, uses: permalink, with: { root: _content } }
+  markdown: { needs: permalink, uses: markdown }
+  highlight: { needs: markdown, uses: highlight, with: { themes: [github-dark, github-light], stylesheet: code.css } }
+  layout: { needs: highlight, uses: layout }
+  write: { needs: layout, uses: write }
+"#),
+        file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }}</title></head><body>{{ content }}</body></html>\n"),
+    ]
+    let languages = ["csharp", "typescript", "python", "html", "css", "json", "yaml", "bash"]
+    let rng = std.rand.seeded(4)
+    for i in 0..60 {
+        let text = "---\ntitle: Page $i\nlayout: base.html\n---\n# Page $i\n\n"
+        for k in 0..4 {
+            let language = languages[(i + k * 3) % 8]
+            let options = match k { 1 => " title=\"part-$i\" {2-3}", 2 => " showLineNumbers", _ => "" }
+            text.push("${sentence(mut rng, 20)}\n\n```$language$options\n${code_sample(language, i * 4 + k)}```\n\n")
+        }
+        files.push(File { path: "_content/page-${digits(i, 3)}.md", text })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// markup
+
+priv fn markup_site() -> Vec<File> {
+    let files: Vec<File> = [
+        file("bouze.yml", "markdown: { math: true, mermaid: true, graphviz: true, charts: true }\n"),
+        file("_data/layout.yml", "base.html\n"),
+        file("_includes/base.html", "<!doctype html><html lang=\"en\"><head><title>{{ title }}</title></head><body>{{ content }}</body></html>\n"),
+    ]
+    for i in 0..200 {
+        let text = "---\ntitle: Page $i\n---\n# Page $i\n\n"
+        text.push("The energy $$E_{$i}=mc^2$$ of the particle, and $$x_{$i} \\in \\mathbb{R}$$ for $$5 or $$10.\n\n")
+        text.push("$$$$\n\\int_0^\\infty e^{-${i}x^2}\\,dx = \\frac{1}{2}\\sqrt{\\frac{\\pi}{$i}}\n$$$$\n\n")
+        text.push("$$$$\n\\begin{pmatrix} a & b \\\\ c & $i \\end{pmatrix}\n$$$$\n\n")
+        text.push("```math\n\\sum_{n=$i}^\\infty \\frac{1}{n^2} \\le \\frac{\\pi^2}{6}\n```\n\n")
+        text.push(match i % 6 {
+            0 => "```mermaid\nflowchart LR\n  A[Commit $i] --> B{Tests}\n  B -->|pass| C[Release]\n  B -->|fail| D[Fix]\n  D --> A\n```\n",
+            1 => "```mermaid\nsequenceDiagram\n  Client->>Server: GET /$i\n  Server->>Database: query\n  Database-->>Server: rows\n  Server-->>Client: 200\n```\n",
+            2 => "```mermaid\nclassDiagram\n  Animal <|-- Duck$i\n  Animal : +int age\n  class Duck$i {\n    +swim()\n  }\n```\n",
+            3 => "```mermaid\nstateDiagram-v2\n  [*] --> Idle$i\n  Idle$i --> Running : start\n  Running --> [*]\n```\n",
+            4 => "```dot\ndigraph G$i {\n  rankdir=LR;\n  a -> b [label=\"$i\"];\n  b -> c;\n  a -> c;\n}\n```\n",
+            _ => "```chart\ntype: bar\ntitle: Part $i\nlabels: [one, two, three]\nseries:\n  - name: Time\n    values: [$i, 20, 30]\n```\n",
+        })
+        files.push(File { path: "_content/page-${digits(i, 3)}.md", text })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// checks
+
+priv fn checks_site() -> Vec<File> {
+    let count: u64 = 400
+    let files: Vec<File> = [
+        file("bouze.yml", r#"site: { url: https://example.org }
+steps:
+  pages: { inputs: "_content/**", uses: frontmatter, with: { require: [title] } }
+  permalink: { needs: pages, uses: permalink, with: { root: _content } }
+  check-markdown: { needs: permalink, uses: check-markdown }
+  markdown: { needs: check-markdown, uses: markdown }
+  headings: { needs: markdown, uses: headings, with: { anchors: true } }
+  check-code: { needs: headings, uses: check-code }
+  layout: { needs: check-code, uses: layout }
+  links: { needs: layout, uses: links }
+  redirects: { needs: layout, uses: redirects, with: { data: _data/redirects.yml, manifest: redirects.json } }
+  check-links: { needs: [links, redirects], uses: check-links }
+  search: { needs: links, uses: minisearch }
+  sitemap: { needs: links, uses: sitemap }
+  write: { needs: [links, redirects, search, sitemap], uses: write }
+"#),
+        file("_includes/base.html", r##"<!doctype html>
+<html lang="en"><head><title>{{ title }}</title></head>
+<body><nav>{% for item in toc %}<a href="#{{ item.id }}">{{ item.text }}</a>{% endfor %}</nav><main>{{ content }}</main></body></html>
+"##),
+    ]
+    let rules: str = ""
+    for i in 0..200 { rules.push("- from: /old/page-$i/\n  to: /docs/page-${digits(i, 3)}/\n") }
+    files.push(File { path: "_data/redirects.yml", text: rules })
+    let rng = std.rand.seeded(6)
+    for i in 0..count {
+        let text = "---\ntitle: Page $i\ndescription: ${sentence(mut rng, 12)}\nlayout: base.html\n---\n# Page $i\n\n"
+        for part in 0..5 {
+            text.push("## Part $part\n\n${sentence(mut rng, 50)}\n\n")
+            for _ in 0..4 {
+                text.push("- [${word(mut rng)}](/docs/page-${digits(rng.below(count), 3)}/#part-${rng.below(5)}): ${sentence(mut rng, 6)}\n")
+            }
+            text.push("\n")
+        }
+        text.push("```yaml\nname: part-$i\nitems: [1, 2, $i]\n```\n\n```json\n{ \"id\": $i, \"name\": \"${word(mut rng)}\" }\n```\n")
+        files.push(File { path: "_content/docs/page-${digits(i, 3)}.md", text })
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// liquid
+
+priv fn liquid_site() -> Vec<File> {
+    let files: Vec<File> = [
+        file("_includes/card.liquid", r#"<div class="card {{ kind | default: 'plain' }}"><h3>{{ item.name | upcase }}</h3><p>{{ item.text | truncatewords: 8 }}</p>{% if item.sale %}<b>{{ item.price | times: 0.8 | round: 2 }}</b>{% else %}{{ item.price }}{% endif %}</div>"#),
+    ]
+    let rng = std.rand.seeded(7)
+    let items: str = ""
+    for i in 0..100 {
+        items.push("- { name: ${word(mut rng)}-$i, group: ${word(mut rng)}, price: ${rng.below(900) + 10}, sale: ${i % 3 == 0}, date: ${date(i)}, text: \"${sentence(mut rng, 16)}\" }\n")
+    }
+    files.push(File { path: "_data/items.yml", text: items })
+    for i in 0..100 {
+        files.push(File { path: "_content/page-${digits(i, 3)}.html", text: "---\ntitle: Page $i\n---\n{%- assign first = $i %}\n${LIQUID_PAGE}" })
+    }
+    files
+}
+
+priv const LIQUID_PAGE: str = r#"<h1>{{ title | append: " of " | append: items.size }}</h1>
+{%- assign sorted = items | sort: "price" %}
+{%- assign sale = items | where: "sale", true %}
+{%- capture names %}{% for item in sale %}{{ item.name }}{% unless forloop.last %}, {% endunless %}{% endfor %}{% endcapture %}
+<p>{{ names | replace: "-", " " | split: ", " | reverse | join: "; " | escape }}</p>
+<ol>
+{%- for item in sorted limit: 40 offset: first %}
+  {%- case item.group %}
+    {%- when "action", "build", "cache" %}{% assign kind = "first" %}
+    {%- when "deploy", "engine" %}{% assign kind = "second" %}
+    {%- else %}{% assign kind = "other" %}
+  {%- endcase %}
+  <li class="{{ kind }} {% cycle 'odd', 'even' %}">{{ forloop.index }}/{{ forloop.length }} {{ item.date | date: "%d %B %Y" }} {{ item.name | slice: 0, 6 | capitalize }} {{ item.price | plus: first | modulo: 7 }}</li>
+{%- endfor %}
+</ol>
+{%- for item in items limit: 20 %}{% render 'card', item: item, kind: 'small' %}{% endfor %}
+{%- assign groups = items | map: "group" | uniq | sort %}
+<p>{% for group in groups %}{% if group contains "a" and group != "data" %}{{ group | url_encode }} {% endif %}{% endfor %}</p>
+"#
+
+// ---------------------------------------------------------------------------------------------------------------------
+// data
+
+priv fn data_site() -> Vec<File> {
+    let count: u64 = 2000
+    let rng = std.rand.seeded(8)
+    let yaml: str = ""
+    let json: Vec<str> = []
+    let toml: str = ""
+    let csv = "id,name,group,price,text\n"
+    let xml = "<items>\n"
+    for i in 0..count {
+        let name = "${word(mut rng)}-$i"
+        let group = word(mut rng)
+        let price = rng.below(900) + 10
+        let text = sentence(mut rng, 10)
+        yaml.push("- id: $i\n  name: $name\n  group: $group\n  price: $price\n  tags: [one, two]\n  text: \"$text\"\n")
+        json.push("  { \"id\": $i, \"name\": \"$name\", \"group\": \"$group\", \"price\": $price, \"tags\": [\"one\", \"two\"], \"text\": \"$text\" }")
+        toml.push("[[items]]\nid = $i\nname = \"$name\"\ngroup = \"$group\"\nprice = $price\ntags = [\"one\", \"two\"]\ntext = \"$text\"\n\n")
+        csv.push("$i,$name,$group,$price,\"$text\"\n")
+        xml.push("  <item id=\"$i\"><name>$name</name><group>$group</group><price>$price</price><text>$text</text></item>\n")
+    }
+    xml.push("</items>\n")
+    let page = "---\ntitle: Data\n---\n<p>{{ fromyaml.size }} {{ fromjson.size }} {{ fromtoml.items.size }} {{ fromcsv.size }}</p>\n<ul>{% for item in fromyaml limit: 50 %}<li>{{ item.name }} {{ item.price }}</li>{% endfor %}</ul>\n"
+    [
+        File { path: "_data/fromyaml.yml", text: yaml },
+        File { path: "_data/fromjson.json", text: "[\n${std.text.join(json, ",\n")}\n]\n" },
+        File { path: "_data/fromtoml.toml", text: toml },
+        File { path: "_data/fromcsv.csv", text: csv },
+        File { path: "_data/fromxml.xml", text: xml },
+        File { path: "_content/index.html", text: page },
+    ]
+}
