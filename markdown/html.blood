@@ -1,0 +1,395 @@
+namespace bouze
+
+/// The HTML of Markdown text: CommonMark, and the tables, task lists, deleted text, and links of GitHub.
+/// The package `md` reads the text. Its own HTML changes `<script>` and eight more elements to text, so we write the HTML
+/// here. HTML in the Markdown text stays as it is.
+pub fn render_markdown_basic(src: str) -> str {
+    // CommonMark replaces U+0000
+    if src.contains("\0") { return render_markdown_basic(src.replace("\0", "\u{FFFD}")) }
+    let w = MdWriter {
+        out: Vec.with_capacity(src.len() + src.len() / 4 + 64),
+        tags: [],
+        in_link: false,
+        image_depth: 0,
+        image_title: [],
+        cells: [],
+    }
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        w.write_blocks(batch, mut inlines)
+    }
+    w.out.into_str_lossy()
+}
+
+priv struct MdWriter {
+    out: Vec<u8>,
+    /// The open `<em>`, `<strong>`, and `<del>`.
+    tags: Vec<md.Tag>,
+    in_link: bool,
+    /// More than 0 in the description of an image, which becomes the text of `alt`.
+    image_depth: u64,
+    /// The attribute `title` of the image, which comes after `alt`.
+    image_title: Vec<u8>,
+    /// The cells of a table row.
+    cells: Vec<md.Span>,
+}
+
+priv fn MdWriter.write_blocks(mut w: MdWriter, batch: md.Batch, mut inlines: md.Inlines) {
+    let events = batch.events
+    for i in 0..events.len {
+        let last_in_item = i + 1 >= events.len || events[i + 1] is .EndItem | .EndList { .. }
+        match events[i] {
+            .Quote { count } => w.write_times(count, b"<blockquote>\n")
+            .EndQuote { count } => w.write_times(count, b"</blockquote>\n")
+            .Item { kind, position, task } => {
+                if position is .First { .. } {
+                    match kind {
+                        .Bullet => w.out.push_bytes(b"<ul>\n")
+                        .Ordered { start: 1 } => w.out.push_bytes(b"<ol>\n")
+                        .Ordered { start } => {
+                            w.out.push_bytes(b"<ol start=\"")
+                            w.out.push_u64(start)
+                            w.out.push_bytes(b"\">\n")
+                        }
+                    }
+                }
+                w.out.push_bytes(b"<li>")
+                let para_next = !last_in_item && events[i + 1] is .Para { .. }
+                if !last_in_item && !para_next { w.out.push('\n') }
+                // The checkbox is in the paragraph of the item
+                if !para_next || md.is_tight_para(events, i + 1) { w.write_checkbox(task) }
+            }
+            .EndItem => w.out.push_bytes(b"</li>\n")
+            .EndList { kind: .Bullet, count } => w.write_times(count, b"</li>\n</ul>\n")
+            .EndList { count, .. } => w.write_times(count, b"</li>\n</ol>\n")
+            .Heading { level, text } => {
+                let digit = '0' + level.to_u8()
+                w.out.push_bytes(b"<h")
+                w.out.push(digit)
+                w.out.push('>')
+                inlines.parse(text.slice(batch.text)) { ev => w.write_inline(ev) }
+                w.out.push_bytes(b"</h")
+                w.out.push(digit)
+                w.out.push_bytes(b">\n")
+            }
+            .Para { text, .. } => {
+                if md.is_tight_para(events, i) {
+                    inlines.parse(text.slice(batch.text)) { ev => w.write_inline(ev) }
+                    if !last_in_item { w.out.push('\n') }
+                } else {
+                    w.out.push_bytes(b"<p>")
+                    if i > 0 && events[i - 1] is .Item { task, .. } { w.write_checkbox(task) }
+                    inlines.parse(text.slice(batch.text)) { ev => w.write_inline(ev) }
+                    w.out.push_bytes(b"</p>\n")
+                }
+            }
+            .Rule => w.out.push_bytes(b"<hr />\n")
+            .Code { info, text } => {
+                w.out.push_bytes(b"<pre><code")
+                let lang = code_language(info.slice(batch.text))
+                if !lang.is_empty() {
+                    w.out.push_bytes(b" class=\"language-")
+                    push_md_text(mut w.out, std.bytes.of_str(lang))
+                    w.out.push('"')
+                }
+                w.out.push('>')
+                push_md_text(mut w.out, text.slice(batch.text))
+                w.out.push_bytes(b"</code></pre>\n")
+            }
+            .Raw { text } => w.out.push_bytes(text.slice(batch.text))
+            .Table { text, layout } => {
+                w.write_table(text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut inlines)
+            }
+        }
+    }
+}
+
+/// True for a character that `\` can escape.
+priv fn is_md_punctuation(b: u8) -> bool {
+    b > ' ' && b < 0x7Fu8 && !std.text.is_ascii_alnum(b)
+}
+
+/// The first word after a code fence, with its escapes and character references decoded.
+priv fn code_language(info: [u8]) -> str {
+    let text: Vec<u8> = Vec.with_capacity(info.len)
+    let i: u64 = 0
+    while i < info.len {
+        if info[i] == '&' && push_md_reference(mut text, info, i) is .Some(end) {
+            i = end
+            continue
+        }
+        if info[i] == '\\' && i + 1 < info.len && is_md_punctuation(info[i + 1]) { i = i + 1 }
+        text.push(info[i])
+        i = i + 1
+    }
+    for word in text.into_str_lossy().split_whitespace() { return word.clone() }
+    ""
+}
+
+/// Write the text of the character reference at `at`, for example `&amp;` or `&#8212;`. The result is the position after the
+/// reference. There is no result for a reference that CommonMark does not know, or that has no `;`.
+priv fn push_md_reference(mut out: Vec<u8>, text: [u8], at: u64) -> Option<u64> {
+    let buf: [u8; 6] = [0; 6]
+    let i = at + 1
+    if i < text.len && text[i] == '#' {
+        let hex = i + 1 < text.len && (text[i + 1] == 'x' || text[i + 1] == 'X')
+        let first = if hex { i + 2 } else { i + 1 }
+        let base: u32 = if hex { 16 } else { 10 }
+        let last = first + (if hex { 6 } else { 7 })
+        let code: u32 = 0
+        i = first
+        while i < text.len && i < last && std.enc.HEX_VALUES[text[i].to_u64()].to_u32() < base {
+            code = code * base + std.enc.HEX_VALUES[text[i].to_u64()].to_u32()
+            i = i + 1
+        }
+        if i == first || i >= text.len || text[i] != ';' { return .None }
+        // U+0000 and numbers that are not a character give U+FFFD
+        if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { code = 0xFFFD }
+        let len = std.bytes.encode_utf8_at(mut buf, 0, code) ?? 0
+        out.push_bytes(buf[0..len])
+        return .Some(i + 1)
+    }
+    while i < text.len && std.text.is_ascii_alnum(text[i]) { i = i + 1 }
+    if i >= text.len || text[i] != ';' { return .None }
+    let len = html.named_entity_into(text[at + 1..i], mut buf)
+    if len == 0 { return .None }
+    out.push_bytes(buf[0..len])
+    .Some(i + 1)
+}
+
+priv fn MdWriter.write_times(mut w: MdWriter, count: u64, tags: [u8]) {
+    for _ in 0..count { w.out.push_bytes(tags) }
+}
+
+priv fn MdWriter.write_checkbox(mut w: MdWriter, task: md.TaskState) {
+    match task {
+        .None => ()
+        .Checked => w.out.push_bytes(b"<input checked=\"\" disabled=\"\" type=\"checkbox\"> ")
+        _ => w.out.push_bytes(b"<input disabled=\"\" type=\"checkbox\"> ")
+    }
+}
+
+priv fn MdWriter.write_table(mut w: MdWriter, text: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) {
+    w.out.push_bytes(b"<table>\n<thead>\n<tr>\n")
+    for col in columns {
+        w.write_cell(b"th", col.align, col.cell.slice(text), mut inlines)
+    }
+    w.out.push_bytes(b"</tr>\n</thead>\n")
+    if body < text.len {
+        w.out.push_bytes(b"<tbody>\n")
+        let at = body
+        while at < text.len {
+            let end = std.bytes.find_byte(text, at, text.len, '\n')
+            let row = text[at..end]
+            md.split_table_row(row, mut w.cells)
+            w.out.push_bytes(b"<tr>\n")
+            for i in 0..columns.len {
+                // A row can have fewer cells than the header
+                let cell = if i < w.cells.len() { w.cells[i] } else { md.Span { start: 0, end: 0 } }
+                w.write_cell(b"td", columns[i].align, cell.slice(row), mut inlines)
+            }
+            w.out.push_bytes(b"</tr>\n")
+            at = end + 1
+        }
+        w.out.push_bytes(b"</tbody>\n")
+    }
+    w.out.push_bytes(b"</table>\n")
+}
+
+priv fn MdWriter.write_cell(mut w: MdWriter, name: [u8], align: md.Align, cell: [u8], mut inlines: md.Inlines) {
+    w.out.push('<')
+    w.out.push_bytes(name)
+    match align {
+        .None => ()
+        .Left => w.out.push_bytes(b" style=\"text-align: left;\"")
+        .Right => w.out.push_bytes(b" style=\"text-align: right;\"")
+        .Center => w.out.push_bytes(b" style=\"text-align: center;\"")
+    }
+    w.out.push('>')
+    inlines.parse_cell(cell) { ev => w.write_inline(ev) }
+    w.out.push_bytes(b"</")
+    w.out.push_bytes(name)
+    w.out.push_bytes(b">\n")
+}
+
+priv fn MdWriter.write_inline(mut w: MdWriter, ev: md.Inline) {
+    if w.image_depth > 0 {
+        w.write_alt(ev)
+        return
+    }
+    match ev {
+        .Text { text } => push_md_text(mut w.out, text)
+        .Code { text } => {
+            w.out.push_bytes(b"<code>")
+            push_md_text(mut w.out, text)
+            w.out.push_bytes(b"</code>")
+        }
+        .Html { text } => w.out.push_bytes(text)
+        .Autolink { text, .. } if w.in_link => push_md_text(mut w.out, text)
+        .Autolink { kind, text, .. } => {
+            w.out.push_bytes(b"<a href=\"")
+            match kind {
+                .Email => w.out.push_bytes(b"mailto:")
+                .Www => w.out.push_bytes(b"http://")
+                _ => ()
+            }
+            push_md_url(mut w.out, text)
+            w.out.push_bytes(b"\">")
+            push_md_text(mut w.out, text)
+            w.out.push_bytes(b"</a>")
+        }
+        .Open { tag } => {
+            if !w.is_in_strong(tag) {
+                match tag {
+                    .Em => w.out.push_bytes(b"<em>")
+                    .Strong => w.out.push_bytes(b"<strong>")
+                    .Del => w.out.push_bytes(b"<del>")
+                }
+            }
+            w.tags.push(tag)
+        }
+        .Close { tag } => {
+            let _ = w.tags.try_pop()
+            if !w.is_in_strong(tag) {
+                match tag {
+                    .Em => w.out.push_bytes(b"</em>")
+                    .Strong => w.out.push_bytes(b"</strong>")
+                    .Del => w.out.push_bytes(b"</del>")
+                }
+            }
+        }
+        .Link { dest, title, .. } => {
+            w.out.push_bytes(b"<a href=\"")
+            push_md_url(mut w.out, dest)
+            w.out.push('"')
+            if title is .Some(t) { push_md_title(mut w.out, t) }
+            w.out.push('>')
+            w.in_link = true
+        }
+        .EndLink => {
+            w.out.push_bytes(b"</a>")
+            w.in_link = false
+        }
+        .Image { dest, title, .. } => {
+            w.out.push_bytes(b"<img src=\"")
+            push_md_url(mut w.out, dest)
+            w.out.push_bytes(b"\" alt=\"")
+            if title is .Some(t) { push_md_title(mut w.image_title, t) }
+            w.image_depth = 1
+        }
+        .EndImage => ()
+        .Break { kind: .Hard } => w.out.push_bytes(b"<br />\n")
+        .Break { .. } => w.out.push('\n')
+    }
+}
+
+/// Write the text of an image description, without its elements.
+priv fn MdWriter.write_alt(mut w: MdWriter, ev: md.Inline) {
+    match ev {
+        .Text { text } => push_md_text(mut w.out, text)
+        .Code { text } => push_md_text(mut w.out, text)
+        .Html { text } => push_md_text(mut w.out, text)
+        .Autolink { text, .. } => push_md_text(mut w.out, text)
+        .Break { .. } => w.out.push(' ')
+        .Image { .. } => w.image_depth = w.image_depth + 1
+        .EndImage => {
+            w.image_depth = w.image_depth - 1
+            if w.image_depth == 0 {
+                w.out.push('"')
+                w.out.push_bytes(w.image_title.view_of())
+                w.image_title.clear()
+                w.out.push_bytes(b" />")
+            }
+        }
+        _ => ()
+    }
+}
+
+/// True if `tag` is `<strong>` directly in `<strong>`: `****text****` gives only one element, as on GitHub.
+priv fn MdWriter.is_in_strong(w: MdWriter, tag: md.Tag) -> bool {
+    tag is .Strong && w.tags.len() > 0 && w.tags[w.tags.len() - 1] is .Strong
+}
+
+priv const MD_TEXT_ESCAPES: std.bytes.ByteSet = std.bytes.ByteSet.of(b"&<>\"")
+
+/// Write `text` with `&`, `<`, `>`, and `"` as character references.
+priv fn push_md_text(mut out: Vec<u8>, text: [u8]) {
+    let at: u64 = 0
+    while MD_TEXT_ESCAPES.find_first(text, at) is .Some(hit) {
+        out.push_bytes(text[at..hit])
+        match text[hit] {
+            '&' => out.push_bytes(b"&amp;")
+            '<' => out.push_bytes(b"&lt;")
+            '>' => out.push_bytes(b"&gt;")
+            _ => out.push_bytes(b"&quot;")
+        }
+        at = hit + 1
+    }
+    out.push_bytes(text[at..text.len])
+}
+
+priv fn push_md_title(mut out: Vec<u8>, title: [u8]) {
+    out.push_bytes(b" title=\"")
+    push_md_text(mut out, title)
+    out.push('"')
+}
+
+/// The bytes of an address that do not change.
+priv const MD_URL_BYTES: std.bytes.ByteSet =
+    std.bytes.ByteSet.of(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+!*(),%#@?=;:/$~")
+
+/// Write an address with percent-encoding. A `%` in the address stays as it is.
+priv fn push_md_url(mut out: Vec<u8>, url: [u8]) {
+    let at: u64 = 0
+    while MD_URL_BYTES.find_first_not(url, at) is .Some(hit) {
+        out.push_bytes(url[at..hit])
+        let b = url[hit]
+        if b == '&' {
+            out.push_bytes(b"&amp;")
+        } else if b == '\'' {
+            out.push_bytes(b"&#x27;")
+        } else {
+            out.push('%')
+            out.push(std.enc.hex_digit_in(b.to_u64() >> 4, .Upper))
+            out.push(std.enc.hex_digit_in(b.to_u64(), .Upper))
+        }
+        at = hit + 1
+    }
+    out.push_bytes(url[at..url.len])
+}
+
+test "HTML in Markdown stays as it is" {
+    for name in ["script", "style", "iframe", "textarea", "title", "xmp", "noembed", "noframes", "plaintext"] {
+        let block = "<$name class=\"x\">\na && b\n</$name>\n"
+        assert render_markdown_basic(block) == block
+        assert render_markdown_basic("one <$name>two</$name> three") == "<p>one <$name>two</$name> three</p>\n"
+        assert render_markdown_basic("`<$name>`\n\n    <$name>") == "<p><code>&lt;$name&gt;</code></p>\n<pre><code>&lt;$name&gt;\n</code></pre>\n"
+    }
+}
+
+test "the HTML of each Markdown element" {
+    let cases: Vec<(str, str)> = [
+        ("# a *b*\nc  \nd\\\ne\nf", "<h1>a <em>b</em></h1>\n<p>c<br />\nd<br />\ne\nf</p>\n"),
+        ("> a\n>> b\n\n***", "<blockquote>\n<p>a</p>\n<blockquote>\n<p>b</p>\n</blockquote>\n</blockquote>\n<hr />\n"),
+        // Lists: without empty lines, with empty lines, and with a different block in the item
+        ("- a\n- b\n  1. c\n  2. d\n\n3) e", "<ul>\n<li>a</li>\n<li>b\n<ol>\n<li>c</li>\n<li>d</li>\n</ol>\n</li>\n</ul>\n<ol start=\"3\">\n<li>e</li>\n</ol>\n"),
+        ("- a\n\n- b\n\n  c", "<ul>\n<li><p>a</p>\n</li>\n<li><p>b</p>\n<p>c</p>\n</li>\n</ul>\n"),
+        ("-\n- # a", "<ul>\n<li></li>\n<li>\n<h1>a</h1>\n</li>\n</ul>\n"),
+        ("- [ ] a\n- [x] b", "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> b</li>\n</ul>\n"),
+        ("- [x] a\n\n- b", "<ul>\n<li><p><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</p>\n</li>\n<li><p>b</p>\n</li>\n</ul>\n"),
+        // Code, with escapes and character references in the language
+        ("```js title=\"a\"\n<a> && \"b\"\n```", "<pre><code class=\"language-js\">&lt;a&gt; &amp;&amp; &quot;b&quot;\n</code></pre>\n"),
+        ("``` c\\+\\+&#32;x\n```\n~~~ &auml;\\&auml;\n~~~", "<pre><code class=\"language-c++\"></code></pre>\n<pre><code class=\"language-ä&amp;auml;\"></code></pre>\n"),
+        ("``` &amp&notit;&#x41;&#x110000;&#0;&#;&#x;&#12345678;&\n```", "<pre><code class=\"language-&amp;amp&amp;notit;A\u{FFFD}\u{FFFD}&amp;#;&amp;#x;&amp;#12345678;&amp;\"></code></pre>\n"),
+        // Tables: a row can have fewer or more cells than the header
+        ("| a | b | c | d |\n|---|:--|--:|:-:|\n| `1\\|2` |\n| 1 | 2 | 3 | 4 | 5 |", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th style=\"text-align: left;\">b</th>\n<th style=\"text-align: right;\">c</th>\n<th style=\"text-align: center;\">d</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>1|2</code></td>\n<td style=\"text-align: left;\"></td>\n<td style=\"text-align: right;\"></td>\n<td style=\"text-align: center;\"></td>\n</tr>\n<tr>\n<td>1</td>\n<td style=\"text-align: left;\">2</td>\n<td style=\"text-align: right;\">3</td>\n<td style=\"text-align: center;\">4</td>\n</tr>\n</tbody>\n</table>\n"),
+        ("| a |\n|---|", "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n"),
+        // Addresses
+        ("[a](</é b?x='1'&y=%20> 't \"u\"') [*b*][r]\n\n[r]: /c", "<p><a href=\"/%C3%A9%20b?x=&#x27;1&#x27;&amp;y=%20\" title=\"t &quot;u&quot;\">a</a> <a href=\"/c\"><em>b</em></a></p>\n"),
+        ("<m@a.io> www.a.io/b https://a.io/?c&d [https://a.io](/e)", "<p><a href=\"mailto:m@a.io\">m@a.io</a> <a href=\"http://www.a.io/b\">www.a.io/b</a> <a href=\"https://a.io/?c&amp;d\">https://a.io/?c&amp;d</a> <a href=\"/e\">https://a.io</a></p>\n"),
+        ("![a *b* `c` <br> ![d](e)\nf](/g.png 'h') i", "<p><img src=\"/g.png\" alt=\"a b c &lt;br&gt; d f\" title=\"h\" /> i</p>\n"),
+        ("***a*** ****b**** ~~c~~ &copy; &lt; \\* \u{0}", "<p><em><strong>a</strong></em> <strong>b</strong> <del>c</del> © &lt; * \u{FFFD}</p>\n"),
+    ]
+    for c in cases {
+        assert render_markdown_basic(c.0) == c.1
+    }
+}

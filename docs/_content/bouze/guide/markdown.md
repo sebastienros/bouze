@@ -95,6 +95,16 @@ Standard GitHub Flavored Markdown features work out of the box:
 
 [^1]: Footnote definitions are collected cleanly at the bottom of the rendered article.
 
+## HTML
+
+HTML in a page stays as it is, also `<script>`, `<style>`, and `<iframe>`:
+
+```markdown
+The video: <iframe src="https://example.com/embed/1" title="Video"></iframe>
+```
+
+Bouze does not remove HTML. Use only pages from persons that you trust.
+
 ## Validation with `check-markdown` and `check-code`
 
 Add [`uses: check-markdown`](../reference/steps/check-markdown.md) before `markdown` to catch unclosed fenced code blocks, and [`uses: check-code`](../reference/steps/check-code.md) after `markdown` (before `highlight`) to validate every `json`, `yaml`/`yml`, and `toml` fence on every build. Add `nocheck` to a fence's info string if a snippet is intentionally incomplete.
