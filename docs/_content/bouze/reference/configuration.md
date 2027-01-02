@@ -154,7 +154,7 @@ Step names must start with a lowercase ASCII letter (`a`–`z`), contain only lo
 | `needs` | string or list of strings | none | Upstream step names whose output files and published scopes enter this step. Earlier entries take higher precedence when merging scopes. |
 | `match` | string or list of strings | step default | Glob patterns selecting which incoming virtual files the step transforms. Unmatched files pass through unchanged. |
 | `with` | mapping | `{}` | Step-specific options documented on each step's reference page. |
-| `enabled` | boolean | `true` | Set to `false` to remove the step from the build. A step that needs a removed step gets the `needs` of that step. |
+| `enabled` | `true` or `false` | `true` | Set to `false` to remove the step from the build. A step that needs a removed step gets the `needs` of that step. The Liquid expressions of Douze are not supported and stop the build. |
 
 `match` is evaluated against each file's **current virtual path**. After [permalink](steps/permalink.md) runs, `/_content/guide/intro.md` becomes `/guide/intro/index.md`; after [markdown](steps/markdown.md) runs, it becomes `/guide/intro/index.html`.
 
@@ -249,6 +249,7 @@ The message about an unknown name gives the nearest correct name. If no name is 
 | `unknown field '<field>' in step '<name>'` | Unrecognized field inside a step mapping. |
 | `field '<field>' in step '<name>' is only valid with 'run'` | A step with `uses` has a field that describes a command: `tool`, `mode`, `outputs`, `sources`, `version`, `env`, `cwd`, `timeout`, `stderr`, or `shell`. |
 | `unknown option '<option>' for step '<name>'` | The step in `uses` does not have this option in `with`. |
+| `'enabled' of step '<name>' must be true or false; expressions are not supported` | `enabled` has another value, for example `"vars.og"` or `"false"` in quotation marks. |
 | `step '<name>' needs unknown step '<dep>'` | A `needs` entry references a step name that is not defined. |
 | `step '<name>' cannot depend on itself` | Self-dependency in `needs`. |
 | `step '<name>' has no 'needs' and no 'inputs', so nothing enters it` | Step definition omits `needs` and `inputs`. This error can also occur if a step in its `needs` is disabled. |

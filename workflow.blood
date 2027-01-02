@@ -540,7 +540,8 @@ priv fn parse_steps_section(val: Node, mut steps: Vec<StepDefinition>, mut warni
                 }
                 "outputs" => def.outputs = read_str_or_list(f.value, "outputs", name)?
                 "enabled" => {
-                    if f.value is .Bool(b) { def.enabled = b }
+                    let .Bool(b) = f.value else { fail err("'enabled' of step '$name' must be true or false; expressions are not supported") }
+                    def.enabled = b
                 }
                 _ => {}
             }
@@ -831,5 +832,16 @@ test "errors in the needs and uses of a step stop the build" {
     ] {
         let r = try { load_workflow_yaml(yml, "bouze.yml")? }
         assert r is .Err(e) && e.msg == "bouze.yml: $msg"
+    }
+}
+
+test "a value of enabled other than true and false stops the build" {
+    for value in ["'vars.og == false'", "'false'", "no", "0", "[false]", ""] {
+        let r = try { load_workflow_yaml("steps:\n  md: { inputs: '**', uses: markdown }\n  write:\n    needs: md\n    uses: write\n    enabled: $value\n", "site/bouze.yml")? }
+        assert r is .Err(e) && e.msg == "site/bouze.yml: 'enabled' of step 'write' must be true or false; expressions are not supported"
+    }
+    for (value, count) in [("true", 2u64), ("false", 1u64), ("False", 1u64)] {
+        let loaded = load_workflow_yaml("steps:\n  md: { inputs: '**', uses: markdown }\n  write: { needs: md, uses: write, enabled: $value }\n", "site/bouze.yml")?
+        assert loaded.workflow.steps.len() == count
     }
 }
