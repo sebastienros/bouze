@@ -25,7 +25,7 @@ Run `bouze --print-workflow` to inspect the resolved YAML graph at any time, and
 
 ## Anatomy of `bouze.yml`
 
-A `bouze.yml` file has optional top-level sections `site`, `markdown`, `steps`, and `vars`:
+A `bouze.yml` file has optional top-level sections `site`, `markdown`, and `steps`:
 
 ```yaml title="bouze.yml"
 site:

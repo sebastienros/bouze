@@ -377,7 +377,7 @@ priv fn check_html_code_fences(
                 if yres is .None {
                     err_msg = "invalid yaml fence"
                 } else if meta.contains("bouze.yml") || meta.contains("douze.yml") {
-                    let wf_res = try { validate_workflow_snippet(raw_code, page_path)? }
+                    let wf_res = try { validate_workflow_snippet(raw_code)? }
                     if wf_res is .Err(e) {
                         err_msg = "invalid workflow fence: ${e.msg}"
                     }

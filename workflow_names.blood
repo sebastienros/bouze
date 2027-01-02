@@ -1,0 +1,329 @@
+namespace bouze
+
+/// Names that one mapping of the workflow file can have.
+pub struct KnownNames {
+    /// Names that have an effect.
+    pub used: Vec<str>,
+    /// Names of Douze that have no effect in Bouze. `"name: value"` has the value that Bouze always uses.
+    pub ignored: Vec<str>,
+}
+
+/// The built-in steps of Douze. `step_options` has the steps that Bouze has.
+pub fn builtin_steps() -> Vec<str> {
+    [
+        "data", "frontmatter", "parse", "dotnet-api", "api-pages", "markdown", "html-to-markdown", "headings", "paginate",
+        "permalink", "collect", "localize", "versions", "version-aliases", "replace", "fork", "liquid", "layout", "bundle",
+        "assets", "check-code", "check-markdown", "links", "redirects", "check-links", "minisearch", "sitemap", "wasm", "write",
+        "git", "highlight", "images", "image-map", "pictures", "social-image", "hover-typescript", "hover-csharp", "hover-go",
+    ]
+}
+
+/// The options in `with` of each built-in step that Bouze has.
+/// When a step starts to read an option, move its name from the second list to the first.
+pub fn step_options(uses: str) -> Option<KnownNames> {
+    let (used, ignored): (Vec<str>, Vec<str>) = match uses {
+        "data" => (["scope", "root"], [])
+        "frontmatter" => (["require"], [])
+        "git" => (["date", "ignore-commits", "ignore-authors", "email-hash", "required"], [])
+        "permalink" => (["root"], ["prefix", "index"])
+        "collect" => (["name", "content"], ["sidebar: false"])
+        "paginate" => (["root"], [])
+        "liquid" => (["encode", "protect"], ["template", "permalink", "data", "strict: false"])
+        "check-markdown" => ([], ["disable", "ignore", "errors: fail"])
+        "markdown" => (["extensions"], [])
+        "headings" => (["anchors", "anchor-class", "anchor-label", "anchor-html", "levels"], ["wrapper-class", "skip-classes", "ignore-classes"])
+        "check-code" => (["skip", "errors", "ignore"], ["languages", "aliases", "workflow"])
+        "highlight" => (["themes", "min-contrast", "grammars", "aliases", "markers", "title-from-comment", "copy-terminal-comments", "line-numbers", "tab-width", "stylesheet"], ["templates"])
+        "layout" => ([], ["includes"])
+        "links" => (["base-path"], [])
+        "redirects" => (["data", "manifest"], ["key", "status: 301", "stubs: true", "template", "lists"])
+        "check-links" => (["errors", "ignore"], ["skip", "anchors: true", "extensionless", "external: false"])
+        "minisearch" => (["output", "skip"], ["levels: [2, 3, 4]", "code: true", "ignore-classes", "fields", "boost", "fuzzy: 0.2", "assets: true"])
+        "sitemap" => (["output", "robots"], ["skip"])
+        "write" => ([], [])
+        _ => return .None
+    }
+    .Some(KnownNames { used: move used, ignored: move ignored })
+}
+
+/// The keys of each section. The section `""` is the top level of the file.
+pub fn section_keys(section: str) -> KnownNames {
+    let (used, ignored): (Vec<str>, Vec<str>) = match section {
+        "" => (["site", "markdown", "steps"], ["vars"])
+        "site" => (["content", "data", "includes", "shortcodes", "output", "url", "sitemap"], ["code", "theme", "parallelism", "liquid-tag: true", "locales", "timezone: UTC"])
+        "markdown" => (["extensions", "aside", "code", "tabs", "math", "mermaid", "graphviz", "charts"], ["links: true", "broken-links: ignore", "images"])
+        "markdown.aside" => (["tag", "class", "kinds", "titles"], ["icons", "titles-from"])
+        "markdown.code" => (["class-prefix"], ["passthrough"])
+        "markdown.tabs" => (["output", "url"], [])
+        "markdown.math" => (["output"], ["macros"])
+        _ => ([], [])
+    }
+    KnownNames { used: move used, ignored: move ignored }
+}
+
+/// The names for `extensions`. The set of extensions is fixed: the names in `used` are always on.
+pub fn extension_names() -> KnownNames {
+    KnownNames {
+        used: ["pipetables", "gfm-pipetables", "footnotes", "tasklists", "strikethrough", "autolinks", "alerts", "customcontainers"],
+        ignored: [
+            "none", "common", "advanced", "emphasisextras", "listextras", "hardlinebreak", "footers", "citations", "attributes",
+            "gridtables", "abbreviations", "emojis", "definitionlists", "figures", "mathematics", "bootstrap", "medialinks",
+            "smartypants", "diagrams", "nofollowlinks", "noopenerlinks", "noreferrerlinks", "nohtml", "yaml", "nonascii-noescape",
+            "globalization", "cjk-friendly-emphasis", "snippets",
+        ],
+    }
+}
+
+/// The fields of a step.
+pub fn step_fields() -> KnownNames {
+    let used: Vec<str> = ["inputs", "needs", "match", "uses", "run", "with", "enabled"]
+    for name in move command_fields() {
+        used.push(move name)
+    }
+    KnownNames { used: move used, ignored: ["group-by", "incremental: false"] }
+}
+
+/// The fields of a step that describe the command in `run`.
+pub fn command_fields() -> Vec<str> {
+    ["tool", "mode", "outputs", "sources", "version", "env", "cwd", "timeout", "stderr", "shell"]
+}
+
+/// Check the names in a mapping of the workflow file. `what` and `place` describe a name in a message, as in `key 'x' in 'site'`.
+pub fn KnownNames.check_all(known: KnownNames, entries: Vec<NodeEntry>, what: str, place: str, mut warnings: Vec<str>) fails { BouzeError } {
+    for e in entries {
+        known.check(e.key, e.value, what, place, mut warnings)?
+    }
+}
+
+/// Check one name. An unknown name is an error. A name without an effect gives a warning, except if its value is empty or is
+/// the value that Bouze always uses.
+pub fn KnownNames.check(known: KnownNames, name: str, value: Node, what: str, place: str, mut warnings: Vec<str>) fails { BouzeError } {
+    if known.used.contains(name) {
+        return ()
+    }
+    let subject = if place.is_empty() { "$what '$name'" } else { "$what '$name' $place" }
+    let .Some(fixed) = known.fixed_value(name) else {
+        fail err("unknown $subject${known.hint(name)}")
+    }
+    if !is_empty_node(value) && value != fixed {
+        warnings.push("$subject is not supported and has no effect")
+    }
+}
+
+/// The value that Bouze always uses for a name in `ignored`, or `.Null` if Bouze does not have the feature.
+priv fn KnownNames.fixed_value(known: KnownNames, name: str) -> Option<Node> {
+    for text in known.ignored {
+        if text == name {
+            return .Some(.Null)
+        }
+        if text.starts_with("$name: ") {
+            let parsed = try { parse_yaml(text)? } catch { _ => Node.Null }
+            return parsed.obj_get(name)
+        }
+    }
+    .None
+}
+
+/// End of the message about an unknown name: the nearest name, or the names that have an effect.
+priv fn KnownNames.hint(known: KnownNames, name: str) -> str {
+    let names = known.used.clone()
+    for text in known.ignored {
+        names.push(text.split(":")[0].clone())
+    }
+    let near = did_you_mean(name, names)
+    if !near.is_empty() || known.used.is_empty() {
+        return near
+    }
+    let list = ""
+    for i in 0..known.used.len() {
+        let separator = if i == 0 { "" } else if i + 1 == known.used.len() { " or " } else { ", " }
+        list.push("$separator'${known.used[i]}'")
+    }
+    "; expected $list"
+}
+
+/// The text `; did you mean 'x'?` with the nearest name, or an empty text if no name is near.
+/// A name is near if it has no more than one mistake for each three letters.
+pub fn did_you_mean(name: str, names: [str]) -> str {
+    let limit = std.num.max(name.len() / 3, 1u64)
+    let nearest = ""
+    for candidate in names {
+        if std.text.damerau_levenshtein(name, candidate, limit) is .Some(distance) && distance > 0 {
+            nearest = candidate.clone()
+            limit = distance - 1
+        }
+    }
+    if nearest.is_empty() { "" } else { "; did you mean '$nearest'?" }
+}
+
+priv fn is_empty_node(n: Node) -> bool {
+    match n {
+        .Null => true
+        .Str(s) => s.is_empty()
+        .List(items) => items.is_empty()
+        .Obj(entries) => entries.is_empty()
+        _ => false
+    }
+}
+
+test "an unknown name in the workflow file stops the build" {
+    for (yml, msg) in [
+        ("steps: { search: { inputs: '**', uses: minisearch, with: { skpi: 'tags/**' } } }", "unknown option 'skpi' for step 'search'; did you mean 'skip'?"),
+        ("steps: { search: { inputs: '**', uses: minisearch, with: { ignore-class: a } } }", "unknown option 'ignore-class' for step 'search'; did you mean 'ignore-classes'?"),
+        ("steps: { brand: { inputs: '**', uses: data, with: { größe: 1 } } }", "unknown option 'größe' for step 'brand'; expected 'scope' or 'root'"),
+        ("steps: { write: { inputs: '**', uses: write, with: { clean: true } } }", "unknown option 'clean' for step 'write'"),
+        ("steps: { md: { inputs: '**', uses: markdown, with: { extensions: [pipetable] } } }", "unknown Markdown extension 'pipetable' for step 'md'; did you mean 'pipetables'?"),
+        ("steps: { md: { inputs: '**', uses: markdown, neds: a } }", "unknown field 'neds' in step 'md'; did you mean 'needs'?"),
+        ("steps: { md: { inputs: '**', uses: markdwon } }", "unknown built-in step 'markdwon'; did you mean 'markdown'?"),
+        ("steps: { pages: { inputs: '**', uses: frontmatter }, write: { needs: page, uses: write } }", "step 'write' needs unknown step 'page'; did you mean 'pages'?"),
+        ("steps: { write: { inputs: '**', uses: write, env: { A: b } } }", "field 'env' in step 'write' is only valid with 'run'"),
+        ("markdown: { extensions: [alerts, foot notes] }", "unknown Markdown extension 'foot notes' in 'markdown'; did you mean 'footnotes'?"),
+        ("markdown: { extensions: pipetables+Alert }", "unknown Markdown extension 'alert' in 'markdown'; did you mean 'alerts'?"),
+        ("markdown: { extensions: [1] }", "unknown Markdown extension '1' in 'markdown'; expected 'pipetables', 'gfm-pipetables', 'footnotes', 'tasklists', 'strikethrough', 'autolinks', 'alerts' or 'customcontainers'"),
+        ("markdown: { extensions: { alerts: true } }", "'extensions' in 'markdown' must be a string or a list of strings"),
+        ("markdown: { chart: true }", "unknown key 'chart' in 'markdown'; did you mean 'charts'?"),
+        ("markdown: { aside: { kind: [note] } }", "unknown key 'kind' in 'markdown.aside'; did you mean 'kinds'?"),
+        ("markdown: { code: { class-prefx: x } }", "unknown key 'class-prefx' in 'markdown.code'; did you mean 'class-prefix'?"),
+        ("markdown: { tabs: { folder: x } }", "unknown key 'folder' in 'markdown.tabs'; expected 'output' or 'url'"),
+        ("markdown: { math: { macro: {} } }", "unknown key 'macro' in 'markdown.math'; did you mean 'macros'?"),
+        ("site:\r\n  contnet: pages\r\n", "unknown key 'contnet' in 'site'; did you mean 'content'?"),
+        ("Site: {}", "unknown top-level key 'Site'; did you mean 'site'?"),
+    ] {
+        let r = try { load_workflow_yaml(yml, "my site/bouze.yml")? }
+        assert r is .Err(e) && e.msg == "my site/bouze.yml: $msg"
+    }
+}
+
+test "the message about an unknown name has the nearest name or all names" {
+    for (used, name, text) in [
+        ("output", "folder", "; expected 'output'"),
+        ("output url", "folder", "; expected 'output' or 'url'"),
+        ("tag class kinds", "", "; expected 'tag', 'class' or 'kinds'"),
+        ("tag class kinds", "größe", "; expected 'tag', 'class' or 'kinds'"),
+        ("tag class kinds", "kind", "; did you mean 'kinds'?"),
+        ("anchor-id anchor-html", "anchor-hmtl", "; did you mean 'anchor-html'?"),
+        ("output url", "sttus", "; did you mean 'status'?"),
+    ] {
+        assert KnownNames { used: used.split(" "), ignored: ["status: 301"] }.hint(name) == text
+    }
+    assert KnownNames { used: [], ignored: [] }.hint("folder") == ""
+}
+
+test "a name of Douze without an effect gives a warning" {
+    let places: Vec<(KnownNames, str, str, str, str)> = [
+        (section_keys(""), "", "", "top-level key", ""),
+        (section_keys("site"), "site: { ", " }", "key", " in 'site'"),
+        (section_keys("markdown"), "markdown: { ", " }", "key", " in 'markdown'"),
+        (section_keys("markdown.aside"), "markdown: { aside: { ", " } }", "key", " in 'markdown.aside'"),
+        (section_keys("markdown.code"), "markdown: { code: { ", " } }", "key", " in 'markdown.code'"),
+        (section_keys("markdown.tabs"), "markdown: { tabs: { ", " } }", "key", " in 'markdown.tabs'"),
+        (section_keys("markdown.math"), "markdown: { math: { ", " } }", "key", " in 'markdown.math'"),
+        (step_fields(), "steps: { a: { inputs: '**', uses: write, ", " } }", "field", " in step 'a'"),
+    ]
+    for uses in builtin_steps() {
+        if step_options(uses) is .Some(known) {
+            places.push((move known, "steps: { a: { inputs: '**', uses: $uses, with: { ", " } } }", "option", " for step 'a'"))
+        }
+    }
+    for (known, start, end, what, place) in places {
+        for text in known.ignored {
+            let name = text.split(":")[0].clone()
+            let always = if text == name { "$name: ''" } else { text.clone() }
+            assert load_workflow_yaml("$start$always$end", "douze.yml")?.warnings == []
+            assert load_workflow_yaml("$start$name: other$end", "douze.yml")?.warnings == ["douze.yml: $what '$name'$place is not supported and has no effect"]
+        }
+    }
+    for name in extension_names().ignored {
+        let warnings = load_workflow_yaml("markdown: { extensions: pipetables+$name }\nsteps: { a: { inputs: '**', uses: markdown, with: { extensions: [$name] } } }", "douze.yml")?.warnings
+        assert warnings == ["douze.yml: Markdown extension '$name' $place is not supported and has no effect" for place in ["in 'markdown'", "for step 'a'"]]
+    }
+}
+
+test "a setting that asks for what Bouze always does gives no warning" {
+    for yml in [
+        "vars:\n",
+        "vars: {}\n",
+        "site: { liquid-tag: true, timezone: UTC, theme: '' }\n",
+        "markdown: { links: true, broken-links: ignore, images: {}, aside: { icons: }, code: { passthrough: [] }, math: { macros: {} } }\n",
+        "markdown: { extensions: [PipeTables, gfm-pipetables, footnotes, tasklists, strikethrough, autolinks, alerts, customcontainers] }\n",
+        "markdown: { extensions: '' }\n",
+        "markdown: { extensions: [] }\n",
+        "steps: { write: { inputs: '**', uses: write, incremental: false } }\n",
+        "steps: { search: { inputs: '**', uses: minisearch, group-by: dir, with: { boost: { title: 1 } }, enabled: false } }\n",
+    ] {
+        assert load_workflow_yaml(yml, "bouze.yml")?.warnings == []
+    }
+}
+
+test "a workflow file can have all settings of Douze" {
+    let _ = load_workflow_yaml("""
+        vars: { og: true }
+        site:
+          content: docs
+          data: _data
+          includes: _includes
+          shortcodes: _shortcodes
+          code: samples
+          output: _site
+          url: https://example.com
+          theme: docs
+          parallelism: 8
+          liquid-tag: true
+          locales: { default: en, languages: { fr: { label: Français } } }
+          sitemap: false
+          timezone: Europe/Paris
+        markdown:
+          extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers, smartypants]
+          aside: { tag: aside, class: aside, kinds: [note], titles: { note: Note }, icons: { note: "<svg/>" }, titles-from: data }
+          links: false
+          broken-links: fail
+          code: { class-prefix: language-, passthrough: [mermaid] }
+          images: { widths: [640] }
+          tabs: { output: assets/tabs, url: /tabs/ }
+          math: { output: assets/math, macros: { '\\RR': '\\mathbb{R}' } }
+          mermaid: true
+          graphviz: true
+          charts: true
+        steps:
+          pages: { inputs: "docs/**", uses: frontmatter }
+          card: { needs: pages, uses: social-image, with: { template: og.svg.liquid } }
+          search: { needs: pages, uses: minisearch, group-by: dir, incremental: false, with: { fuzzy: 0.3 } }
+          css: { needs: card, run: lightningcss --minify, tool: lightningcss, mode: batch, match: "**/*.css", outputs: "**/*.css", sources: "css/**", version: "2", env: { A: b }, cwd: css, timeout: 10s, stderr: warn, shell: true }
+          write: { needs: [css, search], uses: write }
+        """, "douze.yml")?
+}
+
+test "a workflow sample can have settings of Douze, and no unknown names" {
+    for yml in ["vars: { og: true }\n", "site: { theme: docs }\n", "search:\n  uses: minisearch\n  with: { boost: { title: 1 } }\n"] {
+        let _ = validate_workflow_snippet(yml)?
+    }
+    for (yml, msg) in [
+        ("vars: {}\nsites: {}\n", "unknown top-level key 'sites'; did you mean 'site'?"),
+        ("search:\n  uses: minisearch\n  with: { bost: { title: 1 } }\n", "unknown option 'bost' for step 'search'; did you mean 'boost'?"),
+        ("- a\n", "workflow file must be a YAML mapping"),
+    ] {
+        let r = try { validate_workflow_snippet(yml)? }
+        assert r is .Err(e) && e.msg == msg
+    }
+}
+
+test "a build prints the settings that have no effect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bouze-workflow-names")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        std.sys.write_text("$root/bouze.yml", "markdown: { extensions: [globalization], aside: { titles-from: data } }\n")?
+        for (quiet, text) in [
+            (false, "warn: $root/bouze.yml: Markdown extension 'globalization' in 'markdown' is not supported and has no effect\nwarn: $root/bouze.yml: key 'titles-from' in 'markdown.aside' is not supported and has no effect\n"),
+            (true, ""),
+        ] {
+            provide { std.sys.Stdio.Capture } {
+                let opts = BuildOptions.default()
+                opts.source_dir = root.clone()
+                opts.quiet = quiet
+                let _ = run_build(opts)?
+                assert std.sys.Stdio.Capture.stderr_text()? == text
+            }
+        }
+    }
+}

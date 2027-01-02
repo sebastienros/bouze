@@ -31,6 +31,7 @@ All standard I/O, filesystem access, TCP sockets (`serve`), process spawning (`g
 bouze/
 ├── main.blood              # CLI argument parser, PoolTasks + Host entry point
 ├── workflow.blood          # bouze.yml loader, SiteOptions, MarkdownOptions, DefaultWorkflow, topo sort
+├── workflow_names.blood    # Names that bouze.yml can have: keys, step fields, step options, extensions
 ├── parallel.blood          # Worker sizing, chunk scheduling, compact helpers
 ├── vfile.blood             # VirtualFile, Metadata, DiskFile discovery
 ├── path_util.blood         # Virtual path normalization, joining, relative URL resolution

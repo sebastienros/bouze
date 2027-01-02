@@ -11,7 +11,7 @@ Configure extensions under the top-level `markdown:` key in `bouze.yml`:
 
 ```yaml title="bouze.yml"
 markdown:
-  extensions: [pipetables, footnotes, tasklists, definitionlists, attributes, autolinks, alerts, customcontainers]
+  extensions: [pipetables, footnotes, tasklists, autolinks, alerts, customcontainers]
   aside:
     kinds: [note, tip, caution, danger]
   tabs:
